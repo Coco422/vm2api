@@ -32,6 +32,7 @@ import { clusterManager, vmNodeId } from '../cluster/placement.mjs'
 import { TIMEOUT_FAULT_PREFIX, vmTimeoutTracker } from '../pool/failover-runner.mjs'
 import { clearStaleRuntimeMaintenanceHold, clearUnschedulable } from '../vm/vm-registry.mjs'
 import path from 'node:path'
+import { isSlotUpdatePending } from '../pool/schedule-state.mjs'
 import { checkCragLicense } from '../vm/crag-license.mjs'
 import { withCragRuntimeAdmission } from '../vm/slot-runtime-admission.mjs'
 
@@ -110,7 +111,7 @@ export function normalizeKernelWatchdogConfig(raw = {}) {
 const HARD_DOWN = new Set(['stopped', 'dead', 'error', 'disabled'])
 
 export function isKernelWatchdogTarget(vm, routing = {}) {
-  if (!vm?.id) return false
+  if (!vm?.id || isSlotUpdatePending(vm)) return false
   if (vm.migration_pending || ['running', 'needs_attention'].includes(vm.slot_migration?.status)) return false
   if (HARD_DOWN.has(String(vm.status || '').toLowerCase())) return false
   // Effective engine, not the slot's own fields: panel-created slots omit
@@ -162,6 +163,7 @@ export function kernelSlotMismatch(exec, health, routing) {
 export function createKernelWatchdog({
   config: initial = {},
   listTargets,
+  readTarget = null,
   getRouting = null,
   homeDirFor,
   ensure = ensureRustKernel,
@@ -184,17 +186,40 @@ export function createKernelWatchdog({
   // Remote transport failures can be relay/gate jitter, not a dead kernel.
   const nodeProbeFailures = new Map()
   // VMs under an operator power cycle: the watchdog must not restart them mid-cycle.
-  const held = new Set()
+  const held = new Map()
   // vmId -> this tick's pending check/restart, so hold() can wait for it to settle.
   const inflight = new Map()
   let healingBridges = false
+
+  const bridgeWork = new Map()
+
+  function canRecover(vm) {
+    if (!vm?.id || held.has(vm.id)) return false
+    const current = readTarget ? readTarget(vm.id) : listTargets?.()?.find((v) => v.id === vm.id)
+    return current?.id === vm.id && !isSlotUpdatePending(current)
+  }
 
   function healBridgesOffPath(vms) {
     if (typeof healBridges !== 'function' || healingBridges) return
     healingBridges = true
     Promise.resolve()
-      .then(() => healBridges(vms))
-      .catch((error) => console.warn(`[kernel-watchdog] bridge heal failed: ${error?.message || error}`))
+      .then(async () => {
+        for (const vm of vms) {
+          if (!canRecover(vm)) continue
+          const work = Promise.resolve().then(() => {
+            if (canRecover(vm)) return healBridges([vm], canRecover)
+          })
+          bridgeWork.set(vm.id, work)
+          try {
+            await work
+          } catch (error) {
+            console.warn(`[kernel-watchdog] bridge heal failed: ${error?.message || error}`)
+          } finally {
+            bridgeWork.delete(vm.id)
+          }
+        }
+      })
+      .catch((error) => console.warn(`[kernel-watchdog] bridge check failed: ${error?.message || error}`))
       .finally(() => {
         healingBridges = false
       })
@@ -248,7 +273,7 @@ export function createKernelWatchdog({
 
   /** One VM's check. `held` is re-read after every await: an operator cycle may start mid-check. */
   async function reviveDownContainer(vm, state, admit) {
-    if (vm.status !== 'running' || typeof revive !== 'function') return
+    if (!canRecover(vm) || vm.status !== 'running' || typeof revive !== 'function') return
     if (!restartBudget(vm, `container ${state}`, now())) return
     const revived = await admit(async () => {
       recordRestart(vm, now())
@@ -264,13 +289,13 @@ export function createKernelWatchdog({
     if (!licensed.ok) return // Activation, not container recovery, repairs licensing failures.
     const admit = (run) =>
       withCragRuntimeAdmission(vm, root, { routing, action: 'recovery' }, () => {
-        if (!held.has(vm.id)) return run()
+        if (canRecover(vm)) return run()
       })
     const probed = probeVm(vm)
     if (!probed) {
       // The kernel cannot be probed without its relay; only a container that is really down is revived.
       const observed = await observeRuntime(vm)
-      if (held.has(vm.id) || !['missing', 'stopped', 'restarting'].includes(observed?.state)) return
+      if (!canRecover(vm) || !['missing', 'stopped', 'restarting'].includes(observed?.state)) return
       return reviveDownContainer(vm, observed.state, admit)
     }
     const exec = {
@@ -279,7 +304,7 @@ export function createKernelWatchdog({
       homeDir: home,
     }
     const current = await health(exec, { timeoutMs: vmNodeId(vm) ? NODE_SLOT_HEALTH_TIMEOUT_MS : 800 })
-    if (held.has(vm.id)) return
+    if (!canRecover(vm)) return
     if (vmNodeId(vm) && !rustKernelProcessUp(current) && current?.healthy !== false) {
       const failures = (nodeProbeFailures.get(vm.id) || 0) + 1
       nodeProbeFailures.set(vm.id, failures)
@@ -349,14 +374,14 @@ export function createKernelWatchdog({
       // Config convergence, not a failure: outside the restart budget.
       if (kernelSlotMismatch(exec, current, routing)) {
         const observed = await observeRuntime(vm)
-        if (!held.has(vm.id) && observed?.state === 'running')
+        if (canRecover(vm) && observed?.state === 'running')
           await admit(() => ensure(exec, { timeoutMs: config.timeout_ms }))
       }
       return
     }
     const reason = current?.unhealthy_reason || current?.error || 'kernel process down'
     const observed = await observeRuntime(vm)
-    if (held.has(vm.id)) return
+    if (!canRecover(vm)) return
     // Permission/transport failures and deliberately paused containers never authorize recovery.
     if (!['running', 'missing', 'stopped', 'restarting'].includes(observed?.state)) return
     if (observed.state !== 'running') return reviveDownContainer(vm, observed.state, admit)
@@ -368,6 +393,7 @@ export function createKernelWatchdog({
   }
 
   async function restartKernel(vm, exec, reason) {
+    if (!canRecover(vm)) return
     let result
     try {
       result = await ensure(exec, {
@@ -378,6 +404,7 @@ export function createKernelWatchdog({
       recordRestart(vm, now())
       throw error
     }
+    if (!canRecover(vm)) return
     const resultAt = now()
     if (result?.reason === 'already_up' || result?.reason === 'busy') {
       nodeProbeFailures.delete(vm.id)
@@ -387,12 +414,12 @@ export function createKernelWatchdog({
     }
     recordRestart(vm, resultAt)
     console.warn(`[kernel-watchdog] ${vm.id} recovery attempt: ${reason}`)
-    if (held.has(vm.id)) return
+    if (!canRecover(vm)) return
     // The container itself is gone or exited: a kernel restart cannot help, a full boot can.
     if (result?.reason === 'container_unavailable' && typeof revive === 'function' && vm.status === 'running') {
       // The container may disappear during ensure; do not mistake a daemon/permission error for absence.
       const latest = await observeRuntime(vm)
-      if (held.has(vm.id) || !['missing', 'stopped', 'restarting'].includes(latest?.state)) return
+      if (!canRecover(vm) || !['missing', 'stopped', 'restarting'].includes(latest?.state)) return
       console.warn(`[kernel-watchdog] ${vm.id} container unavailable; booting slot`)
       const revived = await revive(vm).catch((error) => ({ ok: false, error: error?.message || String(error) }))
       if (!revived?.ok) console.warn(`[kernel-watchdog] ${vm.id} boot failed: ${revived?.error || revived?.code}`)
@@ -409,7 +436,7 @@ export function createKernelWatchdog({
       // Panel can change routing.inference.engine without restarting this process.
       const routing = typeof getRouting === 'function' ? getRouting() || {} : {}
       for (const vm of vms) {
-        if (held.has(vm.id)) continue
+        if (!canRecover(vm)) continue
         if (!isKernelWatchdogTarget(vm, routing)) continue
         const work = checkVm(vm, routing)
         inflight.set(vm.id, work)
@@ -448,16 +475,13 @@ export function createKernelWatchdog({
     tick,
     /** Keep the watchdog off a VM; resolves once any check/restart already running for it has settled. */
     hold(vmId) {
-      held.add(vmId)
-      const pending = inflight.get(vmId)
-      if (!pending) return Promise.resolve()
-      return pending.then(
-        () => {},
-        () => {},
-      )
+      held.set(vmId, (held.get(vmId) || 0) + 1)
+      return Promise.allSettled([inflight.get(vmId), bridgeWork.get(vmId)]).then(() => {})
     },
     release(vmId) {
-      held.delete(vmId)
+      const remaining = (held.get(vmId) || 0) - 1
+      if (remaining > 0) held.set(vmId, remaining)
+      else held.delete(vmId)
     },
     /** Operator recovery: drop the L5 fault and spent budget so the next failure starts fresh. */
     reset(vmId) {

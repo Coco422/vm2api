@@ -880,6 +880,7 @@ function bootSlot(id) {
 kernelWatchdog = createKernelWatchdog({
   config: routingConfig.kernel_watchdog,
   listTargets: () => listVms(cfg.paths.project),
+  readTarget: (id) => getVm(cfg.paths.project, id),
   getRouting: () => routingConfig,
   homeDirFor: (vm) => path.join(cfg.paths.project, 'vms', vm.id, 'cli-home'),
   revive: (vm) => bootSlot(vm.id),
@@ -2704,9 +2705,13 @@ server.listen(...listenAddress, () => {
     }
     // Proxy slots do not auto-start with Docker: boot restores egress before starting recorded-running slots.
     if (process.env.KIN_CRS_MOCK !== '1' && normalizeKernelWatchdogConfig(routingConfig.kernel_watchdog).enabled) {
-      reviveDownSlots({ vms: listVms(cfg.paths.project), powerOn: bootSlot, watchdog: kernelWatchdog }).catch((e) =>
-        console.warn('[slot-revive] boot pass failed', e?.message || e),
-      )
+      reviveDownSlots({
+        vms: listVms(cfg.paths.project),
+        powerOn: bootSlot,
+        watchdog: kernelWatchdog,
+        readTarget: (id) => getVm(cfg.paths.project, id),
+        withLock: (id, run) => withVmLock(path.join(cfg.paths.project, 'vms', `${id}.json`), run),
+      }).catch((e) => console.warn('[slot-revive] boot pass failed', e?.message || e))
     }
     try {
       cliNodeGuard?.start?.({ immediate: true })

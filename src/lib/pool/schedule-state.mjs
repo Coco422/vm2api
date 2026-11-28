@@ -135,6 +135,11 @@ export function isUnschedulableReason(reason) {
   return stateOfReason(reason)?.state === 'unschedulable'
 }
 
+/** A partially changed runtime needs explicit forward acceptance, never automatic recovery. */
+export function isSlotUpdatePending(vm) {
+  return ['slot_update_in_progress', 'slot_update_incomplete'].includes(vm?.unschedulable?.detail?.code)
+}
+
 /** Statuses isVmScheduleReady refuses. `paused` is a soft mark and stays out. */
 const HARD_DOWN_REASON = Object.freeze({
   stopped: 'vm_stopped',

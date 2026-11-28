@@ -50,7 +50,7 @@ export function legacyWrapProfile(info) {
     Object.keys(endpoints).length !== 1 ||
     !fullId.test(endpoint?.NetworkID) ||
     !isIPv4(endpoint?.IPAddress) ||
-    (endpoint.MacAddress && !/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(endpoint.MacAddress)) ||
+    !/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(endpoint.MacAddress || '') ||
     endpoint.GlobalIPv6Address ||
     endpoint.LinkLocalIPv6Address ||
     (endpoint.IPAMConfig?.IPv4Address && endpoint.IPAMConfig.IPv4Address !== endpoint.IPAddress)
@@ -109,7 +109,7 @@ export function assertForwardWrapPreserved(profile, next) {
     Object.keys(endpoints).length === 1 &&
       ep?.NetworkID === profile.networkId &&
       ep.IPAddress === profile.ip &&
-      ep.IPAMConfig?.IPv4Address === profile.ip &&
+      equal(ep.IPAMConfig || null, profile.ipam) &&
       (!profile.mac || ep.MacAddress === profile.mac) &&
       equal(ep.Aliases || [], profile.aliases) &&
       equal(ep.DriverOpts || null, profile.driverOpts),
@@ -136,7 +136,14 @@ export async function migrateWrapForward(docker, vm, profile, { ops = {}, onRece
     'forward_wrap_scope_mismatch',
   )
   const backup = profile.name.slice(0, 41) + '-retained-' + profile.oldId.slice(0, 12)
-  const receipt = { oldId: profile.oldId, newId: null, name: profile.name, backup, stage: 'preflight' }
+  const receipt = {
+    oldId: profile.oldId,
+    newId: null,
+    name: profile.name,
+    backup,
+    stage: 'preflight',
+    originalRestartPolicy: structuredClone(profile.host.RestartPolicy),
+  }
   const stage = async (value) => {
     receipt.stage = value
     await onReceipt?.({ ...receipt })
@@ -149,7 +156,9 @@ export async function migrateWrapForward(docker, vm, profile, { ops = {}, onRece
     )
     check((await (ops.imageId || imageIdOrNull)(docker, profile.image)) === profile.image, 'forward_wrap_image_missing')
     const endpoint = {
-      IPAMConfig: { ...profile.ipam, IPv4Address: profile.ip },
+      // Keep Docker's original allocation mode. Supplying a static IPv4 to an
+      // automatically allocated network is rejected by some production daemons.
+      ...(profile.ipam ? { IPAMConfig: structuredClone(profile.ipam) } : {}),
       Aliases: profile.aliases,
       ...(profile.mac ? { MacAddress: profile.mac } : {}),
       ...(profile.driverOpts ? { DriverOpts: profile.driverOpts } : {}),
@@ -210,7 +219,19 @@ export async function migrateWrapForward(docker, vm, profile, { ops = {}, onRece
   } catch (cause) {
     // Engine errors may quote config. Persist only stage and immutable identities.
     const error = new Error('forward_wrap_migration_failed', { cause })
-    error.receipt = { ...receipt }
+    const code = typeof cause?.code === 'string' && /^[a-zA-Z0-9_]{1,80}$/.test(cause.code) ? cause.code : 'unknown'
+    const message = String(cause?.message || '')
+    const kind = /user configured subnets|user specified IP address/i.test(message)
+      ? 'static_ip_requires_configured_subnet'
+      : /bind source path does not exist/i.test(message)
+        ? 'bind_source_missing'
+        : 'unclassified'
+    error.receipt = { ...receipt, failureCode: code, failureKind: kind }
+    try {
+      await onReceipt?.(error.receipt)
+    } catch {
+      /* The persistent pending marker still blocks recovery. */
+    }
     throw error
   }
 }

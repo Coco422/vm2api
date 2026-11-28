@@ -217,3 +217,20 @@ test('created container configuration mismatch prevents its first start', async 
   assert.ok(!f.log.some((x) => x.startsWith('start:')))
   assert.equal(f.old.State.Running, false)
 })
+
+test('dynamic allocation is preserved instead of forcing a static address on an automatic subnet', async () => {
+  const f = setup()
+  const create = f.ops.create
+  f.ops.create = async (d, name, body) => {
+    assert.equal(Object.hasOwn(body.NetworkingConfig.EndpointsConfig[f.profile.network], 'IPAMConfig'), false)
+    return create(d, name, body)
+  }
+  const receipt = await migrateWrapForward(null, vm, f.profile, { ops: f.ops })
+  assert.deepEqual(receipt.originalRestartPolicy, f.profile.host.RestartPolicy)
+  const changed = structuredClone(f.next())
+  changed.NetworkSettings.Networks[f.profile.network].IPAMConfig = { IPv4Address: f.profile.ip }
+  assert.throws(() => assertForwardWrapPreserved(f.profile, changed))
+  const missing = original()
+  missing.NetworkSettings.Networks[f.profile.network].MacAddress = ''
+  assert.equal(legacyWrapProfile(missing), null)
+})

@@ -54,4 +54,6 @@ python3 deploy/build-cli-memory.py \
 
 更新在第一次修改载荷前持久写入 `maintenance_failed / slot_update_in_progress`，防止主控异常退出后临时维护标记超时而恢复接单。成功按唯一标签恢复先前系统故障状态，保留当前租户暂停；部分失败保留 `maintenance_failed / slot_update_incomplete`，不能仅凭健康响应自动解除。载荷传输后、实际重启前再次检查在途，避免维护状态传播期间的迟到工作被中断。
 
+持久标记同时约束看门狗的内核、容器和网桥修复，以及开机恢复入口；每次异步等待后、实际恢复前按 VM ID 重读当前记录。维护 hold 等待同槽已开始的网桥修复结束，重叠 hold 采用计数保护。开机恢复与管理员更新共用 VM 锁，并在取得锁及 hold 后复查实际容器，避免旧启动快照在更新途中重建槽。动态网桥保留原 IPAM 分配模式，另核实际 IP/MAC；不向自动分配的网络强行提交静态地址。
+
 旧内核还可能出现 native 实际 20 槽但 ready 计数错误增至 28 或 38 的现象。例外仅允许精确的旧内核执行映射摘要、PID 启动时间与 Docker 代际保持，且两次健康采样均为 native protocol 2 / 20 槽、相同的超额 ready 计数 / 0 closed、同一 CLI PID，独立 running/pending/inflight_payload 严格为 0，主控与 wrap hop 在途也为 0。发布后复查同一执行映射与代际，重启后仍要求 20 槽全部就绪；不能把任意 `ready >= 20` 当成空闲。

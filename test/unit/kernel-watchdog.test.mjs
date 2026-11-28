@@ -722,3 +722,99 @@ test('a repeat silent-timeout trip stays faulted on a healthy kernel until its h
     vmTimeoutTracker.reset()
   }
 })
+
+test('pending and incomplete updates block automatic bridge, startup recovery and kernel checks after reload', async () => {
+  const vm = { id: 'vm-cut', status: 'running', inference_engine: 'rust' }
+  for (const code of ['slot_update_in_progress', 'slot_update_incomplete']) {
+    const calls = []
+    const wd = createKernelWatchdog({
+      listTargets: () => [vm],
+      readTarget: () => ({ ...vm, unschedulable: { reason: 'maintenance_failed', detail: { code } } }),
+      probeVm: () => {
+        calls.push('probe')
+        return null
+      },
+      observeRuntime: async () => {
+        calls.push('inspect')
+        return { state: 'missing' }
+      },
+      ensure: async () => calls.push('ensure'),
+      revive: async () => calls.push('revive'),
+      healBridges: async () => calls.push('bridge'),
+    })
+    await wd.tick()
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(calls, [])
+  }
+})
+
+test('marker appearing while runtime inspection is pending prevents generic boot', async () => {
+  const vm = { id: 'vm-gone', status: 'running', inference_engine: 'rust' }
+  let current = vm,
+    at = 0
+  const observation = deferred(),
+    entered = deferred(),
+    calls = []
+  const wd = createKernelWatchdog({
+    config: { restart_backoff_sec: [10] },
+    now: () => at,
+    listTargets: () => [vm],
+    readTarget: () => current,
+    probeVm: () => null,
+    observeRuntime: async () => {
+      if (at) {
+        entered.resolve()
+        return observation.promise
+      }
+      return { state: 'missing' }
+    },
+    revive: async () => {
+      calls.push('boot')
+      return { ok: true }
+    },
+  })
+  await wd.tick()
+  at = 10000
+  const tick = wd.tick()
+  await entered.promise
+  current = { ...vm, unschedulable: { reason: 'maintenance_failed', detail: { code: 'slot_update_incomplete' } } }
+  observation.resolve({ state: 'missing' })
+  await tick
+  assert.deepEqual(calls, [])
+})
+
+test('hold waits only for this slot bridge pass and nested holds preserve exclusion', async () => {
+  const vm = { id: 'vm-bridge', status: 'running', inference_engine: 'rust' }
+  const entered = deferred(),
+    observed = deferred(),
+    events = []
+  const wd = createKernelWatchdog({
+    listTargets: () => [vm],
+    readTarget: () => vm,
+    health: async () => null,
+    observeRuntime: async () => ({ state: 'unknown' }),
+    healBridges: async (targets, mayHeal) => {
+      entered.resolve()
+      await observed.promise
+      if (mayHeal(targets[0])) events.push('repair')
+    },
+  })
+  await wd.tick()
+  await entered.promise
+  await wd.hold('other')
+  wd.release('other')
+  const hold1 = wd.hold(vm.id).then(() => events.push('held')),
+    hold2 = wd.hold(vm.id)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(events, [])
+  observed.resolve()
+  await Promise.all([hold1, hold2])
+  wd.release(vm.id)
+  await wd.tick()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(events, ['held'])
+  wd.release(vm.id)
+  await wd.tick()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(events, ['held', 'repair'])
+})
