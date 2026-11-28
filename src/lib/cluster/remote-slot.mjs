@@ -13,6 +13,7 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { isIPv4 } from 'node:net'
 import { ensureGuestMachineIdFile } from '../identity/workstation-fingerprint.mjs'
 import {
   boundProxyUrl,
@@ -2286,7 +2287,59 @@ export async function destroyRemoteSlot(vm) {
   }
 }
 
-/** Only the fixed-IP Docker wrap layout with its separately owned egress can restart in place. */
+function dynamicWrapAddress(vm, slot, net, endpoint) {
+  if (endpoint?.IPAMConfig !== null || !slot?.State?.Running || slot.State.Paused !== false) return null
+  const names = slotEgressNames(vm.id)
+  const opts = net?.Options || {}
+  const member = net?.Containers?.[slot.Id]
+  const ip = endpoint.IPAddress
+  if (
+    !/^[a-f0-9]{64}$/.test(slot.Id) ||
+    !slot.State.StartedAt ||
+    slot.HostConfig.NetworkMode !== names.network ||
+    net?.Name !== names.network ||
+    net.Labels?.['kin.egress.vm'] !== vm.id ||
+    opts['com.docker.network.bridge.name'] !== names.bridge ||
+    opts['com.docker.network.bridge.enable_ip_masquerade'] !== 'false' ||
+    opts['com.docker.network.bridge.enable_icc'] !== 'false' ||
+    !net.Id ||
+    endpoint.NetworkID !== net.Id ||
+    !member ||
+    Object.keys(net.Containers).length !== 1 ||
+    !member.EndpointID ||
+    endpoint.EndpointID !== member.EndpointID ||
+    !isIPv4(ip) ||
+    member.IPv4Address?.split('/')[0] !== ip
+  )
+    return null
+  return ip
+}
+
+export async function restartDedicatedWrapSlot(
+  vm,
+  before,
+  { sessionFor = nodeSession, inspect = inspectContainerOrNull, action = containerAction } = {},
+) {
+  if (!before.dynamicBridge || !/^[a-f0-9]{64}$/.test(before.id)) throw new Error('slot_update_topology_changed')
+  const { docker } = await sessionFor(vmNodeId(vm))
+  const read = async () => {
+    const slot = await inspect(docker, before.id)
+    if (
+      slot?.Id !== before.id ||
+      slot.Config?.Labels?.['kin.vm.id'] !== vm.id ||
+      slot.State?.Status !== 'running' ||
+      slot.State.Paused !== false ||
+      !slot.State.StartedAt
+    )
+      throw new Error('slot_update_topology_changed')
+    return slot.State.StartedAt
+  }
+  const started = await read()
+  await action(docker, before.id, 'restart')
+  if (started === (await read())) throw new Error('kernel_restart_failed')
+}
+
+/** Accept fixed IPv4 bindings and active single-member VM-owned dynamic bridges with an independent egress helper. */
 export async function inspectWrapUpdateTopology(
   vm,
   routing,
@@ -2307,7 +2360,8 @@ export async function inspectWrapUpdateTopology(
   const network = slot?.HostConfig?.NetworkMode
   const net = network && (await inspectNetwork(session.docker, network))
   const endpoint = slot?.NetworkSettings?.Networks?.[network]
-  const ip = endpoint?.IPAMConfig?.IPv4Address
+  const dynamicIp = dynamicWrapAddress(vm, slot, net, endpoint)
+  const ip = endpoint?.IPAMConfig?.IPv4Address || dynamicIp
   const dir = remoteSlotDir(session.host, vm.id) + '/slot-bin'
   const tenantPaused = vm.status === 'paused' && vm.schedule_off === true && vm.schedule_off_reason === 'tenant_paused'
   const expectsRunning = vm.status === 'running' || tenantPaused
@@ -2346,6 +2400,7 @@ export async function inspectWrapUpdateTopology(
     unsupported()
   return {
     id: slot.Id,
+    ...(dynamicIp ? { dynamicBridge: true } : {}),
     slots: config.slots_per_worker,
     configSha: crypto.createHash('sha256').update(raw).digest('hex'),
     running: slot.State.Running,

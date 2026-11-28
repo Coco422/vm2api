@@ -161,3 +161,241 @@ test('remote controller rejects mismatched local config bytes and capacity befor
   assert.ok(!f.calls.includes('publish'))
   assert.ok(!f.calls.includes('restart'))
 })
+
+test('remote dynamic IPv4 requires the owned single-endpoint isolated bridge', async () => {
+  const { inspectWrapUpdateTopology, slotEgressNames } = await import('../../src/lib/cluster/remote-slot.mjs')
+  const id = 'vm-fixture',
+    cid = 'a'.repeat(64),
+    names = slotEgressNames(id),
+    ip = '192.0.2.2'
+  const vm = { id, node_id: 'node', platform: 'anthropic', status: 'running' }
+  const dir = '/root/vms/' + id
+  const original = {
+    slot: {
+      Id: cid,
+      Config: {
+        Cmd: ['/opt/kin-live/kin-kernel'],
+        Labels: { 'kin.vm.id': id },
+      },
+      HostConfig: { NetworkMode: names.network },
+      State: {
+        Status: 'running',
+        Running: true,
+        Paused: false,
+        StartedAt: 'instant',
+      },
+      Mounts: [
+        {
+          Type: 'bind',
+          Destination: '/opt/kin-live',
+          Source: dir + '/slot-bin',
+          RW: false,
+        },
+        { Type: 'bind', Destination: '/run/kin', Source: dir + '/run' },
+      ],
+      NetworkSettings: {
+        Networks: {
+          [names.network]: {
+            IPAddress: ip,
+            IPAMConfig: null,
+            EndpointID: 'end',
+            NetworkID: 'net',
+          },
+        },
+      },
+    },
+    net: {
+      Id: 'net',
+      Name: names.network,
+      Driver: 'bridge',
+      Labels: { 'kin.egress.vm': id },
+      Options: {
+        'com.docker.network.bridge.name': names.bridge,
+        'com.docker.network.bridge.enable_ip_masquerade': 'false',
+        'com.docker.network.bridge.enable_icc': 'false',
+      },
+      Containers: { [cid]: { EndpointID: 'end', IPv4Address: ip + '/28' } },
+    },
+    helper: {
+      Id: 'helper',
+      State: { Running: true },
+      Config: { Labels: { 'kin.egress.vm': id } },
+      HostConfig: { NetworkMode: 'host' },
+    },
+  }
+  async function check(change) {
+    const { slot, net, helper } = structuredClone(original)
+    change?.(slot, net, slot.NetworkSettings.Networks[names.network], net.Containers[cid])
+    return inspectWrapUpdateTopology(
+      vm,
+      {},
+      {
+        sessionFor: async () => ({ host: { root: '/root' } }),
+        inspect: async (_, name) => (name === names.egress ? helper : slot),
+        inspectNetwork: async () => net,
+        readConfig: async () =>
+          JSON.stringify({
+            vm_id: id,
+            claude_bin: '/opt/kin-live/cli-node',
+            dataplane: 'wrap',
+            slots_per_worker: 20,
+          }),
+      },
+    )
+  }
+  assert.equal((await check()).dynamicBridge, true)
+  for (const mutate of [
+    (s) => {
+      s.Id = 'short'
+    },
+    (s) => {
+      s.State.StartedAt = ''
+    },
+    (s) => {
+      s.State.Running = false
+    },
+    (s) => {
+      s.State.Paused = true
+    },
+    (s) => {
+      s.HostConfig.NetworkMode = 'bridge'
+    },
+    (s) => {
+      s.Config.Cmd = ['other']
+    },
+    (_, n) => {
+      n.Name = 'other'
+    },
+    (_, n) => {
+      n.Driver = 'other'
+    },
+    (_, n) => {
+      n.Labels = {}
+    },
+    (_, n) => {
+      n.Options['com.docker.network.bridge.name'] = 'other'
+    },
+    (_, n) => {
+      delete n.Options['com.docker.network.bridge.enable_icc']
+    },
+    (_, n) => {
+      n.Options['com.docker.network.bridge.enable_ip_masquerade'] = 'true'
+    },
+    (_, n) => {
+      n.Containers.other = {}
+    },
+    (_, n) => {
+      n.Containers = { other: {} }
+    },
+    (_, n) => {
+      n.Id = ''
+    },
+    (_, n, e) => {
+      e.NetworkID = 'other'
+    },
+    (_, n, e) => {
+      e.EndpointID = 'other'
+    },
+    (_, n, e, m) => {
+      m.EndpointID = ''
+    },
+    (_, n, e) => {
+      e.IPAddress = ''
+    },
+    (_, n, e, m) => {
+      m.IPv4Address = '192.0.2.3/28'
+    },
+    (_, n, e) => {
+      e.IPAMConfig = {}
+    },
+    (_, n, e) => {
+      delete e.IPAMConfig
+    },
+  ])
+    await assert.rejects(check(mutate), /slot_update_topology_unsupported/)
+})
+
+test('remote dedicated restart targets full ID and requires a new running generation', async () => {
+  const { restartDedicatedWrapSlot } = await import('../../src/lib/cluster/remote-slot.mjs')
+  const vm = { id: 'vm-test', node_id: 'node' },
+    before = { id: 'a'.repeat(64), dynamicBridge: true }
+  for (const mode of ['ok', 'error', 'same', 'wrong-id']) {
+    let restarted = false
+    const ops = {
+      sessionFor: async () => ({ docker: {} }),
+      inspect: async (_, id) => ({
+        Id: mode === 'wrong-id' ? 'other' : id,
+        State: {
+          Status: 'running',
+          Paused: false,
+          StartedAt: restarted && mode !== 'same' ? 'new' : 'old',
+        },
+        Config: { Labels: { 'kin.vm.id': vm.id } },
+      }),
+      action: async (_, id, action) => {
+        assert.equal(id, before.id)
+        assert.equal(action, 'restart')
+        restarted = true
+        if (mode === 'error') throw Error('engine error')
+      },
+    }
+    if (mode === 'ok') await restartDedicatedWrapSlot(vm, before, ops)
+    else await assert.rejects(restartDedicatedWrapSlot(vm, before, ops))
+    assert.equal(restarted, mode !== 'wrong-id')
+  }
+})
+
+test('dedicated restart waits for all expected healthy slots and blocks on any drift', async () => {
+  const { waitDedicatedWrapHealth } = await import('../../src/lib/vm/slot-kernel-update.mjs')
+  for (const patch of [
+    { ready: false },
+    { ok: false },
+    { healthy: false },
+    { recovering: true },
+    { ready_slots: 19 },
+    { closed_slots: 1 },
+  ]) {
+    assert.equal(
+      (
+        await waitDedicatedWrapHealth({}, 20, {
+          timeoutMs: 0,
+          health: async () => ({
+            ok: true,
+            ready_slots: 20,
+            closed_slots: 0,
+            ...patch,
+          }),
+        })
+      ).ok,
+      false,
+    )
+  }
+  assert.equal(
+    (
+      await waitDedicatedWrapHealth({}, 20, {
+        timeoutMs: 0,
+        health: async () => ({ ok: true, ready_slots: 20, closed_slots: 0 }),
+      })
+    ).ok,
+    true,
+  )
+  for (const mode of ['ok', 'engine-error', 'not-ready', 'ip-changed']) {
+    const f = fixture()
+    const base = await f.ops.inspect()
+    let restarted = false
+    f.ops.inspect = async () => ({
+      ...base,
+      dynamicBridge: true,
+      ip: restarted && mode === 'ip-changed' ? 'new' : 'old',
+    })
+    f.ops.restartDedicated = async () => {
+      restarted = true
+      if (mode === 'engine-error') throw Error('restart')
+    }
+    f.ops.waitDedicated = async () => ({ ok: mode !== 'not-ready' })
+    assert.equal((await f.run()).ok, mode === 'ok')
+    assert.equal(restarted, true)
+    assert.ok(!f.calls.includes('restart'))
+    if (mode !== 'ok') assert.deepEqual(f.calls.slice(-2), ['block', 'release'])
+  }
+})

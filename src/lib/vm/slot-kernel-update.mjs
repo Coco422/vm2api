@@ -1,14 +1,33 @@
 import fs from 'node:fs/promises'
 import crypto from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
 import { inspectLocalSlotKernel, publishLocalSlotKernel, restartLocalSlotKernel } from './local-slot-kernel-update.mjs'
 import { isDeepStrictEqual } from 'node:util'
-import { inspectWrapUpdateTopology } from '../cluster/remote-slot.mjs'
+import { inspectWrapUpdateTopology, restartDedicatedWrapSlot } from '../cluster/remote-slot.mjs'
 import { pushKernelSelection } from '../cluster/remote-slot-files.mjs'
 import { rustKernelHealth, rustKernelPaths } from '../transport/rust-kernel-client.mjs'
 import { restartRustKernel, wrapHopInflight, expectedKernelSlots } from '../transport/rust-kernel-supervisor.mjs'
 import { slotExec } from './slot-runtime.mjs'
 import { withSlotMaintenance } from './slot-maintenance.mjs'
 import { getVm, markUnschedulable } from './vm-registry.mjs'
+
+export async function waitDedicatedWrapHealth(exec, slots, { health = rustKernelHealth, timeoutMs = 30000 } = {}) {
+  const deadline = Date.now() + timeoutMs
+  do {
+    const state = await health(exec, { timeoutMs: 1000 })
+    if (
+      state?.ok === true &&
+      state.ready !== false &&
+      state.healthy !== false &&
+      state.recovering !== true &&
+      state.ready_slots === slots &&
+      state.closed_slots === 0
+    )
+      return { ok: true }
+    if (Date.now() < deadline) await delay(250)
+  } while (Date.now() < deadline)
+  return { ok: false }
+}
 
 export async function updateSlotKernel({ project, vm, routing, watchdog, poolScheduler }, ops = {}) {
   const fail = (code) => ({ id: vm.id, ok: false, code })
@@ -64,11 +83,20 @@ export async function updateSlotKernel({ project, vm, routing, watchdog, poolSch
         if (!isDeepStrictEqual(before, await inspect(current, routing))) throw new Error('slot_update_topology_changed')
         writing = true
         if (local && !ops.restart) kernel = await restartLocalSlotKernel(exec, before)
-        else kernel = await (ops.restart || restartRustKernel)(exec)
+        else if (before.dynamicBridge) {
+          await (ops.restartDedicated || restartDedicatedWrapSlot)(current, before)
+          kernel = await (ops.waitDedicated || waitDedicatedWrapHealth)(exec, before.slots)
+        } else kernel = await (ops.restart || restartRustKernel)(exec)
       }
       if (!kernel?.ok) throw new Error('kernel_restart_failed')
       if (!isDeepStrictEqual(before, await inspect(current, routing))) throw new Error('slot_update_topology_changed')
-      return { id: vm.id, ok: true, kernel_changed: !!published.wrap?.pushed, restarted: before.running, kernel }
+      return {
+        id: vm.id,
+        ok: true,
+        kernel_changed: !!published.wrap?.pushed,
+        restarted: before.running,
+        kernel,
+      }
     }
     if (!before.running) return await apply()
     const result = await (ops.maintenance || withSlotMaintenance)({
