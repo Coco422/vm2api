@@ -40,6 +40,8 @@ function fixture(options = {}) {
       return { ok: true }
     },
     block: () => calls.push('block'),
+    beginUpdate: () => ({ tag: 'fixture' }),
+    finishUpdate: () => true,
     ...options.ops,
   }
   return { calls, run: () => updateSlotKernel(args, ops), args, ops }
@@ -398,4 +400,210 @@ test('dedicated restart waits for all expected healthy slots and blocks on any d
     assert.ok(!f.calls.includes('restart'))
     if (mode !== 'ok') assert.deepEqual(f.calls.slice(-2), ['block', 'release'])
   }
+})
+
+test('work admitted during payload transfer prevents restart and leaves the slot blocked', async () => {
+  const f = fixture()
+  let checks = 0
+  f.ops.health = async () =>
+    ++checks === 1
+      ? { ok: true, ready_slots: 2, closed_slots: 0 }
+      : { ok: true, ready_slots: 1, closed_slots: 0, memory: { running: 1 } }
+  assert.equal((await f.run()).ok, false)
+  assert.deepEqual(f.calls, ['hold', 'publish', 'block', 'release'])
+})
+
+test('legacy overcount exception requires independent native and memory counters exactly', async () => {
+  const { legacyWrapCounterIdle } = await import('../../src/lib/vm/slot-kernel-update.mjs')
+  const h = {
+    ok: true,
+    healthy: true,
+    recovering: false,
+    ready_slots: 28,
+    closed_slots: 0,
+    native_host: { protocol_version: 2, slots: 20 },
+    memory: { native_host: { protocol_version: 2, slots: 20 }, running: 0, pending: 0, inflight_payload: 0 },
+  }
+  assert.equal(legacyWrapCounterIdle(h, 20), true)
+  for (const key of ['running', 'pending', 'inflight_payload']) {
+    for (const value of [undefined, null, 1, -1, '0', false]) {
+      const bad = structuredClone(h)
+      bad.memory[key] = value
+      assert.equal(legacyWrapCounterIdle(bad, 20), false)
+    }
+  }
+  for (const change of [
+    (x) => {
+      x.ready_slots = 19
+    },
+    (x) => {
+      x.closed_slots = 1
+    },
+    (x) => {
+      x.healthy = false
+    },
+    (x) => {
+      x.native_host.slots = 28
+    },
+    (x) => {
+      x.memory.native_host.protocol_version = 1
+    },
+    (x) => {
+      delete x.memory.native_host
+    },
+  ]) {
+    const bad = structuredClone(h)
+    change(bad)
+    assert.equal(legacyWrapCounterIdle(bad, 20), false)
+  }
+  assert.equal(legacyWrapCounterIdle(h, 28), false)
+})
+
+async function remoteFixture(t) {
+  const fs = await import('node:fs/promises'),
+    os = await import('node:os'),
+    path = await import('node:path'),
+    crypto = await import('node:crypto')
+  const f = fixture()
+  f.args.project = await fs.mkdtemp(path.join(os.tmpdir(), 'forward-slot-test-'))
+  t.after(() => fs.rm(f.args.project, { recursive: true, force: true }))
+  f.args.vm.node_id = 'node'
+  f.args.vm.runtime = { container: 'kin-fixture', container_id: 'old' }
+  const dir = path.join(f.args.project, 'vms', f.args.vm.id, 'run')
+  await fs.mkdir(dir, { recursive: true })
+  await fs.writeFile(path.join(dir, 'kernel.json'), '{}')
+  const before = {
+    id: 'old',
+    running: true,
+    slots: 20,
+    dynamicBridge: true,
+    configSha: crypto.createHash('sha256').update('{}').digest('hex'),
+  }
+  f.ops.inspect = async () => before
+  f.ops.health = async () => ({ ok: true, ready_slots: 20, closed_slots: 0 })
+  f.ops.restartDedicated = async () => f.calls.push('restart')
+  f.ops.waitDedicated = async () => ({ ok: true })
+  return { f, before }
+}
+
+test('legacy idle proof is pinned across two health samples and payload publication', async (t) => {
+  for (const mode of ['ok', 'unpinned', 'new-cli', 'busy-memory', 'node-busy']) {
+    const { f } = await remoteFixture(t)
+    const h = {
+      ok: true,
+      healthy: true,
+      recovering: false,
+      ready_slots: 28,
+      closed_slots: 0,
+      cli_pid: 20,
+      native_host: { protocol_version: 2, slots: 20 },
+      memory: { native_host: { protocol_version: 2, slots: 20 }, running: 0, pending: 0, inflight_payload: 0 },
+    }
+    let reads = 0,
+      proofs = 0
+    f.ops.health = async () => {
+      const row = structuredClone(h)
+      if (++reads === 2 && mode === 'new-cli') row.cli_pid = 21
+      if (mode === 'busy-memory') row.memory.running = 1
+      return row
+    }
+    f.ops.legacyIdleKernel = async (_vm, top, expected) => {
+      assert.equal(top.slots, 20)
+      proofs++
+      if (mode === 'node-busy') f.args.poolScheduler.vmInflight.set(f.args.vm.id, 1)
+      return mode === 'unpinned' ? null : { generation: 'same' }
+    }
+    const result = await f.run()
+    assert.equal(result.ok, mode === 'ok', mode)
+    assert.equal(f.calls.includes('publish'), mode === 'ok', mode)
+    if (mode === 'ok') assert.equal(proofs, 4)
+  }
+})
+
+test('legacy migration persists only the new runtime identity after health and preservation checks', async (t) => {
+  for (const mode of ['ok', 'health-fail', 'missing-record', 'topology-drift']) {
+    const { f, before } = await remoteFixture(t)
+    before.legacyWrap = { profile: 'private-memory-only' }
+    let migrated = false
+    f.ops.inspect = async () =>
+      migrated
+        ? {
+            ...Object.fromEntries(Object.entries(before).filter(([k]) => !['legacyWrap', 'dynamicBridge'].includes(k))),
+            id: 'new',
+            ...(mode === 'topology-drift' ? { slots: 21 } : {}),
+          }
+        : before
+    f.ops.saveMigration = async (r) => f.calls.push('receipt:' + r.stage)
+    f.ops.migrateLegacy = async (_vm, top, receipt) => {
+      assert.equal(top, before)
+      f.calls.push('migrate')
+      await receipt({ stage: 'fenced' })
+      migrated = true
+      return { oldId: 'old', newId: 'new', backup: 'retained', startedAt: 'new-start' }
+    }
+    f.ops.waitDedicated = async () => {
+      f.calls.push('ready')
+      return { ok: mode !== 'health-fail' }
+    }
+    f.ops.persistMigration = (_project, id, patch) => {
+      f.calls.push('persist')
+      if (mode === 'missing-record') return null
+      const record = structuredClone(f.args.vm)
+      patch(record)
+      assert.equal(record.runtime.container_id, 'new')
+      assert.equal(record.runtime.started_at, 'new-start')
+      return record
+    }
+    const r = await f.run()
+    assert.equal(r.ok, mode === 'ok', mode)
+    assert.equal(f.calls.includes('receipt:verified'), mode === 'ok', mode)
+    if (mode !== 'ok') assert.equal(f.calls.at(-2), 'block')
+    if (mode === 'ok') assert.deepEqual(r.container_migration, { old_id: 'old', new_id: 'new', backup: 'retained' })
+  }
+})
+
+test('partial updates use persistent maintenance failure rather than an automatically recoverable start fault', async () => {
+  const f = fixture()
+  f.ops.publish = async () => ({ ok: false })
+  let reason
+  f.ops.block = (_project, _id, value, detail) => {
+    reason = value
+    assert.equal(detail.code, 'slot_update_incomplete')
+  }
+  assert.equal((await f.run()).ok, false)
+  assert.equal(reason, 'maintenance_failed')
+})
+
+test('persistent update marker survives controller restart and completion restores the prior fault and tenant pause', async (t) => {
+  const fs = await import('node:fs/promises'),
+    os = await import('node:os'),
+    path = await import('node:path')
+  const { beginSlotUpdate, finishSlotUpdate } = await import('../../src/lib/vm/slot-kernel-update.mjs')
+  const project = await fs.mkdtemp(path.join(os.tmpdir(), 'persistent-update-'))
+  t.after(() => fs.rm(project, { recursive: true, force: true }))
+  await fs.mkdir(path.join(project, 'vms'))
+  const file = path.join(project, 'vms', 'vm-test.json'),
+    prior = { reason: 'credential_refresh_failed', detail: { code: 'fixture' }, at: 'earlier' }
+  await fs.writeFile(
+    file,
+    JSON.stringify({
+      id: 'vm-test',
+      status: 'paused',
+      schedule_off: true,
+      schedule_off_reason: 'tenant_paused',
+      unschedulable: prior,
+    }),
+  )
+  const pending = beginSlotUpdate(project, 'vm-test')
+  let record = JSON.parse(await fs.readFile(file))
+  assert.equal(record.unschedulable.reason, 'maintenance_failed')
+  assert.equal(record.unschedulable.detail.code, 'slot_update_in_progress')
+  assert.equal(record.schedulable, false)
+  assert.throws(() => beginSlotUpdate(project, 'vm-test'), /slot_update_pending/)
+  finishSlotUpdate(project, 'vm-test', pending)
+  record = JSON.parse(await fs.readFile(file))
+  assert.deepEqual(record.unschedulable, prior)
+  assert.equal(record.schedule_off, true)
+  assert.equal(record.schedule_off_reason, 'tenant_paused')
+  assert.throws(() => beginSlotUpdate(project, 'missing'), /slot_update_superseded/)
 })

@@ -49,3 +49,9 @@ python3 deploy/build-cli-memory.py \
 租户暂停属于调度状态，不能据面板 `paused` 判定 Docker 已物理暂停；带有明确租户暂停标记且 Docker 实际运行的槽可以保持暂停完成升级。物理暂停和不支持的停机布局需另行核验，不自动启动。运行槽发布后须独立核对同一容器 ID、RAM/swap、配置摘要、暂停原因、实际出口以及 `/proc` 中实际映射的 CLI/内核字节，磁盘文件或主控镜像更新不代表进程已经更新。部分发布、重启或后续拓扑校验失败时保留故障禁调度，由现场核验后恢复，不能直接清除租户暂停。
 
 远端在役 wrap 槽若使用 Docker 动态 IPv4，仅在专属 bridge 名称、VM 归属标签、禁用 masquerade/ICC、唯一 endpoint、容器及网络双方的 endpoint ID 和 IPv4 全部吻合时允许原地更新。单槽自然排空后按完整容器 ID 重启，等所有内核槽就绪并核对原网络 ID、IP、出口 helper、资源及配置。重启失败或拓扑变化会使该槽禁调度。现场另验实际出口。该路径只适用于物理运行且未暂停的容器。
+
+11/29 现场另发现只读旧容器从镜像内 `/opt/kin/kin-kernel` 启动，挂载的 `/opt/kin-live` 更新无法替换其内核。这类布局仅在精确命令、旧包装器及内核 SHA、VM 专属网络和绑定目录全部吻合时，采用专用向前迁移：持有同一生命周期锁与维护标记，复制原完整 Config/HostConfig/Mounts，固定原镜像 ID，仅将启动路径改为 `/opt/kin-live/kin-kernel`；保留原 IP、MAC、网桥和出口 helper。旧容器按完整 ID 禁用自启、停止并改名保留，新容器沿用原名；创建后先核配置，启动后再核实际运行制品和所有 20 个就绪槽，最后仅更新 VM 的运行派生 ID/启动时间。失败不重新启动旧容器，按无凭据的阶段回执前向修复。
+
+更新在第一次修改载荷前持久写入 `maintenance_failed / slot_update_in_progress`，防止主控异常退出后临时维护标记超时而恢复接单。成功按唯一标签恢复先前系统故障状态，保留当前租户暂停；部分失败保留 `maintenance_failed / slot_update_incomplete`，不能仅凭健康响应自动解除。载荷传输后、实际重启前再次检查在途，避免维护状态传播期间的迟到工作被中断。
+
+旧内核还可能出现 native 实际 20 槽但 ready 计数错误增至 28 或 38 的现象。例外仅允许精确的旧内核执行映射摘要、PID 启动时间与 Docker 代际保持，且两次健康采样均为 native protocol 2 / 20 槽、相同的超额 ready 计数 / 0 closed、同一 CLI PID，独立 running/pending/inflight_payload 严格为 0，主控与 wrap hop 在途也为 0。发布后复查同一执行映射与代际，重启后仍要求 20 槽全部就绪；不能把任意 `ready >= 20` 当成空闲。
