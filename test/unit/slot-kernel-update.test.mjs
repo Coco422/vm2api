@@ -225,7 +225,7 @@ test('remote dynamic IPv4 requires the owned single-endpoint isolated bridge', a
       HostConfig: { NetworkMode: 'host' },
     },
   }
-  async function check(change) {
+  async function check(change, capture) {
     const { slot, net, helper } = structuredClone(original)
     change?.(slot, net, slot.NetworkSettings.Networks[names.network], net.Containers[cid])
     return inspectWrapUpdateTopology(
@@ -235,6 +235,7 @@ test('remote dynamic IPv4 requires the owned single-endpoint isolated bridge', a
         sessionFor: async () => ({ host: { root: '/root' } }),
         inspect: async (_, name) => (name === names.egress ? helper : slot),
         inspectNetwork: async () => net,
+        capture,
         readConfig: async () =>
           JSON.stringify({
             vm_id: id,
@@ -245,6 +246,25 @@ test('remote dynamic IPv4 requires the owned single-endpoint isolated bridge', a
       },
     )
   }
+  function legacySlot(slot, net, endpoint) {
+    slot.Name = '/fixture'
+    slot.Image = 'sha256:' + 'b'.repeat(64)
+    slot.Config.Cmd = ['/opt/kin/kin-kernel', '--gateway-worker', '--config', '/run/kin/kernel.json']
+    slot.HostConfig.ReadonlyRootfs = true
+    endpoint.MacAddress = '02:42:c0:00:02:02'
+    net.Id = endpoint.NetworkID = 'c'.repeat(64)
+  }
+  const wrapper = 'b9accdf6411d78e161f539f0811bae1dae225800d9c01d4f075690ad8c2fb367'
+  const telemetry = 'f57d4e71081bbca0b5bc2ba15886a7149c3e34c256a890ec51e084a9fcd14288'
+  const capture = (kernel, shim = wrapper) => async (_, target) => {
+    assert.equal(target, cid)
+    return { exitCode: 0, stdout: shim + '  /opt/kin/kin-kernel\n' + kernel + '  /opt/kin/kin-kernel.bin\n' }
+  }
+  for (const known of [telemetry, '25cd83e35466d914d109c627d10a6e6e88bb4e8df1e3f9288dc0dcc18ae108ca']) {
+    assert.equal((await check(legacySlot, capture(known))).legacyWrap.oldId, cid)
+  }
+  await assert.rejects(check(legacySlot, capture('0'.repeat(64))), /topology_unsupported/)
+  await assert.rejects(check(legacySlot, capture(telemetry, '0'.repeat(64))), /topology_unsupported/)
   assert.equal((await check()).dynamicBridge, true)
   for (const mutate of [
     (s) => {

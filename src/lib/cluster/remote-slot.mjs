@@ -2355,6 +2355,7 @@ export async function inspectWrapUpdateTopology(
     inspect = inspectContainerOrNull,
     inspectNetwork = inspectNetworkOrNull,
     readConfig = readRemoteFileNoFollow,
+    capture = execCapture,
   } = {},
 ) {
   const unsupported = () => {
@@ -2370,7 +2371,7 @@ export async function inspectWrapUpdateTopology(
   const dynamicIp = dynamicWrapAddress(vm, slot, net, endpoint)
   const legacyWrap = dynamicIp && legacyWrapProfile(slot)
   if (legacyWrap) {
-    const result = await execCapture(session.docker, slot.Id, [
+    const result = await capture(session.docker, slot.Id, [
       'sh',
       '-c',
       'test ! -L /opt/kin/kin-kernel && test ! -L /opt/kin/kin-kernel.bin && sha256sum /opt/kin/kin-kernel /opt/kin/kin-kernel.bin',
@@ -2380,7 +2381,10 @@ export async function inspectWrapUpdateTopology(
       result.exitCode !== 0 ||
       lines.length !== 2 ||
       lines[0] !== 'b9accdf6411d78e161f539f0811bae1dae225800d9c01d4f075690ad8c2fb367  /opt/kin/kin-kernel' ||
-      lines[1] !== '25cd83e35466d914d109c627d10a6e6e88bb4e8df1e3f9288dc0dcc18ae108ca  /opt/kin/kin-kernel.bin'
+      ![
+        '25cd83e35466d914d109c627d10a6e6e88bb4e8df1e3f9288dc0dcc18ae108ca  /opt/kin/kin-kernel.bin',
+        'f57d4e71081bbca0b5bc2ba15886a7149c3e34c256a890ec51e084a9fcd14288  /opt/kin/kin-kernel.bin',
+      ].includes(lines[1])
     )
       unsupported()
   }
