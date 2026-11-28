@@ -23,7 +23,13 @@ export function createRequestAuth({ cfg, apiKeyStore, panelUsers, allowRate, jso
     return false
   }
 
-  function authenticate(req, res, allowPanelSession, { keyGate = true, buyer = false, optionalBuyer = false } = {}) {
+  function authenticate(
+    req,
+    res,
+    allowPanelSession,
+    { keyGate = true, buyer = false, optionalBuyer = false } = {},
+    useAsync = false,
+  ) {
     req.presentedApiKey = extractApiKey(req)
     const token = allowPanelSession ? extractPanelToken(req) || req.presentedApiKey : req.presentedApiKey
     if (!token) {
@@ -90,31 +96,52 @@ export function createRequestAuth({ cfg, apiKeyStore, panelUsers, allowRate, jso
     }
 
     // Managed multi-keys (sub2api-style)
-    const managed = apiKeyStore.authenticate(token)
-    if (!managed.ok) {
-      return rejectAuth(
-        req,
-        res,
-        makeError({
-          type: ErrorType.AUTH,
-          code: ErrorCode.INVALID_API_KEY,
-          message: 'Invalid credentials',
-          status: 401,
-        }),
-      )
+    const finishManaged = (managed) => {
+      if (!managed.ok)
+        return rejectAuth(
+          req,
+          res,
+          makeError({
+            type: ErrorType.AUTH,
+            code: ErrorCode.INVALID_API_KEY,
+            message: 'Invalid credentials',
+            status: 401,
+          }),
+        )
+      const keyError = validateManagedKey?.(req, managed.record)
+      if (keyError) return rejectAuth(req, res, keyError)
+      const gate = keyGate
+        ? useAsync && apiKeyStore.canAcceptAsync
+          ? apiKeyStore.canAcceptAsync(managed.record)
+          : apiKeyStore.canAccept(managed.record)
+        : { ok: true }
+      const finishGate = (value) => {
+        if (!value.ok) return rejectAuth(req, res, makeApiKeyGateError(value))
+        req.apiKeyKind = 'managed'
+        req.apiKeyRecord = managed.record
+        return true
+      }
+      return gate?.then ? gate.then(finishGate) : finishGate(gate)
     }
-    const keyError = validateManagedKey?.(req, managed.record)
-    if (keyError) return rejectAuth(req, res, keyError)
-    const gate = keyGate ? apiKeyStore.canAccept(managed.record) : { ok: true }
-    if (!gate.ok) {
-      return rejectAuth(req, res, makeApiKeyGateError(gate))
+    const managed =
+      useAsync && apiKeyStore.authenticateAsync ? apiKeyStore.authenticateAsync(token) : apiKeyStore.authenticate(token)
+    return managed?.then ? managed.then(finishManaged) : finishManaged(managed)
+  }
+
+  async function protocolAsync(req, res, options = {}) {
+    const keyGate = options.keyGate !== false
+    if (req._authVerified && (!keyGate || req._authVerifiedWithGate)) return true
+    const ok = await authenticate(req, res, false, options, true)
+    if (ok) {
+      req._authVerified = true
+      req._authVerifiedWithGate = Boolean(req._authVerifiedWithGate || keyGate)
     }
-    req.apiKeyKind = 'managed'
-    req.apiKeyRecord = managed.record
-    return true
+    return ok
   }
 
   return {
+    requireProtocolAuthAsync: protocolAsync,
+    requireAuthAsync: (req, res, options) => Promise.resolve(authenticate(req, res, true, options, true)),
     requireAuth: (req, res, options) => authenticate(req, res, true, options),
     requireProtocolAuth: (req, res, options) => authenticate(req, res, false, options),
   }

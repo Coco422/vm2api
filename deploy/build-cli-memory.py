@@ -53,7 +53,7 @@ def patch_source(source):
     event: { type: "kin_outbound_headers", headers }
   }), () => runJob(''',
                           'slot.task = withOutboundHeaders(makeJobOutboundReporter(jobId, slot.id), () => runJob(')
-    needle = 'function startJob(slots, slotIdArg, jobId, request3, hostOptions, requestContext) {'
+    needle = 'function startJob(slots, slotIdArg, jobId, request3, hostOptions, requestContext, promptSpec) {'
     source = replace_once(source, needle, '''function makeJobOutboundReporter(jobId, slotId) {
   return (headers) => writeStdout({
     type: "stream_event", job_id: jobId, slot_id: slotId,

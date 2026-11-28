@@ -1,4 +1,4 @@
-import { cragShopRoute } from './crag-shop.mjs'
+import { cragShopRoute, geminiCragShopRoute } from './crag-shop.mjs'
 
 /**
  * Panel RBAC.
@@ -178,7 +178,7 @@ export function authorizePanelRoute(method, path, role) {
   const m = String(method || 'GET').toUpperCase()
   const p = String(path || '')
 
-  const shopRoute = cragShopRoute(m, p)
+  const shopRoute = cragShopRoute(m, p) ?? geminiCragShopRoute(m, p)
   if (shopRoute) return { ok: false, role: r, code: 'forbidden', message: 'Forbidden' }
 
   if (/^\/api\/panel\/vms\/[^/]+\/migration(?:\/|$)/.test(p)) {

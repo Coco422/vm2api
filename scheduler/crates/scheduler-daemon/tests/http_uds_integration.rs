@@ -41,6 +41,8 @@ fn sample_snapshot(num_nodes: usize, conc: u32) -> ConfigSnapshot {
                 ..Default::default()
             },
             enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
         });
         members.push(PoolMemberConfig {
             node_key: CompactString::from(&key),
@@ -97,6 +99,9 @@ fn make_acquire(req_id: &str, sid: &str, mid: Option<&str>) -> AcquireRequest {
         is_admin_diagnostic: false,
         pin_node_key: None,
         exclude_nodes: vec![],
+        keep_pin_on_model_gate: false,
+        model_gated_node_keys: vec![],
+        skip_session_gate: false,
     }
 }
 

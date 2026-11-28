@@ -797,6 +797,7 @@ test('an owned-slot usage query reads official windows without using a card or w
     platform: 'anthropic',
     family: 'claude',
     claude: { mode: 'oauth', has_access: true, account_uuid: accountId },
+    proxy: { type: 'socks5', host: '127.0.0.1', port: 9 },
   }
   writeVm(root, vm)
   const stub = path.join(root, 'docker.cjs')
@@ -811,7 +812,7 @@ const fs = require('node:fs')
 const argv = process.argv.slice(2)
 const op = argv[argv.indexOf('oauth') + 1]
 fs.appendFileSync(${JSON.stringify(calls)}, op + '\\n')
-if (argv[0] !== 'exec' || !['profile', 'usage'].includes(op)) process.exit(2)
+if (argv[0] !== 'oauth' || !['profile', 'usage'].includes(op)) process.exit(2)
 const reading = JSON.parse(fs.readFileSync(${JSON.stringify(settings)}, 'utf8'))
 if (op === 'usage' && reading.owner) {
   const file = ${JSON.stringify(path.join(root, 'vms', `${id}.json`))}
@@ -825,11 +826,11 @@ process.stdout.write(JSON.stringify({ ok: status === 200, status, body }) + '\\n
 `,
     { mode: 0o700 },
   )
-  const docker = process.env.KIN_DOCKER_BIN
-  process.env.KIN_DOCKER_BIN = stub
+  const docker = process.env.KIN_PANEL_WORKER_BIN
+  process.env.KIN_PANEL_WORKER_BIN = stub
   t.after(() => {
-    if (docker === undefined) delete process.env.KIN_DOCKER_BIN
-    else process.env.KIN_DOCKER_BIN = docker
+    if (docker === undefined) delete process.env.KIN_PANEL_WORKER_BIN
+    else process.env.KIN_PANEL_WORKER_BIN = docker
   })
   const url = `/api/panel/vms/${id}/usage/query`
   const scheduling = []

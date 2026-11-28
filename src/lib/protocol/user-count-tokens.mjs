@@ -11,23 +11,24 @@ import { RefusalSessionBlocksRepo } from '../db/repos/refusal-session-blocks-rep
 import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 import { findAccount } from '../admin/panel-api.mjs'
 import { readJevConfig, scopeAccountFromVm } from './jev-intercept.mjs'
-import { runProtocolIntercept } from './intercept-gate.mjs'
+import { recordUpstream400SessionBlock, runProtocolIntercept } from './intercept-gate.mjs'
 import { inboundBodyLimit, readRoutingConfigFile } from '../core/config.mjs'
-import {
-  detectProxiedOfficialCcFromRouting,
-  isOfficialClaudeCodeTraffic,
-  isProxiedOfficialClaudeCode,
-} from '../identity/crs-persona.mjs'
+import { verifyOfficialClaudeCode } from '../identity/official-cc-verifier.mjs'
 import {
   claudeCodeOnlyError,
   claudeCodeOnlyFromRouting,
   isClaudeCodeFamilyRequest,
 } from '../identity/claude-code-only.mjs'
+import { toStandardAnthropicBody } from './anthropic-policy.mjs'
+import { rectifyCrag321Request } from './crag-321-rectifier.mjs'
+import { relocateThirdPartySystem } from './third-party-system.mjs'
+import { foldThirdPartyRoleSystemMessages } from './outbound-attempt.mjs'
 import { canCountTokens, canOfficialUsage, credentialModeOfVm, isApiKeyMode } from '../oauth/credential-mode.mjs'
 import { attachUsageFetchMeta, getUsageCache, getUsageFetchMeta } from '../oauth/usage-cache.mjs'
 import { probeAccount } from '../oauth/usage-probe.mjs'
 import { isOfficialUsageRateLimited, shouldHopOfficialUsage } from '../oauth/crs-usage-probe.mjs'
-import { countTokensViaWorker } from '../transport/go-worker-client.mjs'
+import { countTokensViaKernel, countTokensViaWorker, extractCragCallerHeaders } from '../transport/go-worker-client.mjs'
+import { peekRustHealth } from '../transport/kernel-router.mjs'
 import { apiKeyBetaHeader, setupTokenBetaHeader } from './claude-code-betas.mjs'
 import { listQuotaFromHeaders, publicUsageWindow, usageWindowsEmpty } from '../pool/quota-window.mjs'
 import { ownerScopeFromRequest, vmMatchesOwnerScope } from '../admin/resource-owner.mjs'
@@ -40,6 +41,7 @@ import { isCodexVm } from '../vm/vm-kind.mjs'
 import { summarizeCodexSlot } from '../vm/codex-slot.mjs'
 import { pickCodexSlots } from '../pool/codex-slot-pool.mjs'
 import { detectInboundPlatform } from './platform-detect.mjs'
+import { isAntigravityRoutedModel } from '../gemini/model-catalog.mjs'
 import { blockedClientError, blockedClientFor } from '../identity/blocked-clients.mjs'
 import { resolveInboundIdentity } from '../identity/identity-rewrite.mjs'
 
@@ -179,7 +181,26 @@ function sendPoolFail(res, json, peeked) {
   return json(res, mapped.status, mapped.body)
 }
 
-function distillContext(req, inbound, { effectivePool = null, routing: routingArg = null, nodeProvider = null } = {}) {
+export function sanitizeThirdPartyCountTokensBody(body, { routing = null } = {}) {
+  if (!body || typeof body !== 'object') return body
+  const relocated = relocateThirdPartySystem(body, { onlyForeign: false })
+  const folded = foldThirdPartyRoleSystemMessages(relocated.moved ? relocated.body : body)
+  const standard = toStandardAnthropicBody(folded, {
+    official: false,
+    rewriteTools: routing?.compatibility?.tool_name_rewrite !== false,
+    preserveToolNames: false,
+  })
+  const out = { ...standard.body }
+  // /v1/messages/count_tokens rejects max_tokens (added by sanitizeAnthropicBody default).
+  delete out.max_tokens
+  return out
+}
+
+function distillContext(
+  req,
+  inbound,
+  { effectivePool = null, routing: routingArg = null, nodeProvider = null, official: officialOverride = null } = {},
+) {
   let routing = routingArg
   if (!routing) {
     try {
@@ -189,8 +210,10 @@ function distillContext(req, inbound, { effectivePool = null, routing: routingAr
     }
   }
   const official =
-    isOfficialClaudeCodeTraffic(req?.headers || {}, inbound) ||
-    (detectProxiedOfficialCcFromRouting(routing || {}) && isProxiedOfficialClaudeCode(inbound, req?.headers || {}))
+    typeof officialOverride === 'boolean'
+      ? officialOverride
+      : verifyOfficialClaudeCode(req?.headers || {}, inbound, { routing: routing || {}, countTokens: true })
+          .official === true
   const zeroInject = isPoolZeroInjectMode(effectivePool, routing || {}, { nodeProvider })
   return { official, zeroInject }
 }
@@ -253,6 +276,7 @@ export async function blockCountTokensBeforeHop(req, inbound, deps = {}) {
       effectivePool: deps.effectivePool || null,
       routing: deps.routing || null,
       nodeProvider: deps.nodeProvider || null,
+      official: deps.official,
     }),
     distillRules: deps.cfg?.distill,
     policy: refusalPolicy(deps),
@@ -264,6 +288,117 @@ export async function blockCountTokensBeforeHop(req, inbound, deps = {}) {
     account: deps.account || null,
   })
   return { error: decision?.action === 'block' ? decision.error : null, wait: decision.wait === true }
+}
+
+function slotCapabilitiesForCountTokens(peeked, deps) {
+  const sources = [
+    peeked?.workerStatus?.capabilities,
+    peeked?.state?.worker_status?.capabilities,
+    peeked?.exec?.workerStatus?.capabilities,
+    peeked?.vm?.workerStatus?.capabilities,
+    peeked?.vm?.worker_status?.capabilities,
+    peeked?.vm?.runtime?.capabilities,
+    peeked?.vm?.kernel_installation?.capabilities,
+    peekRustHealth(peeked?.exec, 60_000)?.health?.capabilities,
+  ]
+  for (const caps of sources) {
+    if (Array.isArray(caps) && caps.length) return caps
+  }
+  if (typeof deps?.slotCapabilities === 'function') {
+    const caps = deps.slotCapabilities(peeked)
+    if (Array.isArray(caps)) return caps
+  }
+  return []
+}
+
+function sendCountTokensHopResult(res, json, hop, { preserveOfficialErrors = false } = {}) {
+  const forwardHeaders = hop?.headers && typeof hop.headers === 'object' ? { ...hop.headers } : null
+  if (!hop?.ok) {
+    const status = hop?.status && hop.status >= 400 ? hop.status : 502
+    // Upstream limit / overload: same mapping and Retry-After as Messages.
+    if (status === 429 || status === 529) {
+      const mapped = mapUpstreamError(status, hop?.body, forwardHeaders || {})
+      const mergedHeaders = forwardHeaders ? { ...forwardHeaders } : {}
+      const hasRetryAfter = Object.keys(mergedHeaders).some((k) => k.toLowerCase() === 'retry-after')
+      if (mapped.retryAfterSec) {
+        if (!hasRetryAfter) mergedHeaders['retry-after'] = String(mapped.retryAfterSec)
+        res.setHeader?.('retry-after', String(mapped.retryAfterSec))
+      }
+      return forwardHeaders
+        ? json(res, mapped.status, mapped.body, mergedHeaders)
+        : json(res, mapped.status, mapped.body)
+    }
+    if (preserveOfficialErrors && hop?.body?.type === 'error' && hop.body.error && typeof hop.body.error === 'object') {
+      return forwardHeaders ? json(res, status, hop.body, forwardHeaders) : json(res, status, hop.body)
+    }
+    const err = hop?.body?.error || {}
+    const errBody = makeError({
+      type: err.type || ErrorType.UPSTREAM,
+      code: err.code || 'count_tokens_failed',
+      message: err.message || 'count_tokens 失败',
+      status,
+    }).body
+    return forwardHeaders ? json(res, status, errBody, forwardHeaders) : json(res, status, errBody)
+  }
+  const raw = hop.body && typeof hop.body === 'object' ? hop.body : {}
+  const inputTokens = Number(raw.input_tokens)
+  const payload = { ...raw, input_tokens: Number.isFinite(inputTokens) ? inputTokens : 0 }
+  return forwardHeaders ? json(res, 200, payload, forwardHeaders) : json(res, 200, payload)
+}
+
+export function estimateGeminiCountTokens(body = {}) {
+  let chars = 0
+  let nonAscii = 0
+  let mediaTokens = 0
+  const addText = (val) => {
+    if (typeof val !== 'string' || !val) return
+    chars += val.length
+    for (let i = 0; i < val.length; i += 1) {
+      if (val.charCodeAt(i) > 0x7f) nonAscii += 1
+    }
+  }
+  const addContent = (content) => {
+    if (typeof content === 'string') {
+      addText(content)
+      return
+    }
+    if (!Array.isArray(content)) return
+    for (const block of content) {
+      if (typeof block === 'string') {
+        addText(block)
+      } else if (block && typeof block === 'object') {
+        if (typeof block.text === 'string') addText(block.text)
+        if (typeof block.thinking === 'string') addText(block.thinking)
+        if (block.type === 'tool_use') {
+          addText(block.name)
+          if (block.input != null) addText(JSON.stringify(block.input))
+        } else if (block.type === 'tool_result') {
+          addContent(block.content)
+        } else if (block.type === 'image' || block.type === 'document') {
+          mediaTokens += 258
+        }
+      }
+    }
+  }
+  addContent(body.system)
+  if (Array.isArray(body.tools)) {
+    for (const tool of body.tools) {
+      if (!tool || typeof tool !== 'object') continue
+      addText(tool.name)
+      addText(tool.description)
+      if (tool.input_schema != null) addText(JSON.stringify(tool.input_schema))
+    }
+  }
+  if (Array.isArray(body.messages)) {
+    for (const msg of body.messages) {
+      if (!msg || typeof msg !== 'object') continue
+      addContent(msg.content)
+    }
+  }
+  const ascii = Math.max(0, chars - nonAscii)
+  const textTokens = Math.ceil(ascii / 4 + nonAscii / 1.5)
+  const overhead = (Array.isArray(body.messages) ? body.messages.length * 4 : 0) + 3
+  return Math.max(1, textTokens + mediaTokens + overhead)
 }
 
 export async function handleUserCountTokens(req, res, deps) {
@@ -295,21 +430,92 @@ export async function handleUserCountTokens(req, res, deps) {
   if (!parsed.ok) return json(res, parsed.error.status, parsed.error.body)
   const modelDenied = keyModelError(req, parsed.body.model, { anthropic: true })
   if (modelDenied) return json(res, modelDenied.status, modelDenied.body)
+
+  const requestedPoolId = requestedPoolIdFromHeaders(req?.headers || {})
+  const keyRec = req?.apiKeyRecord || null
+  const explicitPoolIntent =
+    Boolean(requestedPoolId) ||
+    keyRec?.pool_binding_mode === 'strict_pool' ||
+    Boolean(keyRec?.default_pool_id) ||
+    (Array.isArray(keyRec?.allowed_pool_ids) && keyRec.allowed_pool_ids.length > 0)
+  const isGeminiCountTokens =
+    isAntigravityRoutedModel(parsed.body.model) || (req?.apiKeyKind === 'managed' && keyRec?.group_type === 'gemini')
+
+  if (isGeminiCountTokens) {
+    const ownerScope = ownerScopeFromRequest(req, deps.apiKeyStore?.users || null)
+    let geminiEnvs = Array.isArray(deps.geminiEnvs) ? deps.geminiEnvs : null
+    if (!geminiEnvs && typeof deps.geminiScheduler?.catalog === 'function' && explicitPoolIntent) {
+      try {
+        const cat = await deps.geminiScheduler.catalog({ ownerScope })
+        if (Array.isArray(cat?.accounts)) geminiEnvs = cat.accounts
+      } catch {}
+    }
+    let gemPoolAccess = null
+    if (deps.poolsRepo || isDbOpen() || explicitPoolIntent) {
+      gemPoolAccess = resolvePoolAccessForKey({
+        key: keyRec,
+        apiKeyKind: req?.apiKeyKind || null,
+        requestedPoolId,
+        model: parsed.body.model,
+        poolsRepo: deps.poolsRepo || null,
+        geminiEnvs,
+        ownerScope,
+      })
+      if (!gemPoolAccess.ok) {
+        const err = makeError({
+          type: ErrorType.PERMISSION,
+          code: gemPoolAccess.code || 'pool_unavailable',
+          message: gemPoolAccess.message || '分组池不可用',
+          status: gemPoolAccess.status || 403,
+        })
+        return json(res, gemPoolAccess.status || 403, err.body)
+      }
+    }
+    const keyScope = keyScopeFromRequest(req)
+    const poolGrantsGemini =
+      gemPoolAccess && !gemPoolAccess.legacy && (gemPoolAccess.allowedGeminiEnvIds?.length || 0) > 0
+    if (
+      req?.apiKeyKind === 'managed' &&
+      keyScope.group_type !== 'gemini' &&
+      keyScope.group_type !== 'all' &&
+      !poolGrantsGemini
+    ) {
+      return sendPoolFail(res, json, { code: ErrorCode.KEY_GROUP_MISMATCH, group_type: keyScope.group_type })
+    }
+    const gate = await blockCountTokensBeforeHop(req, parsed.body, {
+      ...deps,
+      rawInbound: inbound,
+      effectivePool: gemPoolAccess?.effectivePool || null,
+      routing,
+      nodeProvider: 'google',
+      official: false,
+    })
+    if (gate?.error) {
+      if (gate.error.retryAfterSec) res.setHeader?.('retry-after', String(gate.error.retryAfterSec))
+      return json(res, gate.error.status, gate.error.body)
+    }
+    return json(res, 200, { input_tokens: estimateGeminiCountTokens(parsed.body) })
+  }
+
+  const targetPlatform = detectInboundPlatform(parsed.body.model).platform || 'anthropic'
+  const ccVerdict =
+    targetPlatform === 'anthropic'
+      ? verifyOfficialClaudeCode(req?.headers || {}, inbound, { routing: routing || {}, countTokens: true })
+      : { official: false }
+  const officialTraffic = ccVerdict.official === true
   if (
     claudeCodeOnlyFromRouting(routing) &&
-    detectInboundPlatform(parsed.body.model).platform === 'anthropic' &&
-    !isClaudeCodeFamilyRequest(req?.headers || {}, inbound, { countTokens: true })
+    targetPlatform === 'anthropic' &&
+    !isClaudeCodeFamilyRequest(req?.headers || {}, inbound, { routing, countTokens: true })
   ) {
     const err = claudeCodeOnlyError()
     return json(res, err.status, err.body)
   }
-  const blockedClient =
-    detectInboundPlatform(parsed.body.model).platform === 'anthropic' ? blockedClientFor(inbound, routing) : null
+  const blockedClient = targetPlatform === 'anthropic' ? blockedClientFor(inbound, routing) : null
   if (blockedClient) {
     const err = blockedClientError(blockedClient)
     return json(res, err.status, err.body)
   }
-  const targetPlatform = detectInboundPlatform(parsed.body.model).platform || 'anthropic'
   if (targetPlatform === 'anthropic') {
     try {
       validateImageDimensions(parsed.body)
@@ -318,13 +524,6 @@ export async function handleUserCountTokens(req, res, deps) {
       return json(res, error.status, error.body)
     }
   }
-  const requestedPoolId = requestedPoolIdFromHeaders(req?.headers || {})
-  const keyRec = req?.apiKeyRecord || null
-  const explicitPoolIntent =
-    Boolean(requestedPoolId) ||
-    keyRec?.pool_binding_mode === 'strict_pool' ||
-    Boolean(keyRec?.default_pool_id) ||
-    (Array.isArray(keyRec?.allowed_pool_ids) && keyRec.allowed_pool_ids.length > 0)
   let poolAccess = null
   if (deps.poolsRepo || isDbOpen() || explicitPoolIntent) {
     const poolScheduler = typeof deps.getPoolScheduler === 'function' ? deps.getPoolScheduler() : deps.poolScheduler
@@ -371,6 +570,7 @@ export async function handleUserCountTokens(req, res, deps) {
     effectivePool,
     routing,
     nodeProvider: targetPlatform,
+    official: officialTraffic,
   })
   if (gate?.error) {
     if (gate.error.retryAfterSec) res.setHeader?.('retry-after', String(gate.error.retryAfterSec))
@@ -393,12 +593,51 @@ export async function handleUserCountTokens(req, res, deps) {
       effectivePool,
       routing,
       nodeProvider: targetPlatform,
+      official: officialTraffic,
       account: scopeAccountFromVm(peeked.vm, findAccount(deps.accountQuota, peeked.vm)?.unified),
     })
     if (again?.error) {
       if (again.error.retryAfterSec) res.setHeader?.('retry-after', String(again.error.retryAfterSec))
       return json(res, again.error.status, again.error.body)
     }
+  }
+  const observeCountTokens400 = (hop) => {
+    if (!hop || hop.ok === true) return
+    recordUpstream400SessionBlock({
+      inbound,
+      body: parsed.body,
+      headers: req?.headers,
+      identity: refusalAuditIdentity({
+        inbound,
+        body: parsed.body,
+        headers: req?.headers,
+        principal: riskPrincipal(req),
+      }),
+      result: hop,
+      policy: refusalPolicy(deps),
+      devices: deviceRepo(deps),
+    })
+  }
+  const outboundBody = officialTraffic ? parsed.body : sanitizeThirdPartyCountTokensBody(parsed.body, { routing })
+  const caps = slotCapabilitiesForCountTokens(peeked, deps)
+  if (caps.includes('count_tokens_v1')) {
+    const kernelHeaders = {}
+    if (officialTraffic) {
+      const callerHeaders = extractCragCallerHeaders(req?.headers, { includeUserAgent: true })
+      if (callerHeaders) Object.assign(kernelHeaders, callerHeaders)
+      const beta = req?.headers?.['anthropic-beta']
+      if (typeof beta === 'string' && beta.trim()) kernelHeaders['anthropic-beta'] = beta.trim()
+    }
+    const hop = await (deps.countTokensViaKernel || countTokensViaKernel)(peeked.exec, {
+      body: rectifyCrag321Request(outboundBody, {
+        strictPassthrough: officialTraffic === true,
+        countTokens: true,
+      }),
+      headers: kernelHeaders,
+      timeoutMs: 45000,
+    })
+    observeCountTokens400(hop)
+    return sendCountTokensHopResult(res, json, hop, { preserveOfficialErrors: true })
   }
   const mode = credentialModeOfVm(peeked.vm)
   if (!canCountTokens(mode)) {
@@ -414,37 +653,16 @@ export async function handleUserCountTokens(req, res, deps) {
     return json(res, 200, buildUsageView(listed, source))
   }
   const hop = await (deps.countTokensViaWorker || countTokensViaWorker)(peeked.exec, {
-    body: parsed.body,
+    body: outboundBody,
     headers: {
       'user-agent': 'kin-inference/1.0',
       'anthropic-version': '2023-06-01',
-      'anthropic-beta': isApiKeyMode(mode) ? apiKeyBetaHeader('') : setupTokenBetaHeader(parsed.body.model),
+      'anthropic-beta': isApiKeyMode(mode) ? apiKeyBetaHeader('') : setupTokenBetaHeader(outboundBody.model),
     },
     timeoutMs: 45000,
   })
-  if (!hop.ok) {
-    const status = hop.status && hop.status >= 400 ? hop.status : 502
-    // Upstream limit / overload: same mapping and Retry-After as Messages.
-    if (status === 429 || status === 529) {
-      const mapped = mapUpstreamError(status, hop.body, hop.headers || {})
-      if (mapped.retryAfterSec) res.setHeader?.('retry-after', String(mapped.retryAfterSec))
-      return json(res, mapped.status, mapped.body)
-    }
-    const err = hop.body?.error || {}
-    return json(
-      res,
-      status,
-      makeError({
-        type: err.type || ErrorType.UPSTREAM,
-        code: err.code || 'count_tokens_failed',
-        message: err.message || 'count_tokens 失败',
-        status,
-      }).body,
-    )
-  }
-  const raw = hop.body && typeof hop.body === 'object' ? hop.body : {}
-  const inputTokens = Number(raw.input_tokens)
-  return json(res, 200, { ...raw, input_tokens: Number.isFinite(inputTokens) ? inputTokens : 0 })
+  observeCountTokens400(hop)
+  return sendCountTokensHopResult(res, json, hop)
 }
 
 export async function resolveUsageWindows({

@@ -82,7 +82,7 @@ test('tenant creates and manages owned client keys without changing VM grants or
 
 test('a multi-VM tenant grant controls new keys and cumulative admission across clients', async (t) => {
   const { store, call, root } = fixture(t)
-  store.db.prepare('UPDATE users SET concurrency = ? WHERE id = ?').run(24, 'alice')
+  store.users.update({ ...store.users.getById('alice'), concurrency: 24 })
   fs.writeFileSync(
     path.join(root, 'vms/alice-second.json'),
     JSON.stringify({ id: 'alice-second', owner_user_id: 'alice', platform: 'anthropic' }),
@@ -116,7 +116,7 @@ test('a multi-VM tenant grant controls new keys and cumulative admission across 
 
 test('an unlimited user falls back to the configured new-key default', async (t) => {
   const { store, call } = fixture(t)
-  store.db.prepare('UPDATE users SET concurrency = 0 WHERE id = ?').run('alice')
+  store.users.update({ ...store.users.getById('alice'), concurrency: 0 })
   const out = await call('POST', '/api/panel/api-keys', { name: 'fallback' })
   assert.equal(out.status, 201)
   assert.equal(out.item.max_concurrency, 12)

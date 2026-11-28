@@ -13,11 +13,12 @@ import { applyMigrations, createDatabase } from '../../src/lib/db/database.mjs'
 import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
 import { listVms } from '../../src/lib/vm/vm-registry.mjs'
 import { UsersRepo } from '../../src/lib/db/repos/users-repo.mjs'
-import { pickCodexCandidates } from '../../src/lib/protocol/handle-codex.mjs'
+import { createSchedulerRuntime, VIRTUAL_POOL_IDS } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import { projectCandidateAccounts } from '../../src/lib/protocol/unified-pre-dispatch.mjs'
 
 const migrations = fileURLToPath(new URL('../../src/lib/db/migrations/', import.meta.url))
 const legacyToken = (id) => 'fixture-offline-legacy-' + id
+const nativeScheduler = process.env.KIN_SCHEDULER_BIN
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'company-key-upgrade-'))
@@ -51,7 +52,7 @@ function fixture(t) {
     insert.run(id, id, legacyToken(id), owner, group, JSON.stringify(pins), 12)
   assert.deepEqual(
     applyMigrations(db).map((f) => f.slice(0, 3)),
-    ['068', '069', '070', '071'],
+    ['068', '069', '070', '071', '072', '073'],
   )
   assert.deepEqual(applyMigrations(db), [])
   const store = new ApiKeyStore({ db })
@@ -90,9 +91,50 @@ function fixture(t) {
     const req = { headers: {}, apiKeyKind: 'managed', apiKeyRecord: auth.record }
     return { req, ownerScope: ownerScopeFromRequest(req, users), keyScope: keyScopeFromRequest(req) }
   }
-  function candidates(token, options = {}) {
-    const { req, ownerScope, keyScope } = scopes(token)
-    return pickCodexCandidates(root, req, { ownerScope, keyScope, ...options }).ids.sort()
+  let runtime
+  t.after(async () => {
+    if (runtime) await runtime.shutdown({ drain: false, stopProcess: true })
+  })
+  async function candidates(token, options = {}) {
+    const { req, ownerScope } = scopes(token)
+    if (!runtime) {
+      runtime = createSchedulerRuntime({
+        getDb: () => db,
+        getVms: () => listVms(root),
+        getRoutingConfig: () => ({ pool: {} }),
+        apiKeyStore: store,
+        telemetryIntervalMs: 0,
+        clientOptions: {
+          binPath: nativeScheduler,
+          dataDir: root,
+          socketPath: path.join(root, 'sched.sock'),
+          tokenPath: path.join(root, 'sched.token'),
+          capFile: path.join(root, 'sched.cap.json'),
+        },
+      })
+      await runtime.start({ waitMs: 5000, startLoops: false })
+    } else await runtime.syncConfigNow({ force: true })
+    const ids = []
+    const inventory = listVms(root).filter((v) => v.platform === 'openai')
+    for (const vm of inventory) {
+      if (options.excluded?.has(vm.id)) continue
+      const result = await runtime.explainDispatch({
+        originPoolId: VIRTUAL_POOL_IDS.codex,
+        apiKeyKind: 'managed',
+        apiKeyRecord: req.apiKeyRecord,
+        ownerScope,
+        nodeTypes: ['codex_vm'],
+        model: 'gpt-5.4',
+        protocol: 'openai.responses',
+        excludeNodes: inventory.filter((other) => other.id !== vm.id).map((other) => 'codex_vm:' + other.id),
+        sessionId: options.stickyRouter ? 'synthetic-session' : 'scope-probe-' + vm.id,
+      })
+      if (result.ok) {
+        assert.equal(result.selected_node.node_key, 'codex_vm:' + vm.id)
+        ids.push(vm.id)
+      }
+    }
+    return ids.sort()
   }
   function projected(token) {
     const { keyScope, ownerScope } = scopes(token)
@@ -131,48 +173,54 @@ function fixture(t) {
   return { root, db, store, vm, scopes, candidates, projected, panel, create }
 }
 
-test('067 tenant pins apply after upgrade, capacity expansion, sticky continuation and transfer', (t) => {
+test('067 tenant pins apply through Rust after upgrade, expansion, continuation and transfer', {
+  skip: !nativeScheduler,
+}, async (t) => {
   const { vm, candidates } = fixture(t)
   const sticky = {
     body: { previous_response_id: 'synthetic-response' },
     stickyRouter: { extractPoolKey: () => 'synthetic-session', resolve: () => ({ vmId: 'vm-a1' }) },
   }
   for (const id of ['alice-all', 'alice-openai']) {
-    assert.deepEqual(candidates(legacyToken(id)), ['vm-a1'])
+    assert.deepEqual(await candidates(legacyToken(id)), ['vm-a1'])
   }
   vm('vm-a2', 'alice')
   for (const id of ['alice-all', 'alice-openai']) {
-    assert.deepEqual(candidates(legacyToken(id)), ['vm-a1'], id)
-    assert.deepEqual(candidates(legacyToken(id), { excluded: new Set(['vm-a1']) }), [], id)
+    assert.deepEqual(await candidates(legacyToken(id)), ['vm-a1'], id)
+    assert.deepEqual(await candidates(legacyToken(id), { excluded: new Set(['vm-a1']) }), [], id)
   }
   vm('vm-a1', 'bob')
   for (const id of ['alice-all', 'alice-openai']) {
-    assert.deepEqual(candidates(legacyToken(id), sticky), [], id)
-    assert.deepEqual(candidates(legacyToken(id)), [], id)
+    assert.deepEqual(await candidates(legacyToken(id), sticky), [], id)
+    assert.deepEqual(await candidates(legacyToken(id)), [], id)
   }
 })
 
-test('067 unpinned tenant keys retain their original owner-wide grant without rewriting its shape', (t) => {
+test('067 unpinned tenant keys retain their original owner-wide grant without rewriting its shape', {
+  skip: !nativeScheduler,
+}, async (t) => {
   const f = fixture(t)
   const token = legacyToken('alice-legacy-empty')
-  assert.deepEqual(f.candidates(token), ['vm-a1'])
+  assert.deepEqual(await f.candidates(token), ['vm-a1'])
   f.vm('vm-a2', 'alice')
-  assert.deepEqual(f.candidates(token), ['vm-a1', 'vm-a2'])
+  assert.deepEqual(await f.candidates(token), ['vm-a1', 'vm-a2'])
   f.vm('vm-a1', 'bob')
-  assert.deepEqual(f.candidates(token), ['vm-a2'])
+  assert.deepEqual(await f.candidates(token), ['vm-a2'])
   assert.deepEqual(JSON.parse(f.store.getById('alice-legacy-empty').allowed_vms), [])
 })
 
-test('067 managed administrator and new resource keys stay in platform domain and respect VM pins', async (t) => {
+test('067 managed administrator and new resource keys stay in platform domain and respect VM pins', {
+  skip: !nativeScheduler,
+}, async (t) => {
   const f = fixture(t)
-  assert.deepEqual(f.candidates(legacyToken('ops')), ['vm-p1', 'vm-p2'])
+  assert.deepEqual(await f.candidates(legacyToken('ops')), ['vm-p1', 'vm-p2'])
   const pinned = await f.create('ops', {
     name: 'one',
     permission_tier: 'resource',
     group_type: 'all',
     allowed_vms: ['vm-p1'],
   })
-  assert.deepEqual(f.candidates(pinned.key), ['vm-p1'])
+  assert.deepEqual(await f.candidates(pinned.key), ['vm-p1'])
   const denied = await f.panel('ops', 'POST', '/api/panel/api-keys', {
     name: 'cross-domain',
     permission_tier: 'resource',
@@ -200,7 +248,7 @@ test('mixed-platform tenant keys snapshot resources and capacity independently o
   const first = await f.create('alice', { name: 'old' })
   assert.deepEqual(f.projected(first.key), ['vm-a1', 'vm-claude'])
   f.vm('vm-a2', 'alice')
-  f.db.prepare('UPDATE users SET concurrency=24 WHERE id=?').run('alice')
+  f.store.users.update({ ...f.store.users.getById('alice'), concurrency: 24 })
   const second = await f.create('alice', { name: 'new' })
   assert.equal(f.store.getById(first.id).max_concurrency, 12)
   assert.equal(f.store.getById(second.id).max_concurrency, 24)
@@ -208,7 +256,9 @@ test('mixed-platform tenant keys snapshot resources and capacity independently o
   assert.deepEqual(f.projected(second.key), ['vm-a1', 'vm-a2', 'vm-claude'])
 })
 
-test('endpoint-only and Gemini-only resource keys cannot acquire any OAuth VM', (t) => {
+test('endpoint-only and Gemini-only resource keys cannot acquire any OAuth VM', {
+  skip: !nativeScheduler,
+}, async (t) => {
   const f = fixture(t)
   for (const grant of [{ allowed_endpoints: ['synthetic-endpoint'] }, { allowed_gemini_envs: ['synthetic-env'] }]) {
     const item = f.store.create({
@@ -220,7 +270,7 @@ test('endpoint-only and Gemini-only resource keys cannot acquire any OAuth VM', 
       allowed_vms: [],
       ...grant,
     })
-    assert.deepEqual(f.candidates(item.key), [])
+    assert.deepEqual(await f.candidates(item.key), [])
   }
 })
 

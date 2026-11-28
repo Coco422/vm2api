@@ -21,8 +21,13 @@ pub struct NodeMutable {
     pub quota_util_5h_pct: f32,
     pub quota_util_7d_pct: f32,
     pub host_memory_pressure: bool,
+    pub new_sessions_blocked: bool,
     pub proxy_ready: bool,
     pub crag_license_ok: bool,
+    pub temp_unschedulable_until_ms: Option<u64>,
+    pub temp_unschedulable_reason: Option<CompactString>,
+    /// Set after any telemetry update to `temp_unschedulable_until_ms` (park, clear, or `0`).
+    pub temp_park_live_authoritative: bool,
     pub external_in_flight: u32,
     pub runtime_capabilities: BTreeMap<String, bool>,
 
@@ -54,8 +59,12 @@ impl Default for NodeMutable {
             quota_util_5h_pct: 0.0,
             quota_util_7d_pct: 0.0,
             host_memory_pressure: false,
+            new_sessions_blocked: false,
             proxy_ready: true,
             crag_license_ok: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            temp_park_live_authoritative: false,
             external_in_flight: 0,
             runtime_capabilities: BTreeMap::new(),
             in_flight: 0,
@@ -112,6 +121,12 @@ impl NodeMutable {
             }
             self.host_memory_pressure = v;
         }
+        if let Some(v) = upd.new_sessions_blocked {
+            if !v && self.new_sessions_blocked {
+                became_freer = true;
+            }
+            self.new_sessions_blocked = v;
+        }
         if let Some(v) = upd.proxy_ready {
             if v && !self.proxy_ready {
                 became_freer = true;
@@ -124,6 +139,31 @@ impl NodeMutable {
             }
             self.crag_license_ok = v;
         }
+        if let Some(v) = &upd.temp_unschedulable_until_ms {
+            self.temp_park_live_authoritative = true;
+            let normalized = match v {
+                None | Some(0) => None,
+                Some(until) => Some(*until),
+            };
+            if normalized.is_none() && self.temp_unschedulable_until_ms.is_some() {
+                became_freer = true;
+            } else if let Some(until) = normalized {
+                if self
+                    .temp_unschedulable_until_ms
+                    .map(|prev| prev > until)
+                    .unwrap_or(false)
+                {
+                    became_freer = true;
+                }
+            }
+            self.temp_unschedulable_until_ms = normalized;
+        }
+        if let Some(v) = &upd.temp_unschedulable_reason {
+            if v.is_none() && self.temp_unschedulable_reason.is_some() {
+                became_freer = true;
+            }
+            self.temp_unschedulable_reason = v.clone();
+        }
         if let Some(v) = upd.external_in_flight {
             if v < self.external_in_flight {
                 became_freer = true;
@@ -131,6 +171,12 @@ impl NodeMutable {
             self.external_in_flight = v;
         }
         if let Some(caps) = &upd.runtime_capabilities {
+            if caps
+                .iter()
+                .any(|(k, &v)| v && !self.runtime_capabilities.get(k).copied().unwrap_or(false))
+            {
+                became_freer = true;
+            }
             self.runtime_capabilities = caps.clone();
         }
         became_freer

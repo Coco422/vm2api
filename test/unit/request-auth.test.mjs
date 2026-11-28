@@ -74,6 +74,57 @@ test('panel session still reads the console but every protocol credential form r
   assert.equal(req.panelUserId, 'tenant')
 })
 
+test('async protocol auth rejects every panel credential and enforces managed gates exactly once', async (t) => {
+  const f = fixture(t)
+  for (const headers of [
+    { cookie: `kin_panel_token=${f.session}` },
+    { authorization: `Bearer ${f.session}` },
+    { 'x-panel-token': f.session },
+    { 'x-api-key': f.session },
+  ]) {
+    const req = { headers },
+      res = {}
+    assert.equal(await f.requireProtocolAuthAsync(req, res), false)
+    assert.equal(res.status, 401)
+    assert.equal(req._authVerified, undefined)
+  }
+  let gates = 0,
+    authentications = 0
+  const authenticate = f.store.authenticate.bind(f.store)
+  const gate = f.store.canAccept.bind(f.store)
+  f.store.authenticateAsync = async (token) => {
+    authentications++
+    return authenticate(token)
+  }
+  f.store.canAcceptAsync = async (record) => {
+    gates++
+    return gate(record)
+  }
+  const req = { headers: { cookie: `kin_panel_token=${f.session}`, authorization: `Bearer ${f.key.key}` } }
+  assert.equal(await f.requireProtocolAuthAsync(req, {}, { keyGate: false }), true)
+  assert.equal(req._authVerifiedWithGate, false)
+  assert.equal(gates, 0)
+  assert.equal(await f.requireProtocolAuthAsync(req, {}), true)
+  assert.equal(req.apiKeyRecord.id, f.key.id)
+  assert.equal(req.panelUser, undefined)
+  assert.equal(gates, 1)
+  assert.equal(authentications, 2)
+  assert.equal(await f.requireProtocolAuthAsync(req, {}), true)
+  assert.equal(gates, 1)
+  f.store.canAcceptAsync = async () => ({
+    ok: false,
+    status: 429,
+    code: 'api_key_concurrency_limit',
+    message: 'fixture concurrency limit',
+    retry_after: 1,
+  })
+  const blocked = { headers: { 'x-api-key': f.key.key } },
+    res = {}
+  assert.equal(await f.requireProtocolAuthAsync(blocked, res), false)
+  assert.equal(blocked._authVerified, undefined)
+  assert.equal(res.status, 429)
+})
+
 test('API key wins over a panel Cookie and invalid/disabled/expired/exhausted keys cannot fall back to it', (t) => {
   const f = fixture(t)
   for (const credential of [{ authorization: `Bearer ${f.key.key}` }, { 'x-api-key': f.key.key }]) {

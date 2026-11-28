@@ -5,7 +5,16 @@ import path from 'node:path'
 import test from 'node:test'
 import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
 import { createDatabase } from '../../src/lib/db/database.mjs'
-import { armWriteBehind, flushWrites, pendingWrites, writeBehindArmed } from '../../src/lib/db/write-behind.mjs'
+import {
+  configureWriteBehind,
+  resetWriteBehindStats,
+  writeBehindStats,
+  armWriteBehind,
+  enqueueWrite,
+  flushWrites,
+  pendingWrites,
+  writeBehindArmed,
+} from '../../src/lib/db/write-behind.mjs'
 
 test('finish returns before the usage row is written, and flush commits it', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-write-behind-'))
@@ -133,4 +142,43 @@ test('graceful shutdown waits for queued ledger recovery before reporting comple
   assert.equal(committed, true)
   assert.equal(pendingWrites(), 0)
   assert.deepEqual(exits, [0])
+})
+
+test('write-behind enforces bounded maxQueueSize by draining a batch synchronously on overflow without data loss', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-write-behind-cap-'))
+  const db = createDatabase({ dataDir: dir })
+  resetWriteBehindStats()
+  armWriteBehind(db, { maxQueueSize: 5, batchSize: 3 })
+  try {
+    const stmt = db.prepare('INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)')
+    const ts = new Date().toISOString()
+    for (let i = 1; i <= 10; i += 1) {
+      enqueueWrite(() => stmt.run(`wb_k_${i}`, JSON.stringify(i), ts))
+      assert.ok(pendingWrites() <= 5, `queue length ${pendingWrites()} must not exceed maxQueueSize=5`)
+    }
+
+    const beforeFlush = writeBehindStats()
+    assert.ok(beforeFlush.overflows >= 1)
+    assert.ok(beforeFlush.overflowDrains >= 1)
+    assert.ok(beforeFlush.flushed >= 3)
+    assert.equal(beforeFlush.dropped, 0)
+    assert.ok(beforeFlush.highWaterMark <= 5)
+
+    flushWrites()
+    assert.equal(pendingWrites(), 0)
+    const afterFlush = writeBehindStats()
+    assert.equal(afterFlush.enqueued, 10)
+    assert.equal(afterFlush.flushed, 10)
+    assert.equal(afterFlush.dropped, 0)
+    assert.equal(afterFlush.errors, 0)
+
+    const count = db.prepare("SELECT COUNT(*) AS c FROM settings WHERE key LIKE 'wb_k_%'").get().c
+    assert.equal(count, 10)
+  } finally {
+    configureWriteBehind({ maxQueueSize: 10_000, batchSize: 32 })
+    armWriteBehind(null)
+    flushWrites()
+    db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })

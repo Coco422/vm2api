@@ -16,6 +16,39 @@ import {
 } from '../../src/lib/gemini/routes.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
+import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
+
+function makeMockGeminiRuntime() {
+  let seq = 0
+  return {
+    async acquireNode(params) {
+      const excluded = new Set(params.excludeNodes || [])
+      const allowed = Array.isArray(params.allowedNodeKeys) ? params.allowedNodeKeys : []
+      const key = allowed.find((k) => !excluded.has(k))
+      if (!key) {
+        throw new SchedulerApiError({
+          status: 429,
+          code: 'pool_exhausted',
+          message: 'No gemini environment available',
+          retryAfterSec: 5,
+        })
+      }
+      const id = key.split(':').slice(1).join(':')
+      return {
+        lease_id: `gem-lease-${++seq}`,
+        lease_ttl_ms: 30_000,
+        resolved_pool_id: params.originPoolId || '__default_gemini__',
+        selected_node: { node_type: 'gemini_env', node_id: id, node_key: key },
+        explain: { affinity: { why: 'balanced' } },
+      }
+    },
+    async switchNode(body) {
+      return this.acquireNode(body.next_attempt || {})
+    },
+    async commitLease() {},
+    async releaseLease() {},
+  }
+}
 
 function sseResponse(chunks, { statusCode = 200, contentType = 'text/event-stream', headers = {} } = {}) {
   return {
@@ -111,7 +144,54 @@ test('Req 1: Gemini sticky session reuses Codex StickyRouter, retries 429 once w
   const inferCalls = []
   let failAWith429 = false
 
+  const stickyBySession = new Map()
+  const activeLeases = new Map()
+  let leaseSeq = 0
+  const stickyRuntime = {
+    async acquireNode(params) {
+      const excluded = new Set(params.excludeNodes || [])
+      const allowed = Array.isArray(params.allowedNodeKeys) ? params.allowedNodeKeys : []
+      const pinned = params.sessionId ? stickyBySession.get(params.sessionId) : null
+      const key =
+        pinned && allowed.includes(pinned) && !excluded.has(pinned) ? pinned : allowed.find((k) => !excluded.has(k))
+      if (!key) {
+        throw new SchedulerApiError({
+          status: 429,
+          code: 'pool_exhausted',
+          message: 'No gemini environment available',
+          retryAfterSec: 5,
+        })
+      }
+      const id = key.split(':').slice(1).join(':')
+      const leaseId = `gem-sticky-${++leaseSeq}`
+      activeLeases.set(leaseId, { sessionId: params.sessionId || null, nodeKey: key })
+      return {
+        lease_id: leaseId,
+        lease_ttl_ms: 30_000,
+        resolved_pool_id: params.originPoolId || '__default_gemini__',
+        selected_node: { node_type: 'gemini_env', node_id: id, node_key: key },
+        explain: { affinity: { why: pinned === key ? 'session_sticky' : 'balanced' } },
+      }
+    },
+    async switchNode(body) {
+      activeLeases.delete(body.release_lease_id)
+      return this.acquireNode(body.next_attempt || {})
+    },
+    async commitLease(leaseId) {
+      const rec = activeLeases.get(leaseId)
+      if (rec?.sessionId) stickyBySession.set(rec.sessionId, rec.nodeKey)
+    },
+    async releaseLease(leaseId, payload) {
+      const rec = activeLeases.get(leaseId)
+      activeLeases.delete(leaseId)
+      if (rec?.sessionId && payload?.outcome === 'ok') {
+        stickyBySession.set(rec.sessionId, rec.nodeKey)
+      }
+    },
+  }
+
   const scheduler = createGeminiScheduler({
+    schedulerRuntime: stickyRuntime,
     stickyRouter,
     rateLimitRetryDelayMs: 0,
     resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
@@ -137,16 +217,15 @@ test('Req 1: Gemini sticky session reuses Codex StickyRouter, retries 429 once w
     getRoutingConfig: () => ({ gemini: DEFAULT_GEMINI_ROUTING }),
   })
 
-  // Turn 1 pins sticky session to env-a in shared StickyRouter (platform: gemini).
+  // Turn 1 pins sticky session to env-a in Rust scheduler runtime and remembers outbound conversation_id.
   const t1 = await scheduler.complete({
     model: 'gemini-3-pro',
     text: 'first turn',
     stickyKey: 'k1:sess-429',
   })
   assert.equal(t1.account_id, 'env-a')
-  const bound1 = stickyRouter.resolve('k1:sess-429', { platform: 'gemini' })
-  assert.equal(bound1?.accountId, 'env-a')
-  assert.ok(bound1?.sessionId, 'outbound conversation_id is persisted in StickyRouter')
+  assert.equal(stickyBySession.get('k1:sess-429'), 'gemini_env:env-a')
+  assert.ok(t1.conversation_id, 'outbound conversation_id is minted and returned')
 
   // Turn 2: env-a hits 429 twice -> must actively retry env-a ONCE with restart_resume:true
   // keeping the same conversation_id, then release sticky and failover to env-b with new conv id!
@@ -176,8 +255,7 @@ test('Req 1: Gemini sticky session reuses Codex StickyRouter, retries 429 once w
     turn2Calls[0].conversation_id,
     'switching account must mint a new conversation_id',
   )
-  const bound2 = stickyRouter.resolve('k1:sess-429', { platform: 'gemini' })
-  assert.equal(bound2?.accountId, 'env-b', 'sticky binding migrated cleanly after failover')
+  assert.equal(stickyBySession.get('k1:sess-429'), 'gemini_env:env-b', 'sticky binding migrated cleanly after failover')
 
   // Verify buildDirectEnvelope forwards restart_resume: true when requested.
   const envPayload = buildDirectEnvelope({
@@ -210,6 +288,7 @@ test('Req 2: 503 fails over without tripping circuit or unschedulable; 502 honor
   const calls = []
 
   const scheduler = createGeminiScheduler({
+    schedulerRuntime: makeMockGeminiRuntime(),
     slotPrefs,
     poolScheduler: pool,
     stickyRouter,
@@ -279,6 +358,7 @@ test('Req 3: All Gemini accounts unschedulable returns HTTP 429 High Load (gemin
   slotPrefs.patch('env-b', { schedulable: false })
 
   const scheduler = createGeminiScheduler({
+    schedulerRuntime: makeMockGeminiRuntime(),
     slotPrefs,
     resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
     callHost: async (op) => {
@@ -317,6 +397,57 @@ test('Req 3: All Gemini accounts unschedulable returns HTTP 429 High Load (gemin
   assert.equal(res.body.error.code, 'gemini_pool_overloaded')
   assert.match(res.body.error.message, /负载过高/)
   assert.ok(Number(headers['retry-after']) >= 1)
+})
+
+test('Req 3b (#2049): a 502 mark ages out, so the same healthy account serves again instead of gemini_pool_overloaded', async () => {
+  const envs = [makeEnv('env-a')]
+  const clock = { t: Date.parse('2026-11-28T06:24:57.670Z') }
+  const slotPrefs = createGeminiSlotPrefs({ now: () => clock.t })
+  slotPrefs.markUnschedulable('env-a', 'upstream_502', 'LLM response received', { upstream_status: 502 })
+
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: makeMockGeminiRuntime(),
+    slotPrefs,
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      return {}
+    },
+    getRoutingConfig: () => ({ gemini: DEFAULT_GEMINI_ROUTING }),
+  })
+  const handle = createGeminiPublicHandler({
+    json: (_res, status, body) => ({ status, body }),
+    readBody: async (req) => req.body,
+    scheduler,
+  })
+  const call = () =>
+    handle(
+      {
+        method: 'POST',
+        url: '/v1/chat/completions',
+        body: { model: 'gemini-3-pro', messages: [{ role: 'user', content: 'hi' }] },
+        apiKeyKind: 'managed',
+        apiKeyRecord: { id: 'k1', group_type: 'gemini' },
+        headers: {},
+        once() {},
+      },
+      { setHeader() {}, once() {} },
+    )
+
+  const parked = await call()
+  assert.equal(parked.status, 429)
+  assert.equal(parked.body.error.code, 'gemini_pool_overloaded')
+
+  clock.t += 10 * 60 * 1000
+  const after = await call()
+  assert.notEqual(
+    after.body?.error?.code,
+    'gemini_pool_overloaded',
+    'expired 502 mark must not keep the pool overloaded',
+  )
+  // The account was attempted again (the mock host then 502s on inference, which is
+  // marked afresh): the mark now carries the new timestamp, not the original one.
+  assert.equal(slotPrefs.resolved('env-a').unschedulable?.at, new Date(clock.t).toISOString())
 })
 
 test('Req 4: Periodic account status checker updates unschedulable errors, replenishes recovered quotas, and projects fields in panel API', async () => {
@@ -453,4 +584,69 @@ test('Req 4: Periodic account status checker updates unschedulable errors, reple
   assert.equal(projected.account.error_code, 'gemini_oauth_required')
   assert.equal(projected.account.error_message, 'OAuth token revoked (401)')
   assert.equal(projected.account.http_status, 401)
+})
+
+test('local bridge_disconnected 502 does not mark accounts unschedulable or cascade across entire pool (#1985)', async (t) => {
+  const mapped = mapCragWorkerError(502, {
+    code: 'bridge_disconnected',
+    error: 'native bridge disconnected',
+  })
+  assert.equal(mapped.code, 'gemini_inference_failed')
+  assert.equal(mapped.status, 502)
+  assert.equal(mapped.workerCode, 'bridge_disconnected')
+  assert.equal(mapped.bridgeDisconnected, true)
+
+  // Genuine upstream 502 is NOT flagged as bridgeDisconnected.
+  const real502 = mapCragWorkerError(502, {
+    code: 'upstream_error',
+    upstream_status: 502,
+    error: '502 bad gateway',
+  })
+  assert.equal(real502.bridgeDisconnected, undefined)
+
+  const envs = [makeEnv('env-bridge-a'), makeEnv('env-bridge-b'), makeEnv('env-bridge-c')]
+  const slotPrefs = createGeminiSlotPrefs()
+  const pool = new PoolScheduler()
+  pool.unitCircuit.configure({ failureThreshold: 1, openMs: 30_000 })
+  for (const env of envs) pool.unitCircuit.reset(`gemini:${env.id}`)
+  t.after(() => {
+    for (const env of envs) pool.unitCircuit.reset(`gemini:${env.id}`)
+  })
+  const stickyRouter = makeMemoryStickyRouter()
+  const routing = { gemini: mergeGeminiRouting(DEFAULT_GEMINI_ROUTING, { failover: { unschedulable_on_502: true } }) }
+  const calls = []
+
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: makeMockGeminiRuntime(),
+    slotPrefs,
+    poolScheduler: pool,
+    stickyRouter,
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return envs.find((e) => e.id === payload.id)
+      return {}
+    },
+    callHostStream: async (_op, payload) => {
+      calls.push(payload.id)
+      return sseResponse([JSON.stringify({ code: 'bridge_disconnected', error: 'native bridge disconnected' })], {
+        statusCode: 502,
+        contentType: 'application/json',
+      })
+    },
+    getRoutingConfig: () => routing,
+  })
+
+  await assert.rejects(
+    () => scheduler.complete({ model: 'gemini-3-pro', text: 'trigger bridge disconnect', stickyKey: 'k1:bridge' }),
+    (err) => err?.code === 'gemini_inference_failed',
+  )
+
+  // At most 2 attempts (initial + 1 failover), never cascading to env-bridge-c.
+  assert.deepEqual(calls, ['env-bridge-a', 'env-bridge-b'])
+  // Zero accounts marked unschedulable and zero circuits tripped.
+  for (const env of envs) {
+    assert.equal(slotPrefs.resolved(env.id).unschedulable, null, `${env.id} must stay schedulable`)
+    assert.equal(pool.unitCircuit.inspect(`gemini:${env.id}`).ok, true, `${env.id} circuit must stay closed`)
+  }
 })

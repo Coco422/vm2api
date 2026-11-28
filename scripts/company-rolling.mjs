@@ -43,6 +43,8 @@ if (action === 'serve') {
     const manifest = JSON.parse(fs.readFileSync(target, 'utf8'))
     if (!Object.hasOwn(manifest.releases, name)) throw new Error('release missing in manifest')
     const next = manifest.releases[name]
+    if (next && Object.hasOwn(next, 'forwardOnly') && typeof next.forwardOnly !== 'boolean')
+      throw new Error('invalid forwardOnly target policy')
     if (typeof next === 'string' && !path.isAbsolute(next)) throw new Error('absolute release path required')
     if (Object.hasOwn(releases, name) && JSON.stringify(releases[name]) !== JSON.stringify(next))
       throw new Error('release name already pinned to a different target')

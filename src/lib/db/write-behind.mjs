@@ -2,14 +2,27 @@
  * Callbacks must contain replay-safe database writes; this is an in-memory queue,
  * not protection against SIGKILL, power loss or a destroyed database.
  */
-const BATCH = 32
+let batchSize = 32
+let maxQueueSize = 10000
+const metrics = {
+  enqueued: 0,
+  flushed: 0,
+  batches: 0,
+  overflows: 0,
+  overflowDrains: 0,
+  errors: 0,
+  dropped: 0,
+  highWaterMark: 0,
+  lastFlushMs: 0,
+}
 const RETRY_MS = 1000
 const queue = []
 let scheduled = null
 let db = null
 let rollbackFailed = false
 
-export function armWriteBehind(database) {
+export function armWriteBehind(database, opts) {
+  if (opts) configureWriteBehind(opts)
   const next = database || null
   if (next !== db && queue.length) throw pendingError()
   db = next
@@ -22,8 +35,17 @@ export function writeBehindArmed() {
 
 export function enqueueWrite(fn) {
   if (!db) throw new Error('write-behind database is not armed')
+  if (typeof fn !== 'function') return false
+  metrics.enqueued++
+  if (queue.length >= maxQueueSize) {
+    metrics.overflows++
+    if (!drainBatch()) metrics.overflowDrains++
+    // Never drop accepted billing. Failed batches remain ordered until recovery.
+  }
   queue.push(fn)
+  metrics.highWaterMark = Math.max(metrics.highWaterMark, queue.length)
   schedule()
+  return true
 }
 
 function cancelScheduled() {
@@ -72,7 +94,8 @@ function drainBatch() {
   if (!db) return new Error('database is not armed')
   if (rollbackFailed) return new Error('rollback failed; database connection requires recovery')
   // Do not remove work until COMMIT succeeds. Failed callbacks roll the entire batch back.
-  const batch = queue.slice(0, BATCH)
+  const batch = queue.slice(0, batchSize)
+  const started = performance.now()
   let began = false
   try {
     db.exec(db.engine === 'postgres' ? 'BEGIN' : 'BEGIN IMMEDIATE')
@@ -80,8 +103,12 @@ function drainBatch() {
     for (const fn of batch) fn()
     db.exec('COMMIT')
     queue.splice(0, batch.length)
+    metrics.flushed += batch.length
+    metrics.batches++
+    metrics.lastFlushMs = performance.now() - started
     return null
   } catch (err) {
+    metrics.errors++
     if (began) {
       try {
         db.exec('ROLLBACK')
@@ -92,4 +119,18 @@ function drainBatch() {
     }
     return err
   }
+}
+
+export function configureWriteBehind({ maxQueueSize: max, batchSize: batch } = {}) {
+  if (max !== undefined)
+    maxQueueSize = Number.isFinite(Number(max)) && Number(max) > 0 ? Math.trunc(Number(max)) : 10000
+  if (batch !== undefined)
+    batchSize = Number.isFinite(Number(batch)) && Number(batch) > 0 ? Math.trunc(Number(batch)) : 32
+}
+export function writeBehindStats() {
+  return { armed: !!db, queued: queue.length, maxQueueSize, batchSize, draining: !!scheduled, ...metrics }
+}
+export function resetWriteBehindStats() {
+  for (const k of Object.keys(metrics)) metrics[k] = 0
+  metrics.highWaterMark = queue.length
 }

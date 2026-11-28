@@ -19,7 +19,17 @@ function unavailable(socket) {
 }
 
 // Only pass a client fd once. Replaying an ambiguous POST could charge it twice.
-export function createRollingSupervisor({ releases, env, verify, drainMs, startMs, waitMs, queueLimit }) {
+export function createRollingSupervisor({
+  releases,
+  env,
+  verify,
+  drainMs,
+  startMs,
+  waitMs,
+  queueLimit,
+  forwardOnly = false,
+}) {
+  if (typeof forwardOnly !== 'boolean') throw new Error('invalid forwardOnly policy')
   for (const n of [drainMs, startMs, waitMs, queueLimit])
     if (!Number.isSafeInteger(n) || n <= 0 || n > 2147483647) throw new Error('invalid rolling limit')
   if (drainMs >= waitMs || typeof verify !== 'function') throw new Error('readiness and spare wait budget required')
@@ -199,7 +209,7 @@ export function createRollingSupervisor({ releases, env, verify, drainMs, startM
         serve(await boot(name, Math.min(startMs, Math.max(1, Math.floor(remaining / 2)))))
         return 'switched'
       } catch (err) {
-        if (soleChild) throw err
+        if (soleChild || forwardOnly || releases[name]?.forwardOnly === true) throw err
         state = 'restoring'
         serve(await boot(old.name))
         return 'rolled-back'
