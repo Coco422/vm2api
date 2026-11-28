@@ -234,3 +234,53 @@ test('dynamic allocation is preserved instead of forcing a static address on an 
   missing.NetworkSettings.Networks[f.profile.network].MacAddress = ''
   assert.equal(legacyWrapProfile(missing), null)
 })
+
+test('daemon may project the old endpoint MAC and default OOM setting at create and start', async () => {
+  for (const initial of [undefined, null, '']) {
+    const f = setup()
+    if (initial !== undefined) f.old.Config.MacAddress = initial
+    f.old.HostConfig.OomKillDisable = null
+    const profile = legacyWrapProfile(f.old)
+    const create = f.ops.create
+    f.ops.create = async (...args) => {
+      const id = await create(...args)
+      f.next().Config.MacAddress = profile.mac
+      f.next().HostConfig.OomKillDisable = false
+      return id
+    }
+    await migrateWrapForward(null, vm, profile, { ops: f.ops })
+    for (const change of [
+      (n) => {
+        n.Config.MacAddress = '02:42:00:00:00:ff'
+      },
+      (n) => {
+        n.NetworkSettings.Networks[profile.network].MacAddress = '02:42:00:00:00:ff'
+      },
+      (n) => {
+        n.HostConfig.OomKillDisable = true
+      },
+    ]) {
+      const n = structuredClone(f.next())
+      change(n)
+      assert.throws(() => assertForwardWrapPreserved(profile, n))
+    }
+    const explicit = structuredClone(profile)
+    explicit.config.MacAddress = '02:42:00:00:00:ff'
+    assert.throws(() => assertForwardWrapPreserved(explicit, f.next()))
+  }
+})
+
+test('a different projected MAC rejects the created container before its first start', async () => {
+  const f = setup(),
+    create = f.ops.create
+  f.ops.create = async (...args) => {
+    const id = await create(...args)
+    f.next().Config.MacAddress = '02:42:00:00:00:ff'
+    return id
+  }
+  await assert.rejects(
+    migrateWrapForward(null, vm, f.profile, { ops: f.ops }),
+    (e) => e.receipt.stage === 'check-created',
+  )
+  assert.ok(!f.log.includes('start:' + newId))
+})

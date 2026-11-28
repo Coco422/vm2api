@@ -79,14 +79,17 @@ function configFor(profile) {
 }
 
 function checkCreatedConfig(profile, next) {
-  // Docker normalizes the unset OOM-kill override to false when the container starts.
+  const config = configFor(profile)
+  // Some daemons populate the deprecated container-wide field from the endpoint MAC.
+  if ((config.MacAddress == null || config.MacAddress === '') && next.Config.MacAddress === profile.mac)
+    config.MacAddress = profile.mac
+  // Null/absent is the default false OOM-kill override, in both create and running inspect.
   const host = { ...next.HostConfig }
-  if (next.State?.Status === 'created' && host.OomKillDisable == null && profile.host.OomKillDisable === false)
-    host.OomKillDisable = false
-  if (next.State?.Status === 'created' && host.OomKillDisable === false && profile.host.OomKillDisable == null)
-    host.OomKillDisable = profile.host.OomKillDisable
+  const originalHost = { ...profile.host }
+  if (host.OomKillDisable == null) host.OomKillDisable = false
+  if (originalHost.OomKillDisable == null) originalHost.OomKillDisable = false
   check(
-    equal(next.Config, configFor(profile)) && equal(host, profile.host) && equal(mounts(next), profile.mounts),
+    equal(next.Config, config) && equal(host, originalHost) && equal(mounts(next), profile.mounts),
     'forward_wrap_config_changed',
   )
 }
