@@ -36,7 +36,7 @@ function directWorkerAnswered(value) {
   return value?.ok === true || value?.engine === 'rust' || !!value?.worker_version
 }
 
-/** AccountQuota's window gates, without reservations, counters or persistence. */
+/** AccountQuota window admission, without reservations, counter changes or persistence. */
 export function claudeQuotaGate({ vm, account = null, routing = {}, now = Date.now() } = {}) {
   // Production getVms() returns listVms summaries; other callers may supply vm.json.
   const override = vmQuotaOverrideOf(vm) || vmQuotaOverrideOf({ policy: { quota: vm?.quota_override } })

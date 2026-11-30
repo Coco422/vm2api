@@ -1,25 +1,21 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { createDatabase } from '../../src/lib/db/database.mjs'
+import { AccountQuota } from '../../src/lib/pool/account-quota.mjs'
 import { createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 
-const NOW = Date.parse('2026-11-29T03:20:00Z')
-const FUTURE = new Date(NOW + 3_600_000).toISOString()
+const NOW = Date.parse('2026-11-29T03:00:00Z')
+const RESET = new Date(NOW + 3_600_000).toISOString()
+const reading = (utilization, reset = RESET, status = 'allowed') => ({ utilization, reset, status })
 
-function fixture({ headers, official = {}, quota = {}, override = null, tier = 'pro' } = {}) {
+function fixture({ quota = {}, override = null, tier = 'pro' } = {}) {
+  const account = { account_id: 'quota-account', vm_id: 'quota-vm', unified: {} }
   const vm = {
-    id: 'vm-quota',
-    owner_user_id: 'tenant-a',
+    id: account.vm_id,
     status: 'running',
     schedulable: true,
-    proxy: { host: '127.0.0.1', port: 1080 },
-    claude: { account_uuid: 'acct-quota', account_tier: tier },
+    claude: { account_uuid: account.account_id, account_tier: tier },
     policy: { quota: override },
-  }
-  const account = {
-    account_id: 'acct-quota',
-    vm_id: vm.id,
-    status: 'active',
-    unified: { ...official, official, headers },
   }
   const routing = { quota: { block_on_5h: false, block_on_7d: false, ...quota } }
   const runtime = createSchedulerRuntime({
@@ -30,69 +26,107 @@ function fixture({ headers, official = {}, quota = {}, override = null, tier = '
     accountQuota: { snapshot: () => ({ accounts: [account] }) },
     telemetryIntervalMs: 0,
   })
-  const update = () => runtime.buildTelemetryBatch({ now: NOW })[0]
-  return { runtime, account, vm, routing, update }
+  return { account, vm, routing, telemetry: () => runtime.buildTelemetryBatch({ now: NOW })[0] }
 }
 
-function window(utilization, reset = FUTURE, status = 'allowed') {
-  return { utilization, reset, status }
-}
-
-test('Claude telemetry reads live headers instead of old official /usage windows', () => {
-  const { update, account } = fixture({
-    official: { '5h': window(1, '2026-11-23T15:49:59Z', 'rejected'), '7d': window(0.84) },
-    headers: { '5h': window(0), '7d': window(0.6) },
-  })
-  const before = JSON.stringify(account)
-  const row = update()
-  assert.equal(row.quota_util_5h_pct, 0)
-  assert.equal(row.quota_util_7d_pct, 60)
-  assert.equal(row.schedulable, true)
-  assert.equal(JSON.stringify(account), before, 'telemetry must not rewrite historical observations')
+test('Claude telemetry uses effective passive windows instead of retained official observations', () => {
+  const { account, telemetry } = fixture()
+  account.unified = {
+    source: 'official-cc-usage',
+    '5h': reading(1, '2026-11-23T12:00:00Z', 'rejected'),
+    '7d': reading(0.84),
+    headers: { '5h': reading(0), '7d': reading(0.6) },
+  }
+  const before = structuredClone(account)
+  assert.equal(telemetry().quota_util_5h_pct, 0)
+  assert.equal(telemetry().quota_util_7d_pct, 60)
+  assert.deepEqual(account, before, 'building telemetry must not rewrite stored quota history')
 })
 
-test('Claude telemetry clears ended or missing header readings rather than leaving Rust with stale percentages', () => {
-  const { update, account } = fixture({ headers: { '5h': window(1), '7d': window(0.98) } })
-  assert.equal(update().quota_util_5h_pct, 100)
-  account.unified.headers['5h'].reset = '2026-11-29T03:19:59Z'
+test('Claude telemetry explicitly clears elapsed or missing header windows', () => {
+  const { account, telemetry } = fixture()
+  account.unified.headers = { '5h': reading(0.96), '7d': reading(0.98) }
+  assert.equal(telemetry().quota_util_5h_pct, 96)
+  account.unified.headers['5h'].reset = new Date(NOW - 1).toISOString()
   delete account.unified.headers['7d']
-  const cleared = update()
-  assert.equal(cleared.quota_util_5h_pct, 0)
-  assert.equal(cleared.quota_util_7d_pct, 0)
+  assert.equal(telemetry().quota_util_5h_pct, 0)
+  assert.equal(telemetry().quota_util_7d_pct, 0)
 })
 
-test('Claude gate obeys independent global switches and VM exact quota lines', () => {
-  const { update, vm, routing } = fixture({ headers: { '5h': window(0.96), '7d': window(0.6) } })
-  assert.equal(update().schedulable, true, 'disabled gates admit above 95%')
-  vm.policy.quota = { block_on_5h: true, limit_5h: 0.95, tenant_exact_5h: true }
-  assert.equal(update().unschedulable_reason, 'quota_5h_safety')
-  vm.policy.quota = { block_on_5h: false }
+test('Claude quota admission honors each global switch and VM override', () => {
+  const { account, vm, routing, telemetry } = fixture()
+  account.unified.headers = { '5h': reading(0.97), '7d': reading(0.95) }
+  assert.equal(telemetry().schedulable, true)
+  vm.policy.quota = { block_on_5h: true, limit_5h: 0.9 }
+  assert.equal(telemetry().unschedulable_reason, 'quota_5h_safety')
   routing.quota.block_on_5h = true
-  assert.equal(update().schedulable, true, 'VM switch overrides the global switch')
-  routing.quota.block_on_5h = false
-  vm.policy.quota = { block_on_7d: true, limit_7d: 0.6, tenant_exact_7d: true }
-  assert.equal(update().unschedulable_reason, 'quota_7d_safety')
+  vm.policy.quota = { block_on_5h: false }
+  assert.equal(telemetry().schedulable, true)
+  vm.policy.quota = { block_on_5h: false, block_on_7d: true, limit_7d: 0.9 }
+  assert.equal(telemetry().unschedulable_reason, 'quota_7d_safety')
 })
 
-test('Claude gate retains tier thresholds, overshoot and live upstream rejections', () => {
-  const { update, account, routing } = fixture({
-    headers: { '5h': window(0.88), '7d': window(0.2) },
-    quota: { block_on_5h: true },
-  })
-  assert.equal(update().schedulable, true, '88% remains below Pro 85% + 5% overshoot')
-  account.unified.headers['5h'] = window(0.9)
-  assert.equal(update().unschedulable_reason, 'quota_5h_safety')
-  account.unified.headers['5h'] = window(null, FUTURE, 'rejected')
-  assert.equal(update().unschedulable_reason, 'quota_5h_cli')
-  routing.quota.block_on_5h = false
-  assert.equal(update().schedulable, true)
+test('Claude quota admission retains tier limits, configured overshoot and upstream rejection gates', () => {
+  const { account, routing, telemetry } = fixture({ quota: { block_on_5h: true } })
+  account.unified.headers = { '5h': reading(0.88), '7d': reading(0.2) }
+  assert.equal(telemetry().schedulable, true, 'Pro 85% + default 5% overshoot still admits 88%')
+  account.unified.headers['5h'] = reading(0.9)
+  assert.equal(telemetry().unschedulable_reason, 'quota_5h_safety')
+  routing.quota.gate_overshoot = 0
+  account.unified.headers['5h'] = reading(0.85)
+  assert.equal(telemetry().unschedulable_reason, 'quota_5h_safety')
+  account.unified.headers['5h'] = reading(null, RESET, 'rejected')
+  assert.equal(telemetry().unschedulable_reason, 'quota_5h_cli')
+  account.unified.headers['5h'].reset = new Date(NOW - 1).toISOString()
+  assert.equal(telemetry().schedulable, true)
 })
 
-test('Claude gate retains exact VM quota lines from listVms summaries', () => {
-  const { update, vm } = fixture({ headers: { '5h': window(0.6) } })
+test('Claude quota admission reads listVms quota_override summaries used by the production runtime', () => {
+  const { account, vm, telemetry } = fixture()
+  account.unified.headers = { '5h': reading(0.7) }
+  delete vm.policy
+  vm.quota_override = { block_on_5h: true, limit_5h: 0.6 }
+  assert.equal(telemetry().unschedulable_reason, 'quota_5h_safety')
+  vm.quota_override = { block_on_5h: false }
+  assert.equal(telemetry().schedulable, true)
+})
+
+test('Claude telemetry decisions match read-only AccountQuota admission across existing policy combinations', (t) => {
+  const db = createDatabase({ dbPath: ':memory:' })
+  t.after(() => db.close())
+  for (const tier of ['pro', 'max']) {
+    for (const enabled of [false, true]) {
+      for (const utilization of [0, 0.65, 0.88, 0.9, 0.97, 1]) {
+        for (const override of [null, { limit_5h: 0.6, block_on_5h: !enabled }]) {
+          const { account, vm, routing, telemetry } = fixture({
+            tier,
+            quota: { block_on_5h: enabled, block_on_7d: enabled },
+            override,
+          })
+          account.unified.headers = { '5h': reading(utilization), '7d': reading(0.2) }
+          const quota = new AccountQuota({ db, config: routing })
+          quota.loadVmQuotaOverrides([{ id: vm.id, quota_override: override }])
+          const verdict = quota.canAccept(account.account_id, { account: structuredClone(account), tier, now: NOW })
+          const update = telemetry()
+          assert.equal(update.schedulable, verdict.ok, JSON.stringify({ tier, enabled, utilization, override }))
+          assert.equal(update.unschedulable_reason, verdict.ok ? null : verdict.reason)
+        }
+      }
+    }
+  }
+})
+
+test('company tenant exact window thresholds do not inherit the global overshoot', () => {
+  const { account, vm, telemetry } = fixture()
+  account.unified.headers = { '5h': reading(0.6), '7d': reading(0.4) }
+  vm.policy.quota = { block_on_5h: true, limit_5h: 0.6, tenant_exact_5h: true }
+  assert.equal(telemetry().unschedulable_reason, 'quota_5h_safety')
+  account.unified.headers['5h'].utilization = 0.59
+  assert.equal(telemetry().schedulable, true)
+  vm.policy.quota = { block_on_7d: true, limit_7d: 0.4, tenant_exact_7d: true }
+  assert.equal(telemetry().unschedulable_reason, 'quota_7d_safety')
   delete vm.policy
   vm.quota_override = { block_on_5h: true, limit_5h: 0.6, tenant_exact_5h: true }
-  assert.equal(update().unschedulable_reason, 'quota_5h_safety')
-  vm.quota_override = { block_on_5h: false }
-  assert.equal(update().schedulable, true)
+  account.unified.headers['5h'].utilization = 0.6
+  assert.equal(telemetry().unschedulable_reason, 'quota_5h_safety')
 })

@@ -1255,11 +1255,8 @@ test('V12: auto_mode_classifier rejects bare UA / unanchored billing spoofs and 
     },
   }
   const vm = { id: 'vm-v12', node_id: 'node-1', dataplane: 'wrap', official_cc_inference: 'cli-hop' }
-  const invoke = createProtocolHarness(t, {
-    routing,
-    vm,
-    health: makeCragHealth(HEADLESS_V4_CAPS),
-  })
+  const health = makeCragHealth(HEADLESS_V4_CAPS, { classifier_request_context: true })
+  const invoke = createProtocolHarness(t, { routing, vm, health })
 
   // 1. Bare claude-cli UA spoof -> NOT classified as auto_mode_classifier
   const bareSpoof = await invoke({
@@ -1300,7 +1297,7 @@ test('V12: auto_mode_classifier rejects bare UA / unanchored billing spoofs and 
   // 3. Strictly verified direct official CC -> IS classified as auto_mode_classifier
   const sessionId = '22222222-2222-4222-8222-222222222222'
   const deviceId = 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789'
-  const verifiedCc = await invoke({
+  const verifiedRequest = {
     body: {
       model: 'claude-sonnet-4-6',
       max_tokens: 64,
@@ -1326,13 +1323,48 @@ test('V12: auto_mode_classifier rejects bare UA / unanchored billing spoofs and 
       'x-stainless-timeout': '600',
       'x-claude-code-session-id': sessionId,
     },
-  })
+  }
+  const verifiedCc = await invoke(verifiedRequest)
   assert.equal(verifiedCc.res.status, 200, JSON.stringify(verifiedCc.res.body))
   assert.deepEqual(verifiedCc.captured[0].attemptMeta.requestContext, {
     purpose: 'auto_mode_classifier',
     format: 'xml',
   })
   assert.equal(verifiedCc.captured[0].attemptMeta.officialTraffic, true)
+  // Same cached policy and project instructions, different action in each review.
+  const cache_control = { type: 'ephemeral', ttl: '1h' }
+  const cachedText = (text) => ({ type: 'text', text, cache_control })
+  for (const command of ['pwd', 'date']) {
+    const body = {
+      ...verifiedRequest.body,
+      system: [cachedText(securityPrompt)],
+      messages: [
+        { role: 'user', content: [cachedText('Fixture project instructions')] },
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: '<transcript>\n' },
+            cachedText(JSON.stringify({ Bash: command }) + '\n'),
+            cachedText('{"user":"fixture follow-up"}\n'),
+            { type: 'text', text: '</transcript>' },
+          ],
+        },
+      ],
+    }
+    const { res, captured } = await invoke({ ...verifiedRequest, body })
+    assert.equal(res.status, 200)
+    const { attemptMeta, hopBody } = captured[0]
+    assert.equal(attemptMeta.requestContext?.purpose, 'auto_mode_classifier')
+    assert.equal(attemptMeta.cragPrint, false)
+    const { gated } = prepareWorkerPayload({
+      ...attemptMeta,
+      body: hopBody,
+      exec: { vm, workerStatus: health },
+      reqHeaders: verifiedRequest.headers,
+    })
+    assert.deepEqual(gated.system, body.system)
+    assert.deepEqual(gated.messages, body.messages)
+  }
 })
 
 test('claude_code_only gate passes rawBodyBytes and rejects forged static cch=12345', async (t) => {
@@ -1474,10 +1506,15 @@ test('P0 regression: relayed/third-party role=system tool_addition/tool_removal 
   assert.equal(out.messages[0].content[0].type, 'tool_addition')
   assert.equal(out.messages[0].content[0].tool.definition.name, 'mcp__lookup_doc')
 
-  // Relocated third-party text landed in the first user turn (never left inside role:system)
+  // Leading third-party text landed in the first user turn (never left inside role:system); the
+  // mid-conversation text joined the user turn before its system turn, leaving the first turn untouched (#2204)
   const firstUser = out.messages.find((m) => m.role === 'user')
   assert.ok(JSON.stringify(firstUser).includes('relayed third-party system note'))
-  assert.ok(JSON.stringify(firstUser).includes('Mid-turn third-party prose'))
+  assert.equal(JSON.stringify(firstUser).includes('Mid-turn third-party prose'), false)
+  const toolResultTurn = out.messages.find(
+    (m) => m.role === 'user' && Array.isArray(m.content) && m.content.some((b) => b?.type === 'tool_result'),
+  )
+  assert.ok(JSON.stringify(toolResultTurn).includes('Mid-turn third-party prose'))
 
   // Mid-conversation system turn kept tool_removal, clear_at, and output_config in place
   const midSystem = out.messages.find(

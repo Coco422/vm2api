@@ -52,7 +52,7 @@ function fixture(t) {
     insert.run(id, id, legacyToken(id), owner, group, JSON.stringify(pins), 12)
   assert.deepEqual(
     applyMigrations(db).map((f) => f.slice(0, 3)),
-    ['068', '069', '070', '071', '072', '073'],
+    ['068', '069', '070', '071', '072', '073', '074'],
   )
   assert.deepEqual(applyMigrations(db), [])
   const store = new ApiKeyStore({ db })

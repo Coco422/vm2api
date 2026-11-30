@@ -75,6 +75,14 @@ function run(name, executable, args, cwd = root) {
   // These tasks never use actual env credentials or external service URLs.
   for (const key of Object.keys(env))
     if (/^(VM2API_|KIN_|ANTHROPIC_|OPENAI_)/.test(key) && key !== 'KIN_DATA_DIR') delete env[key]
+  // Native tests use only the scheduler built into this owned sandbox.
+  for (const mode of ['release', 'debug']) {
+    const schedulerBin = path.join(sandbox, `artifacts/quota-scheduler-target/${mode}/kin-scheduler`)
+    if (fs.existsSync(schedulerBin) && fs.realpathSync(schedulerBin).startsWith(sandbox + path.sep)) {
+      env.KIN_SCHEDULER_BIN = schedulerBin
+      break
+    }
+  }
   const result = spawnSync(executable, args, { cwd, env, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 })
   fs.writeFileSync(log, (result.stdout || '') + (result.stderr || ''))
   record('finish', { name, exit_code: result.status, log })

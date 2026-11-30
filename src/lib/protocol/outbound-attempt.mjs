@@ -14,7 +14,7 @@ import {
   modelSupportsMidConversationSystem,
 } from './anthropic-policy.mjs'
 import { liftMidConversationSystemMessages, mergeConsecutiveAnthropicMessages } from './sanitize.mjs'
-import { extractThirdPartySystemMessages } from './third-party-system.mjs'
+import { extractThirdPartySystemMessages, placeSystemTextInHistory } from './third-party-system.mjs'
 import { applyThinkingDisplay, thinkingDisplayMode } from './thinking.mjs'
 import { ensureOutputConfigSchema } from './request-rectifier.mjs'
 import {
@@ -283,22 +283,25 @@ export function prepareCliPersonaInput(body, preset) {
  */
 export function foldThirdPartyRoleSystemMessages(body) {
   if (!body || typeof body !== 'object' || !Array.isArray(body.messages) || !body.messages.length) return body
-  const { moved: extracted, messages: kept, changed } = extractThirdPartySystemMessages(body.messages)
+  const { moved, movedAt, messages: kept, changed } = extractThirdPartySystemMessages(body.messages)
   if (!changed) return body
-  const merged = mergeConsecutiveAnthropicMessages(kept, { preserveConsecutiveSystem: true })
-  if (extracted.length) {
+  // Each text block rejoins the user turn before its system turn (see placeSystemTextInHistory),
+  // so a reminder added later never rewrites messages[0] and the cached prefix only grows.
+  const placed = placeSystemTextInHistory(kept, moved, movedAt)
+  const merged = mergeConsecutiveAnthropicMessages(placed.messages, { preserveConsecutiveSystem: true })
+  if (placed.lead.length) {
     const firstUser = merged.findIndex((m) => m?.role === 'user')
     if (firstUser >= 0) {
       const target = merged[firstUser]
       const content =
         typeof target.content === 'string'
-          ? [...extracted, { type: 'text', text: target.content }]
+          ? [...placed.lead, { type: 'text', text: target.content }]
           : Array.isArray(target.content)
-            ? [...extracted, ...target.content]
-            : extracted
+            ? [...placed.lead, ...target.content]
+            : placed.lead
       merged[firstUser] = { ...target, content }
     } else {
-      merged.unshift({ role: 'user', content: extracted })
+      merged.unshift({ role: 'user', content: placed.lead })
     }
   }
   return { ...body, messages: merged }
@@ -542,8 +545,9 @@ export function prepareOutboundAttempt({
       extractCallerSession({ inbound, body: canonicalBody, headers: reqHeaders }),
       sessionContext,
     )
+  const isClassifier = requestContext?.purpose === 'auto_mode_classifier'
   let identified = applyCrsIdentityReplace(
-    officialMessagesBody(canonicalBody, { stream }),
+    officialMessagesBody(canonicalBody, { stream, preserveConsecutiveUser: isClassifier }),
     identity,
     inbound,
     reqHeaders,
@@ -558,8 +562,7 @@ export function prepareOutboundAttempt({
   if (stampOwnedBilling) {
     identified = stampBillingPromptId(identified, sessionId, firstUserText)
   }
-  if (requestContext?.purpose === 'auto_mode_classifier')
-    return { body: prepareClassifierBody(identified, { stream }), toolNames: {} }
+  if (isClassifier) return { body: prepareClassifierBody(identified, { stream }), toolNames: {} }
   // Official Claude Code places its own breakpoints; adding ours would shift the
   // prefix it already caches.
   let cleaned = prepareAnthropicRequest(identified, {

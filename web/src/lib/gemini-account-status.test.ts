@@ -253,7 +253,7 @@ describe('Gemini account presentation', () => {
       '宿主运行环境故障'
     )
     expect(geminiInferenceErrorLabel('gemini_inference_failed')).toBe(
-      '上游推理失败（502）'
+      '上游请求失败'
     )
     expect(geminiInferenceErrorLabel('gemini_upstream_unavailable')).toBe(
       '上游服务暂时不可用（503）'
@@ -335,6 +335,20 @@ describe('Gemini account presentation', () => {
     expect(
       defaultGeminiTestModel(['gemini-3-flash', 'gemini-4-neon-medium'])
     ).toBe('gemini-4-neon-medium')
+    expect(
+      defaultGeminiTestModel([
+        'gemini-4-neon-disabled',
+        'tab_flash_lite_preview',
+        'gemini-3.8-flash-medium',
+      ])
+    ).toBe('gemini-3.8-flash-medium')
+    expect(
+      defaultGeminiTestModel([
+        'gemini-4-neon-disabled',
+        'gemini-4-hydrogen-tiered-high',
+        'gemini-4-hydrogen-high',
+      ])
+    ).toBe('gemini-4-hydrogen-high')
     expect(defaultGeminiTestModel(['gemini-3-flash', 'gemini-2.5-pro'])).toBe(
       'gemini-3-flash'
     )
@@ -365,7 +379,13 @@ describe('Gemini account presentation', () => {
     )
     expect(geminiInferenceErrorAction('gemini_proxy_error')).toContain('SOCKS5')
     expect(geminiInferenceErrorAction('gemini_inference_failed')).toContain(
-      '刷新'
+      '切号重试'
+    )
+    expect(geminiInferenceErrorAction('gemini_inference_failed')).not.toContain(
+      '身份验证'
+    )
+    expect(geminiInferenceErrorAction('gemini_inference_failed')).not.toContain(
+      '风控'
     )
     expect(
       geminiInferenceErrorAction('gemini_native_worker_unavailable')
@@ -547,4 +567,128 @@ describe('gemini_native_config_invalid status copy', () => {
       blocker: 'CRAGGemini 许可与当前载荷版本不匹配',
     })
   })
+})
+
+describe('Gemini quota and business completion evidence', () => {
+  const success = () => ({
+    model: 'gemini-4-neon-high',
+    source: 'business' as const,
+    finished_at: new Date(Date.now() - 1000).toISOString(),
+    expires_at: new Date(Date.now() + 60000).toISOString(),
+    valid: true,
+  })
+  const quota = (state: 'available' | 'partial' | 'exhausted' | 'unknown') => ({
+    state,
+    model_count: 2,
+    exhausted_models: state === 'partial' ? ['gemini-4-neon-high'] : [],
+    unknown_count: 0,
+    reset_at: null,
+    checked_at: null,
+  })
+  it('uses business completion without host tests and retains it during temporary blockers', () => {
+    const environment = {
+      ...candidate,
+      last_business_success: success(),
+      last_inference: evidence('failed'),
+    }
+    expect(geminiAccountStatus(environment).group).toBe('host_verified')
+    expect(
+      geminiAccountStatus({ ...environment, quota_status: quota('partial') })
+        .group
+    ).toBe('host_verified')
+    expect(
+      geminiAccountStatus({ ...environment, quota_status: quota('exhausted') })
+        .group
+    ).toBe('quota_exhausted')
+    expect(
+      geminiAccountStatus({ ...environment, auth_state: 'reauth_required' })
+        .group
+    ).toBe('bad')
+    expect(
+      geminiAccountStatus({ ...environment, proxy_ready: false }).group
+    ).toBe('unschedulable')
+    expect(
+      geminiAccountStatus({
+        ...environment,
+        schedulable: false,
+        auth_state: 'reauth_required',
+      }).group
+    ).toBe('off')
+    expect(
+      geminiAccountStatus({
+        ...environment,
+        restriction: {
+          reason: 'rate_limit',
+          text: '冷却',
+          until: Date.now() + 60000,
+        },
+      }).group
+    ).toBe('restricted')
+  })
+  it('does not promote expired or changed-identity evidence, or unknown quota, to a success', () => {
+    for (const proof of [
+      { ...success(), valid: false },
+      { ...success(), expires_at: new Date(0).toISOString() },
+    ]) {
+      expect(
+        geminiAccountStatus({ ...candidate, last_business_success: proof })
+          .group
+      ).toBe('pending')
+    }
+    expect(
+      geminiAccountStatus({ ...candidate, quota_status: quota('unknown') })
+        .group
+    ).toBe('pending')
+    expect(
+      geminiAccountStatus({
+        ...candidate,
+        account: { ...candidate.account!, state: 'ok' },
+      }).group
+    ).toBe('pending')
+  })
+  it('preserves missing request count as unknown and honors authoritative zero', () => {
+    expect(
+      geminiSlot({ ...candidate, max_concurrency: 10 }).seats_used
+    ).toBeNull()
+    expect(
+      geminiSlot({
+        ...candidate,
+        max_concurrency: 10,
+        inflight: 0,
+        active_slots: 7,
+      }).seats_used
+    ).toBe(0)
+    expect(
+      geminiSlot({
+        ...candidate,
+        max_concurrency: 10,
+        inflight: 4,
+        active_slots: 0,
+      }).seats_used
+    ).toBe(4)
+    expect(
+      geminiSlot({
+        ...candidate,
+        max_concurrency: 10,
+        inflight: -1,
+        active_slots: -2,
+      }).seats_used
+    ).toBeNull()
+    const vm = geminiSlot({ ...candidate, quota_status: quota('exhausted') })
+    expect(vm.schedule_state).toBe('restricted')
+    expect(fleetCounts([vm]).quota_exhausted).toBe(1)
+  })
+})
+
+it('labels account checks separately without inventing inference success', () => {
+  const status = geminiAccountStatus({
+    ...candidate,
+    account: {
+      ...candidate.account!,
+      state: 'ok',
+      checked_at: '2026-11-29T12:00:00Z',
+    },
+  })
+  expect(status.accountCheck).toContain('账号检查：正常')
+  expect(status.group).toBe('pending')
 })

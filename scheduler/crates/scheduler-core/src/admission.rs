@@ -435,9 +435,9 @@ fn quota_soft_exhausted(
     st: &crate::node_state::NodeMutable,
     policy: &CodexQuotaPolicy,
 ) -> bool {
-    // Claude's per-VM/tier thresholds, window resets and block switches are
-    // resolved by control-plane telemetry (schedulable/unschedulable_reason).
-    // A second fixed 95% gate here overrides that policy and can strand a tenant.
+    // Claude window validity and global/VM/tier quota policy are resolved by
+    // control-plane telemetry. A second fixed 95% gate would override disabled
+    // or higher configured limits; schedulable carries the resolved decision.
     if node.node_type == NodeType::ClaudeVm {
         return false;
     }

@@ -24,6 +24,7 @@ import {
   closeDatabase,
   closeDatabaseAsync,
   getDb,
+  getPgPool,
 } from '../../src/lib/db/database.mjs'
 import { createPgPool } from '../../src/lib/db/pg/pg-pool.mjs'
 import { resolvePgConfig } from '../../src/lib/db/pg/config.mjs'
@@ -38,6 +39,11 @@ import { VmsRepo } from '../../src/lib/db/repos/vms-repo.mjs'
 import { VmPoolsRepo } from '../../src/lib/db/repos/vm-pools-repo.mjs'
 import { AccountsRepo } from '../../src/lib/db/repos/accounts-repo.mjs'
 import { AccountRuntimeRepo } from '../../src/lib/db/repos/account-runtime-repo.mjs'
+import {
+  CodexRuntimeRepo,
+  listAllCodexRuntimeAsync,
+  upsertCodexRuntimeBatchPgAsync,
+} from '../../src/lib/db/repos/codex-runtime-repo.mjs'
 import { StickyRepo } from '../../src/lib/db/repos/sticky-repo.mjs'
 import { ApiEndpointsRepo } from '../../src/lib/db/repos/api-endpoints-repo.mjs'
 import { ProxiesRepo } from '../../src/lib/db/repos/proxies-repo.mjs'
@@ -995,7 +1001,105 @@ test('Tier 2B: retargetVmId (6 tables), crag-shop orders, and PG BackupService o
     assert.deepEqual(new VmPoolsRepo(db).get(bakPool.id).vm_ids, ['vm-renamed'])
     assert.deepEqual(JSON.parse(new ApiKeysRepo(db).getById('key_bak_1').allowed_vms), ['vm-renamed', 'vm-keep'])
 
-    // 2. Verify crag_shop_orders numeric & unlimited slot_limit + unique conflict on PostgreSQL
+    // 2. Verify crag_shop_orders create/resume (reflectOrder) + numeric & unlimited slot_limit + unique conflict on PostgreSQL
+    fs.mkdirSync(dataDir, { recursive: true })
+    let resumeOmitOptional = false
+    const shopHandler = createCragShopHandler({
+      dataDir,
+      publicBaseUrl: 'https://panel.example.test',
+      getDb: () => db,
+      json: (_, http, body) => ({ http, ...body }),
+      readRawBody: (req) => req.raw,
+      supplier: {
+        async quote() {
+          return {
+            sku: 'c1',
+            term: '1m',
+            months: 1,
+            slot_limit: 1,
+            subtotal_minor: 5000,
+            discount_minor: 0,
+            amount_minor: 5000,
+          }
+        },
+        async create(row) {
+          return {
+            order: {
+              order_id: row.order_id,
+              sku: 'c1',
+              term: '1m',
+              months: 1,
+              slot_limit: 1,
+              subtotal_minor: 5000,
+              discount_minor: 0,
+              amount_minor: 5000,
+              status: 'pending',
+              created_at: 1750000100,
+              payment_method: row.payment_method,
+            },
+            form: {
+              url: 'https://gateway.example.test/submit.php',
+              data: { type: row.payment_method, out_trade_no: row.order_id },
+            },
+          }
+        },
+        async resume(row) {
+          return {
+            order: {
+              order_id: row.order_id,
+              sku: 'c1',
+              term: '1m',
+              ...(resumeOmitOptional ? {} : { months: 1, subtotal_minor: 5000, discount_minor: 0 }),
+              slot_limit: 1,
+              amount_minor: 5000,
+              status: 'pending',
+              created_at: 1750000100,
+              payment_method: row.payment_method,
+            },
+            form: {
+              url: 'https://gateway.example.test/submit.php',
+              data: { type: row.payment_method, out_trade_no: row.order_id },
+            },
+          }
+        },
+      },
+    })
+    const shopCall = (method, endpoint, body) => {
+      const url = new URL(`https://panel.example.test/api/panel/crag-shop${endpoint}`)
+      const route = method === 'POST' && endpoint.endsWith('/resume') ? 'resume' : method === 'POST' ? 'create' : 'list'
+      return shopHandler(
+        {
+          panelUser: 'admin',
+          panelBuyerOwner: 'panel:usr_bak_1',
+          method,
+          raw: Buffer.from(body === undefined ? '' : JSON.stringify(body)),
+          headers: {
+            host: 'panel.example.test',
+            origin: 'https://panel.example.test',
+            'sec-fetch-site': 'same-origin',
+            'content-type': 'application/json',
+          },
+        },
+        {},
+        url,
+        route,
+      )
+    }
+    const createdOrder = await shopCall('POST', '/orders', {
+      sku: 'c1',
+      payment_method: 'alipay',
+      request_id: 'pg-shop-req-1',
+      expected_amount_minor: 5000,
+    })
+    assert.equal(createdOrder.http, 200, `PG crag-shop create failed: ${JSON.stringify(createdOrder)}`)
+    assert.equal(createdOrder.data.status, 'pending')
+    assert.equal(createdOrder.data.amount_minor, 5000)
+    assert.equal(createdOrder.data.url, 'https://gateway.example.test/submit.php')
+    resumeOmitOptional = true
+    const resumedOrder = await shopCall('POST', `/orders/${createdOrder.data.order_id}/resume`, {})
+    assert.equal(resumedOrder.http, 200, `PG crag-shop resume failed: ${JSON.stringify(resumedOrder)}`)
+    assert.equal(resumedOrder.data.months, 1)
+    assert.equal(resumedOrder.data.subtotal_minor, 5000)
     db.prepare(`
       INSERT INTO crag_shop_orders (
         order_id, owner, request_id, sku, payment_method, status,
@@ -1020,7 +1124,6 @@ test('Tier 2B: retargetVmId (6 tables), crag-shop orders, and PG BackupService o
       'unlimited',
       1750000001,
     )
-    assert.equal(createCragShopHandler ? typeof createCragShopHandler : 'none', 'function')
     let dupShopCaught = false
     try {
       db.prepare(`
@@ -1070,6 +1173,43 @@ test('Tier 2B: retargetVmId (6 tables), crag-shop orders, and PG BackupService o
       rcAfter.id > rcOrig.id,
       `expected post-restore BIGSERIAL id (${rcAfter.id}) > pre-restore id (${rcOrig.id})`,
     )
+
+    // 4. Verify CodexRuntimeRepo + PG UNNEST monotonic upsert + retargetVmId parity
+    const codexRepo = new CodexRuntimeRepo(db)
+    const tNew = '2026-11-30T00:05:00.000Z'
+    const tOld = '2026-11-30T00:01:00.000Z'
+    const pgPool = getPgPool()
+    await upsertCodexRuntimeBatchPgAsync(pgPool, [
+      {
+        vm_id: 'vm-codex-parity',
+        chatgpt_account_id: 'acct-parity',
+        email: 'parity@example.com',
+        plan_type: 'pro',
+        extra: { codex_5h_used_percent: 45, access_token: 'must-strip' },
+        used_5h_pct: 45,
+        used_7d_pct: 30,
+        limited_until_ms: 1_800_000_000_000,
+        updated_at: tNew,
+      },
+    ])
+    // Stale out-of-order flush MUST be rejected by WHERE updated_at <= EXCLUDED.updated_at
+    await upsertCodexRuntimeBatchPgAsync(pgPool, [
+      {
+        vm_id: 'vm-codex-parity',
+        plan_type: 'free',
+        used_5h_pct: 5,
+        updated_at: tOld,
+      },
+    ])
+    const loaded = await listAllCodexRuntimeAsync(pgPool)
+    const row = loaded.get('vm-codex-parity')
+    assert.ok(row)
+    assert.equal(row.plan_type, 'pro')
+    assert.equal(row.used_5h_pct, 45)
+    assert.equal(row.extra.access_token, undefined, 'tokens must be stripped')
+    retargetVmId('vm-codex-parity', 'vm-codex-parity-renamed')
+    assert.equal(codexRepo.get('vm-codex-parity'), null)
+    assert.equal(codexRepo.get('vm-codex-parity-renamed')?.plan_type, 'pro')
   } finally {
     await closeDatabaseAsync().catch(() => {})
     await adminPool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => {})

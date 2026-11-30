@@ -206,7 +206,7 @@ fn invalid_quota_fraction_falls_back_to_legacy_95() {
 }
 
 #[test]
-fn claude_nodes_follow_control_plane_window_gate_instead_of_fixed_95() {
+fn claude_nodes_follow_control_plane_quota_gate_instead_of_fixed_95() {
     let node = claude_node("v1");
     let snap = IndexedSnapshot::from_config(ConfigSnapshot {
         config_version: 1,

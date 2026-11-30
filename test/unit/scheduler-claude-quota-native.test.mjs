@@ -6,7 +6,7 @@ import path from 'node:path'
 import test from 'node:test'
 import { createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 
-test('real Rust scheduler admits recovered tenant traffic and retains quota, owner, Key and pause gates', async (t) => {
+function fixture(t) {
   const binPath = [
     process.env.KIN_SCHEDULER_BIN,
     path.resolve('.local/company-tests/artifacts/quota-scheduler-target/debug/kin-scheduler'),
@@ -14,28 +14,23 @@ test('real Rust scheduler admits recovered tenant traffic and retains quota, own
     path.resolve('scheduler/target/release/kin-scheduler'),
     path.resolve('scheduler/target/debug/kin-scheduler'),
   ].find((file) => file && fs.existsSync(file))
-  assert.ok(binPath, 'build the native scheduler into the managed test sandbox first')
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-quota-native-'))
-  const future = new Date(Date.now() + 3_600_000).toISOString()
+  assert.ok(binPath, 'build kin-scheduler or set KIN_SCHEDULER_BIN')
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-quota-'))
   const vms = ['a', 'b'].map((id) => ({
     id: `vm-${id}`,
     owner_user_id: `tenant-${id}`,
     status: 'running',
     schedulable: true,
     policy: { maxConcurrency: 12 },
-    claude: { account_uuid: `acct-${id}`, account_tier: 'pro' },
+    claude: { account_uuid: `account-${id}`, account_tier: 'pro' },
   }))
+  const reset = new Date(Date.now() + 3_600_000).toISOString()
   const accounts = vms.map((vm) => ({
     account_id: vm.claude.account_uuid,
     vm_id: vm.id,
-    status: 'active',
     unified: {
-      '5h': { utilization: 1, reset: '2026-11-23T15:49:59Z', status: 'rejected' },
-      '7d': { utilization: 0.84 },
-      headers: {
-        '5h': { utilization: 0, status: 'allowed', reset: future },
-        '7d': { utilization: 0.6, status: 'allowed', reset: future },
-      },
+      '5h': { utilization: 1, reset: '2026-11-23T12:00:00Z', status: 'rejected' },
+      headers: { '5h': { utilization: 0.1, reset, status: 'allowed' } },
     },
   }))
   const runtime = createSchedulerRuntime({
@@ -56,14 +51,7 @@ test('real Rust scheduler admits recovered tenant traffic and retains quota, own
     await runtime.shutdown({ drain: false, stopProcess: true })
     fs.rmSync(tmp, { recursive: true, force: true })
   })
-  const key = {
-    id: 'key-fixture',
-    user_id: 'tenant-a',
-    category: 'oauth',
-    group_type: 'anthropic',
-    allowed_vms: ['vm-a', 'vm-b'],
-    pool_binding_mode: 'legacy_scope',
-  }
+  const key = { id: 'test-key', user_id: 'tenant-a', group_type: 'anthropic', allowed_vms: ['vm-a', 'vm-b'] }
   const params = () => ({
     apiKeyKind: 'managed',
     apiKeyRecord: key,
@@ -74,32 +62,56 @@ test('real Rust scheduler admits recovered tenant traffic and retains quota, own
     sessionId: crypto.randomUUID(),
     noQueue: true,
   })
-  const admitted = async () => {
-    const lease = await runtime.acquireNode(params())
+  const acquire = async (args = params()) => {
+    const lease = await runtime.acquireNode(args)
     assert.equal(lease.selected_node.node_key, 'claude_vm:vm-a')
     await runtime.releaseLease(lease.lease_id, 'ok')
   }
-  const blocked = async (reason) => {
-    const explain = await runtime.explainDispatch(params())
-    assert.equal(explain.ok, false)
-    assert.ok(explain.explain.excluded.some((e) => e.node === 'claude_vm:vm-a' && e.detail === reason))
-    await assert.rejects(runtime.acquireNode(params()), { code: 'pool_exhausted' })
+  return { runtime, vms, accounts, key, params, acquire }
+}
+
+test('real scheduler: stale official quota must not strand a tenant while an admin diagnostic succeeds', async (t) => {
+  const { runtime, params, acquire } = fixture(t)
+  await runtime.start({ waitMs: 5_000, startLoops: false })
+  await runtime.pushTelemetryNow()
+  await acquire({
+    ...params(),
+    apiKeyKind: 'master',
+    apiKeyRecord: null,
+    ownerScope: { type: 'any' },
+    isAdminDiagnostic: true,
+    pinNodeKey: 'claude_vm:vm-a',
+  })
+  t.diagnostic('admin diagnostic pin succeeded')
+  const explained = await runtime.explainDispatch(params())
+  assert.equal(
+    explained.ok,
+    true,
+    JSON.stringify(explained.explain.excluded.filter((entry) => entry.node === 'claude_vm:vm-a')),
+  )
+  await acquire()
+})
+
+test('real scheduler: disabled quota admits above 95%, enabled VM limits, ownership and Key scope still hold', async (t) => {
+  const { runtime, vms, accounts, key, params, acquire } = fixture(t)
+  for (const account of accounts) {
+    account.unified['5h'].utilization = 0.97
+    account.unified.headers['5h'].utilization = 0.97
   }
   await runtime.start({ waitMs: 5_000, startLoops: false })
   await runtime.pushTelemetryNow()
-  await admitted()
-  accounts[0].unified.headers['5h'].utilization = 0.97
+  await acquire()
+  vms[0].policy.quota = { block_on_5h: true, limit_5h: 0.8 }
   await runtime.pushTelemetryNow()
-  await admitted()
-  vms[0].policy.quota = { block_on_5h: true, limit_5h: 0.8, tenant_exact_5h: true }
-  await runtime.pushTelemetryNow()
-  await blocked('quota_5h_safety')
+  await assert.rejects(runtime.acquireNode(params()), { code: 'pool_exhausted' })
+  const explained = await runtime.explainDispatch(params())
+  assert.ok(explained.explain.excluded.some((e) => e.node === 'claude_vm:vm-a' && e.detail === 'quota_5h_safety'))
   accounts[0].unified.headers['5h'].utilization = 0.2
   await runtime.pushTelemetryNow()
-  await admitted()
+  await acquire()
   vms[0].schedulable = false
   await runtime.pushTelemetryNow()
-  await blocked('schedulable_false')
+  await assert.rejects(runtime.acquireNode(params()), { code: 'pool_exhausted' })
   vms[0].schedulable = true
   await runtime.pushTelemetryNow()
   key.allowed_vms = ['vm-b']

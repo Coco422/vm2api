@@ -16,7 +16,67 @@ type LastInference = {
   error_code: string | null
 }
 
-type InferenceEvidence = { last_inference?: LastInference | null }
+export type GeminiPanelEvidence = {
+  last_business_success?: {
+    model: string
+    source: 'business'
+    finished_at: string
+    expires_at: string
+    valid: boolean
+  } | null
+  quota_status?: {
+    state: 'available' | 'partial' | 'exhausted' | 'unknown'
+    model_count: number
+    exhausted_models: string[]
+    unknown_count: number
+    reset_at: string | null
+    checked_at: string | null
+    snapshot_state?: 'fresh' | 'stale' | 'unknown'
+  }
+}
+type InferenceEvidence = GeminiPanelEvidence & {
+  last_inference?: LastInference | null
+}
+
+export function geminiBusinessEvidenceValid(
+  environment: GeminiPanelEvidence
+): boolean {
+  const evidence = environment.last_business_success
+  return (
+    evidence?.valid === true && Date.parse(evidence.expires_at) > Date.now()
+  )
+}
+
+export function geminiQuotaLabel(
+  environment: GeminiPanelEvidence
+): string | null {
+  const quota = environment.quota_status
+  if (!quota) return null
+  if (quota.state === 'exhausted')
+    return quota.snapshot_state === 'stale'
+      ? '额度仍受限，快照已过期待刷新'
+      : '额度耗尽，等待恢复'
+  if (quota.state === 'partial')
+    return `部分模型受限（${quota.exhausted_models.length}/${quota.model_count}）`
+  if (quota.state === 'unknown')
+    return quota.snapshot_state === 'stale'
+      ? '额度快照已过期，待刷新'
+      : '额度状态未知'
+  return null
+}
+
+export function geminiEvidenceDetail(
+  environment: InferenceEvidence
+): string | null {
+  const evidence = environment.last_business_success
+  return evidence
+    ? `最近业务推理完成：${evidence.model} · ${evidence.finished_at}${
+        geminiBusinessEvidenceValid(environment)
+          ? ''
+          : '（证据已过期或绑定已变更）'
+      }；仅表示协议完成，不保证任务正确性`
+    : null
+}
 
 type CragLicense = {
   product?: string
@@ -164,7 +224,7 @@ const INFERENCE_ERROR_LABELS: Readonly<Record<string, string>> = {
   gemini_pool_overloaded: '号池高负载（全部账号不可调度）',
   gemini_upstream_unavailable: '上游服务暂时不可用（503）',
   gemini_content_rejected: '内容触发上游过滤（429）',
-  gemini_inference_failed: '上游推理失败（502）',
+  gemini_inference_failed: '上游请求失败',
   gemini_inference_timeout: '请求超时',
   gemini_inference_bad_input: '推理输入不受支持',
   gemini_inference_invalid_output: '响应无法解析',
@@ -273,15 +333,32 @@ export function groupGeminiModels(
     }))
 }
 
+function isBlockedTestModel(id: string): boolean {
+  const lower = id.trim().toLowerCase()
+  return (
+    !lower ||
+    lower.endsWith('-disabled') ||
+    lower.startsWith('tab_') ||
+    lower.includes('-tiered') ||
+    lower.endsWith('-sonar')
+  )
+}
+
 export function defaultGeminiTestModel(models: readonly string[]): string {
   const clean = models.filter(Boolean)
   if (!clean.length) return ''
+  const usable = clean.filter((id) => !isBlockedTestModel(id))
+  const pool = usable.length ? usable : clean
   return (
-    clean.find((id) => id === 'gemini-4-neon') ??
-    clean.find((id) => id === 'gemini-4-neon-high') ??
-    clean.find((id) => id.startsWith('gemini-4-neon')) ??
-    clean.find((id) => id.startsWith('gemini-')) ??
-    clean[0]
+    pool.find((id) => id === 'gemini-4-neon') ??
+    pool.find((id) => id === 'gemini-4-neon-high') ??
+    pool.find((id) => id.startsWith('gemini-4-neon')) ??
+    pool.find((id) => id.startsWith('gemini-4-')) ??
+    pool.find((id) => id === 'gemini-3.8-flash-medium') ??
+    pool.find((id) => id.startsWith('gemini-3.8-flash')) ??
+    pool.find((id) => id === 'gemini-3.1-flash-image') ??
+    pool.find((id) => id.startsWith('gemini-')) ??
+    pool[0]
   )
 }
 
@@ -303,7 +380,7 @@ const INFERENCE_ERROR_ACTIONS: Readonly<Record<string, string>> = {
   gemini_quota_exhausted:
     '处理方式：上游配额已耗尽（429），请等待配额重置、改用其他模型或切换至其他可用账号。',
   gemini_pool_overloaded:
-    '处理方式：当前所有 Gemini 账号均不可调度或处于冷却/高负载，请检查账号错误状态、恢复 502 暂停账号或稍后重试。',
+    '处理方式：当前所有 Gemini 账号均不可调度或处于冷却/高负载，请检查账号状态或稍后重试。',
   gemini_upstream_unavailable:
     '处理方式：Google 上游返回 503 临时不可用，调度器已自动保留 agy 进程并切号，无需人工重启。',
   gemini_content_rejected:
@@ -326,7 +403,7 @@ const INFERENCE_ERROR_ACTIONS: Readonly<Record<string, string>> = {
   gemini_inference_tool_blocked:
     '处理方式：当前测试通道不允许该工具调用，请改用纯文本提示词测试。',
   gemini_inference_failed:
-    '处理方式：请先在「账号」页点击刷新确认是否触发 Google 身份验证/风控，再排查绑定代理与宿主服务日志。',
+    '处理方式：上游返回瞬态错误（如 502/520），调度器会自动切号重试；若持续失败请检查绑定代理连通性与宿主服务日志。',
   gemini_native_worker_unavailable:
     '处理方式：CRAGGemini 常驻内核正在预热或异常退出，请稍候重试，或前往「设置 → Gemini 维护」检查载荷与宿主服务。',
   gemini_native_config_invalid:
@@ -563,6 +640,7 @@ type GeminiGroup =
   | 'none'
   | 'bad'
   | 'restricted'
+  | 'quota_exhausted'
   | 'unschedulable'
   | 'pending'
   | 'host_failed'
@@ -587,63 +665,72 @@ export function geminiAccountStatus(
         ? `已发现 ${environment.models.length} 个模型`
         : '未发现可调用模型'
   const blocker = candidateBlocker(environment, hostBlocker)
-  const inference = inferenceTone(environment)
+  const inference = geminiBusinessEvidenceValid(environment)
+    ? ({ key: 'completed', cls: 'ok', text: '最近业务推理完成' } as StatusTone)
+    : inferenceTone(environment)
   let group: GeminiGroup
   let tone = authorization
-  switch (auth) {
-    case 'disabled':
-      group = 'off'
-      break
-    case 'reauth_required':
-      group = 'bad'
-      break
-    case 'authorizing':
-      group = 'pending'
-      break
-    case 'authorized':
-      if (blocker) {
-        group = 'unschedulable'
-        tone = { key: group, cls: 'bad', text: blocker }
-      } else if (environment.schedulable === false) {
+  if (environment.schedulable === false) {
+    group = 'off'
+    tone = { key: 'off', cls: 'off', text: '调度关' }
+  } else
+    switch (auth) {
+      case 'disabled':
         group = 'off'
-        tone = { key: 'off', cls: 'off', text: '调度关' }
-      } else if (
-        environment.circuit &&
-        environment.circuit.state !== 'closed'
-      ) {
-        group = 'restricted'
-        tone =
-          environment.circuit.state === 'open'
-            ? { key: 'circuit', cls: 'bad', text: '熔断中' }
-            : { key: 'circuit', cls: 'caution', text: '熔断探测' }
-      } else if (
-        environment.restriction &&
-        (!environment.restriction.until ||
-          environment.restriction.until > Date.now())
-      ) {
-        group = 'restricted'
-        tone = {
-          key: 'cool',
-          cls: 'caution',
-          text: environment.restriction.text || '冷却中',
-        }
-      } else if (inference.key === 'completed') {
-        group = 'host_verified'
-        tone = inference
-      } else if (inference.key === 'failed') {
-        group = 'host_failed'
-        tone = inference
-      } else {
+        break
+      case 'reauth_required':
+        group = 'bad'
+        break
+      case 'authorizing':
         group = 'pending'
-        tone = inference.key === 'running' ? inference : PENDING_TONE
-      }
-      break
-    default:
-      group = 'none'
-  }
+        break
+      case 'authorized':
+        if (blocker) {
+          group = 'unschedulable'
+          tone = { key: group, cls: 'bad', text: blocker }
+        } else if (environment.quota_status?.state === 'exhausted') {
+          group = 'quota_exhausted'
+          tone = { key: group, cls: 'caution', text: '额度耗尽，等待恢复' }
+        } else if (
+          environment.circuit &&
+          environment.circuit.state !== 'closed'
+        ) {
+          group = 'restricted'
+          tone =
+            environment.circuit.state === 'open'
+              ? { key: 'circuit', cls: 'bad', text: '熔断中' }
+              : { key: 'circuit', cls: 'caution', text: '熔断探测' }
+        } else if (
+          environment.restriction &&
+          (!environment.restriction.until ||
+            environment.restriction.until > Date.now())
+        ) {
+          group = 'restricted'
+          tone = {
+            key: 'cool',
+            cls: 'caution',
+            text: environment.restriction.text || '冷却中',
+          }
+        } else if (inference.key === 'completed') {
+          group = 'host_verified'
+          tone = inference
+        } else if (inference.key === 'failed') {
+          group = 'host_failed'
+          tone = inference
+        } else {
+          group = 'pending'
+          tone = inference.key === 'running' ? inference : PENDING_TONE
+        }
+        break
+      default:
+        group = 'none'
+    }
   return {
     authorization,
     modelsLabel,
+    accountCheck: environment.account?.checked_at
+      ? `账号检查：${environment.account.state === 'ok' ? '正常' : environment.account.state === 'partial' ? '部分信息' : environment.account.state === 'reauth_required' ? '需重新授权' : '失败'} · ${environment.account.checked_at}`
+      : '尚无账号检查记录',
     blocker,
     inference,
     lastInference: environment.last_inference,
