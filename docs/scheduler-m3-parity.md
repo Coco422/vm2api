@@ -12,6 +12,14 @@ v1.4.243（4e0068de，dofastted/vm2api#1994）把调度切到 Rust kin-scheduler
 - SR = `src/lib/scheduler/scheduler-runtime.mjs`；FR = `src/lib/pool/failover-runner.mjs`
 - ENG / ADM = `scheduler/crates/scheduler-core/src/engine.rs` / `admission.rs`
 
+## 2026-11-29 Claude 额度误拦截修复（本地候选，未发布）
+
+v1.4.273 的额度遥测优先读取 `account.unified['5h'/'7d']`。这些字段可能是很久以前的官方 `/usage` 观测；实时推理响应头单独保存在 `unified.headers`。旧实现既没有使用有效响应头窗口，也没有处理旧窗口的重置，Rust admission 又对 Claude 固定执行 95% 拦截，忽略全局及 VM 的 `block_on_5h/7d`、档位和租户精确闸线。因而普通 Key 可在正常选机时收到 `pool_exhausted`，同时管理员钉槽测试成功。再次主动查询官方额度可以暂时刷新旧字段，但不能代替修复。
+
+本地候选按现有 AccountQuota 规则，从有效推理响应头提取 Claude 遥测；窗口已结束或没有读数时显式发送 0，避免 Rust 保留旧百分比。控制面按全局开关、档位、VM 覆盖及精确闸线生成 `schedulable` 和具体限制原因，Rust 不再追加 Claude 固定 95% 门禁。原 exhaustion guard、上游失败冷却、管理员诊断钉槽、Key/租户归属和暂停规则保持，Codex 阈值逻辑保持。不修改 IPC/schema 或历史额度、消费记录，不补写生产数据库。
+
+本次检查的 071–073 迁移没有改写账号额度字段；现场属于新版调度读取路径回归，未发现额度被迁移脚本覆盖的证据。本地验证入口：`scheduler-claude-quota`、`scheduler-claude-quota-native`，以及 Rust `admission_codex_quota_tests`。真实 Rust 测试使用受管沙箱内的本机二进制 `.local/company-tests/artifacts/quota-scheduler-target/debug/kin-scheduler`，需先将 `CARGO_TARGET_DIR` 指向该受管目录构建。候选需要同时更新控制面 JavaScript 和 Rust scheduler，不能只热替换其中一端。
+
 ## 1. 本分支补齐的规则
 
 | 规则 | 238 位置 | 243 去向 | 本分支 | 线上影响（修复前） |
@@ -51,7 +59,7 @@ v1.4.243（4e0068de，dofastted/vm2api#1994）把调度切到 Rust kin-scheduler
 | 凭据资格、运行态凭据封禁 | schedule-eligibility:90-229 | 只靠请求失败后冷却 | **已补齐** 34fd5809 | — |
 | 并发 0 = 停号 | PS238:2324 | 0 回落成默认值 | **已补齐** 34fd5809 | — |
 | 内核故障、离线、worker 不可达 | PS238:2386-2396 | 遥测覆盖 | **已补齐** 34fd5809 | — |
-| 额度窗口（5h/7d rejected、gated） | PS238:2240 | syncQuotaSchedule 事后 park → temp_unschedulable | 已迁移（时机改为事后） | — |
+| 额度窗口（5h/7d rejected、gated） | PS238:2240 | 遥测误读旧 `/usage` + Rust Claude 固定 95% | 本地候选补齐有效窗口及全局/VM闸线，见上方 11/29 说明；未发布 | 正常租户调用被误拦 |
 | 账号硬封 rate_limit_reset_at / overload_until | PS238:2155 | temp park + Rust 429/529 冷却 | 大体迁移 | 仅负载均衡 |
 | 账号冷却 cooldown_until | PS238:2334 | Rust node_cooldown（只来自 release 上报） | 部分迁移 | 仅负载均衡 |
 | 模型冷却 / Fable 族 / 7d_oi / 周拆分 | PS238:2337-2365 | — | **已补齐** 20ee66f3 | — |

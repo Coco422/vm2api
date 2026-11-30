@@ -294,3 +294,14 @@ test('resetting another account 2FA is admin-only', () => {
   assert.equal(authorizePanelRoute('DELETE', '/api/panel/users/u-1/2fa', 'super').ok, false)
   assert.equal(authorizePanelRoute('DELETE', '/api/panel/users/u-1/2fa', 'user').ok, false)
 })
+
+test('tenant request health is an explicit read-only VM route', () => {
+  const health = '/api/panel/vms/vm-01/health'
+  assert.equal(authorizePanelRoute('GET', health, 'user').ok, true)
+  for (const method of ['POST', 'PATCH', 'PUT', 'DELETE']) {
+    assert.equal(authorizePanelRoute(method, health, 'user').ok, false)
+  }
+  for (const route of [health + '/raw', '/api/panel/health-probe', '/api/panel/vms/vm-01/health-config']) {
+    assert.equal(authorizePanelRoute('GET', route, 'user').ok, false)
+  }
+})

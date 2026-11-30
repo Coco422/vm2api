@@ -144,7 +144,7 @@ function isUserAllowed(method, path) {
   const p = String(path || '')
   if (m === 'GET') {
     if (USER_EXACT_GET.has(p) || LOG_STATS_GET.has(p)) return true
-    if (/^\/api\/panel\/vms\/[^/]+\/diagnose$/.test(p)) return true
+    if (/^\/api\/panel\/vms\/[^/]+\/(?:diagnose|health)$/.test(p)) return true
     if (/^\/api\/panel\/request-logs\/[^/]+(?:\/attempts)?$/.test(p)) return p !== '/api/panel/request-logs/export'
     if (/^\/api\/panel\/vms\/[^/]+$/.test(p))
       return ![

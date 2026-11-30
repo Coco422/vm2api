@@ -1825,7 +1825,7 @@ export class UsageLogsRepo {
    * skipped. Keyed like billingStats accounts (`account_id\0vm_id`), or by
    * vm_id when `vmId` is given.
    */
-  _healthBucketsSql(hasVmId = false) {
+  _healthBucketsSql(hasVmId = false, ownerSql = '') {
     return `
       SELECT
         COALESCE(NULLIF(final_account_id, ''), NULLIF(account_id, ''), vm_id, '—') AS account_id,
@@ -1834,7 +1834,7 @@ export class UsageLogsRepo {
         CASE WHEN ${SLA_SUCCESS_PRED} THEN 1 ELSE 0 END AS success,
         CASE WHEN ${SLA_ERROR_PRED} THEN 1 ELSE 0 END AS errors
       FROM usage_logs
-      WHERE created_at >= ?${hasVmId ? ' AND vm_id = ?' : ''}
+      WHERE created_at >= ?${hasVmId ? ' AND vm_id = ?' : ''}${ownerSql ? ` AND (${ownerSql})` : ''}
     `
   }
 
@@ -1857,29 +1857,31 @@ export class UsageLogsRepo {
     return out
   }
 
-  healthBuckets({ now = Date.now(), slots = 48, slotMin = 30, vmId = null } = {}) {
+  healthBuckets({ now = Date.now(), slots = 48, slotMin = 30, vmId = null, owner_user_id = null } = {}) {
     const slotMs = slotMin * 60_000
     const start = now - slots * slotMs
     const sinceIso = new Date(start).toISOString()
+    const own = ownerPred(owner_user_id)
     const rows = this.db
-      .prepare(this._healthBucketsSql(Boolean(vmId)))
-      .all(...(vmId ? [sinceIso, String(vmId)] : [sinceIso]))
+      .prepare(this._healthBucketsSql(Boolean(vmId), own.sql))
+      .all(sinceIso, ...(vmId ? [String(vmId)] : []), ...own.params)
     return this._formatHealthBuckets(rows, { now, slots, slotMs, start, vmId })
   }
 
   /** Failed requests for one slot since `since`, grouped by error code, most frequent first. */
-  topErrors({ vmId, since, limit = 5 }) {
+  topErrors({ vmId, since, limit = 5, owner_user_id = null }) {
+    const own = ownerPred(owner_user_id)
     return this.db
       .prepare(
         `
       SELECT COALESCE(NULLIF(error_code, ''), CAST(status AS TEXT), 'error') AS code,
         MAX(status) AS status, COUNT(*) AS count, MAX(created_at) AS last_at
       FROM usage_logs
-      WHERE vm_id = ? AND created_at >= ? AND ${SLA_ERROR_PRED}
+      WHERE vm_id = ? AND created_at >= ? AND ${SLA_ERROR_PRED}${own.sql ? ` AND (${own.sql})` : ''}
       GROUP BY 1 ORDER BY count DESC, last_at DESC LIMIT ?
     `,
       )
-      .all(String(vmId), since, Math.max(1, Math.min(20, Number(limit) || 5)))
+      .all(String(vmId), since, ...own.params, Math.max(1, Math.min(20, Number(limit) || 5)))
       .map((r) => ({
         code: r.code,
         status: r.status == null ? null : Number(r.status),

@@ -6462,13 +6462,14 @@ export function createPanelHandler(ctx) {
         const shape = range === '7d' ? { slots: 84, slotMin: 120 } : { slots: 48, slotMin: 30 }
         const now = Date.now()
         const start = new Date(now - shape.slots * shape.slotMin * 60_000).toISOString()
-        const buckets = requestLog.healthBuckets({ now, vmId: id, ...shape }).get(id) || null
+        const owner_user_id = panelIdentity(req).role === 'user' ? req.panelUserId : null
+        const buckets = requestLog.healthBuckets({ now, vmId: id, owner_user_id, ...shape }).get(id) || null
         return json(res, 200, {
           range,
           slot_min: shape.slotMin,
           start,
           buckets,
-          top_errors: requestLog.topErrors({ vmId: id, since: start }),
+          top_errors: requestLog.topErrors({ vmId: id, since: start, owner_user_id }),
         })
       }
 

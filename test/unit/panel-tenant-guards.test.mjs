@@ -190,9 +190,106 @@ function makeHandler(root, who, body, extra = {}) {
     readBody: async () => (typeof body === 'function' ? body() : body),
   })
   const call = (method, url, headers = { host: 'localhost', 'content-type': 'application/json' }) =>
-    handlePanel({ method, headers }, { setHeader() {} }, new URL(`http://localhost${url}`)).then(() => response)
+    handlePanel({ method, url, headers }, { setHeader() {} }, new URL(`http://localhost${url}`)).then(() => response)
   return { call, response }
 }
+
+test('tenant request health reads owned history only for 24h and 7d', async (t) => {
+  const root = makeProject(t)
+  writeVm(root, { id: 'vm-health', owner_user_id: 'u-1' })
+  writeVm(root, { id: 'vm-foreign-health', owner_user_id: 'u-2' })
+  const db = createDatabase({ dbPath: path.join(root, 'health.db') })
+  t.after(() => db.close())
+  const { UsageLogsRepo } = await import('../../src/lib/db/repos/usage-logs-repo.mjs')
+  const repo = new UsageLogsRepo(db)
+  const now = Date.now()
+  for (const [id, owner, status, minutes] of [
+    ['own-ok', 'u-1', 200, 5],
+    ['own-error', 'u-1', 503, 10],
+    ['own-older', 'u-1', 502, 2 * 24 * 60],
+    ['previous-owner', 'u-2', 503, 15],
+    ['unattributed', null, 503, 20],
+    ['expired', 'u-1', 503, 8 * 24 * 60],
+  ]) {
+    repo.insertSummary({
+      id,
+      request_id: id,
+      vm_id: 'vm-health',
+      vm_owner_user_id: owner,
+      created_at: new Date(now - minutes * 60_000).toISOString(),
+      status,
+      final_state: status === 200 ? 'verified' : 'error',
+      error_code: status === 200 ? null : id,
+    })
+  }
+  const calls = []
+  const requestLog = Object.fromEntries(
+    ['healthBuckets', 'topErrors'].map((name) => [
+      name,
+      (opts) => {
+        calls.push({ name, ...opts })
+        return repo[name](opts)
+      },
+    ]),
+  )
+  const tenant = makeHandler(root, TENANT, null, { requestLog })
+  for (const [range, slots, errors] of [
+    ['24h', 48, 1],
+    ['7d', 84, 2],
+  ]) {
+    const result = await tenant.call(
+      'GET',
+      `/api/panel/vms/vm-health/health?range=${range}&visibility=global&user_id=u-2&vm_id=vm-foreign-health`,
+    )
+    assert.equal(result.status, 200)
+    assert.equal(result.body.range, range)
+    assert.equal(result.body.buckets.length, slots)
+    assert.deepEqual(
+      result.body.buckets.reduce((sum, b) => [sum[0] + b[0], sum[1] + b[1]], [0, 0]),
+      [1, errors],
+    )
+    assert.deepEqual(
+      result.body.top_errors.map((e) => e.code).sort(),
+      errors === 1 ? ['own-error'] : ['own-error', 'own-older'],
+    )
+    assert.ok(calls.every((call) => call.vmId === 'vm-health' && call.owner_user_id === 'u-1'))
+  }
+  const before = calls.length
+  for (const id of ['vm-foreign-health', 'vm-missing-health']) {
+    assert.equal((await tenant.call('GET', `/api/panel/vms/${id}/health`)).status, 404)
+  }
+  assert.equal(
+    (
+      await makeHandler(root, { ...TENANT, panelUserId: null }, null, { requestLog }).call(
+        'GET',
+        '/api/panel/vms/vm-health/health',
+      )
+    ).status,
+    404,
+  )
+  assert.equal(calls.length, before, 'foreign/missing requests never query logs')
+  const admin = await makeHandler(root, ADMIN, null, { requestLog }).call(
+    'GET',
+    '/api/panel/vms/vm-health/health?range=7d',
+  )
+  assert.equal(admin.status, 200)
+  assert.deepEqual(
+    admin.body.buckets.reduce((sum, b) => [sum[0] + b[0], sum[1] + b[1]], [0, 0]),
+    [1, 4],
+  )
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM usage_logs').get().n, 6, 'reads preserve historical rows')
+})
+
+test('tenant request health keeps idle and unavailable responses', async (t) => {
+  const root = makeProject(t)
+  writeVm(root, { id: 'vm-health', owner_user_id: 'u-1' })
+  assert.equal((await makeHandler(root, TENANT).call('GET', '/api/panel/vms/vm-health/health')).status, 503)
+  const requestLog = { healthBuckets: () => new Map(), topErrors: () => [] }
+  const result = await makeHandler(root, TENANT, null, { requestLog }).call('GET', '/api/panel/vms/vm-health/health')
+  assert.equal(result.status, 200)
+  assert.equal(result.body.buckets, null)
+  assert.deepEqual(result.body.top_errors, [])
+})
 
 test('tenant management requests are rejected before any VM or credential mutation', async (t) => {
   const root = makeProject(t)
