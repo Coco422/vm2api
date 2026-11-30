@@ -39,6 +39,7 @@ import { ensureHostPrivateDir } from '../vm/private-dir.mjs'
 import { withCragRuntimeAdmission } from '../vm/slot-runtime-admission.mjs'
 import {
   activeCragManifestForSlot,
+  CO_LOCATED_SHM_PROFILE,
   CONTAINER_CLI_NODE_BIN,
   isHeadlessBridgeCaps,
   KERNEL_NATIVE_SLOT_COUNT,
@@ -1606,10 +1607,10 @@ export function writeKernelConfig(
   const claudeBin = resolvedClaude.bin
   const shmProfile = resolveSlotShmProfile(target, kernelRouting)
   const capacityOptions =
-    activeCragManifest?.capabilities || shmProfile === NATIVE_MULTISESSION_PROFILE
+    activeCragManifest?.capabilities || shmProfile
       ? {
           ...(activeCragManifest?.capabilities ? { capabilities: activeCragManifest.capabilities } : {}),
-          ...(shmProfile === NATIVE_MULTISESSION_PROFILE ? { shmProfile } : {}),
+          ...(shmProfile ? { shmProfile } : {}),
         }
       : null
   const tz = String(timezone || target.timezone || target.fingerprint?.timezone || previous.timezone || '').trim()
@@ -1694,6 +1695,8 @@ export function writeKernelConfig(
       const multisessionCap = resolveNativeMultisessionCapacity(target, kernelRouting)
       config.shm_profile = NATIVE_MULTISESSION_PROFILE
       config.memory_high_mib = multisessionCap.memoryHighMiB
+    } else if (shmProfile === CO_LOCATED_SHM_PROFILE) {
+      config.shm_profile = CO_LOCATED_SHM_PROFILE
     }
     const slotCustomOs =
       resolvedClaude.customOs ||
@@ -1704,6 +1707,9 @@ export function writeKernelConfig(
       config.bridge_socket_dir = String(bridgeSocketDir || CUSTOM_OS_BRIDGE_TMPFS_DIR).trim()
     }
     if (kind === 'kvm' && isCustomKvmMode({ vm: target, kvmMode, runtimeMode })) {
+      // crag-debian13 1.1.0 guests keep Debian initramfs `/run` mounted `noexec` while
+      // `/run/kin/work` is an executable tmpfs; place CRAG 4.0+ native_shm assets there.
+      config.asset_dir = '/run/kin/work/.crag-native-assets'
       // Guest root holds CAP_SYS_PTRACE (`core_check` / `crag-core-check.mjs --user 0`),
       // while Docker slots keep `disable_dumpable` unset so non-root `kincli` checks pass.
       config.disable_dumpable = true

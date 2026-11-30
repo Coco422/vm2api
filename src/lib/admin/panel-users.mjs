@@ -6,13 +6,12 @@
  */
 
 import crypto from 'node:crypto'
-import { twoFactorKey } from '../core/panel-2fa.mjs'
-import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 import { resolveStoreDb, withTransaction } from '../db/database.mjs'
 import { UsersRepo } from '../db/repos/users-repo.mjs'
 import { getCacheRuntime, notifyDbTablesMutated } from '../cache/index.mjs'
 import { clampVmCreateQuota } from './resource-owner.mjs'
 import { reclaimAssignedVms } from '../vm/vm-registry.mjs'
+import { disableTwoFactor } from '../core/panel-2fa.mjs'
 
 export const PANEL_ROLES = ['admin', 'super', 'user']
 
@@ -289,7 +288,7 @@ export class PanelUserStore {
     if (this.projectRoot) reclaimAssignedVms(this.projectRoot, new Set([rec.id]))
     return withTransaction(this.db, () => {
       const removed = this.repo.remove(id)
-      if (removed) new SettingsRepo(this.db).remove(twoFactorKey(rec.username))
+      if (removed) disableTwoFactor(rec.username, { db: this.db })
       return removed
     })
   }

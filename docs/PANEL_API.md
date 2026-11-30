@@ -86,7 +86,7 @@ VM 内浏览器出口检测：管理员 `GET/POST /vms/:id/egress-audit`，截�
 | GET | `/users` | 列表（含 `vm_create_quota`、`concurrency`） |
 | POST | `/users` | `{ username, password, role, enabled, vm_create_quota?, concurrency? }` |
 | PATCH | `/users/:id` | 改角色/密码/启用/配额/并发；改密会撤销该用户其它会话 |
-| DELETE | `/users/:id` | 软删除用户并撤销会话；将其 `admin_assigned` VM 收回平台池，保留调度开关与额度冷却；`user_created` VM 保持原归属，不自动转入平台池 |
+| DELETE | `/users/:id` | 软删除用户、清除两步验证配置并撤销会话；将其 `admin_assigned` VM 收回平台池，保留调度开关与额度冷却；`user_created` VM 保持原归属，不自动转入平台池 |
 | PATCH | `/vms/:id/owner` | admin：`{ user_id }` 分配，`{ user_id: null }` 收回（仅 `admin_assigned`）。交付 Claude VM 给租户时可传 `delivery_batch`（1–40 字符）登记批次。 |
 | GET | `/billing` | 用户计费汇总。`from`/`until`/`group_by=vm|key`。仅管理员可查看；admin 可 `user_id=` |
 

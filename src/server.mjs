@@ -50,6 +50,7 @@ import {
   isGeminiSharedPath,
   parseGeminiGeneratePath,
   parseGeminiModelGetPath,
+  parseMasterPinnedGeminiEnvId,
   checkGeminiAccounts,
   warmGeminiEnvironments,
 } from './lib/gemini/routes.mjs'
@@ -144,7 +145,7 @@ import {
   syncRemoteSlotRestartPolicy,
 } from './lib/cluster/remote-slot.mjs'
 import { installedCragV2Root } from './lib/vm/wrap-cli-runtime.mjs'
-import { makeError, ErrorType, ErrorCode } from './lib/core/errors.mjs'
+import { makeClientOverload429Error, makeError, ErrorType, ErrorCode } from './lib/core/errors.mjs'
 import * as panel from './lib/admin/panel-api.mjs'
 import { ProxyPool } from './lib/vm/proxy-pool.mjs'
 import { ensureProxyEgress, proxyEgressReady } from './lib/vm/egress.mjs'
@@ -1920,6 +1921,12 @@ async function serveRequest(req, res) {
       // haproxy keeps a standby/draining server out of rotation by state, not by health.
       if (!(role === 'draining' && gracefulShutdown.isShuttingDown())) return json(res, 200, { status: 'ok', role })
     }
+    const isAdminOrControlPath =
+      p === '/health' ||
+      p === '/healthz' ||
+      p.startsWith('/admin') ||
+      p.startsWith('/api/panel') ||
+      p.startsWith('/api/integration')
     if (
       role === 'standby' ||
       (role === 'draining' &&
@@ -1927,10 +1934,16 @@ async function serveRequest(req, res) {
     ) {
       // Admin writes go only to the leader; a standby serves nothing until it holds the lock.
       res.setHeader('Connection', 'close')
+      const standbyCode = role === 'standby' ? CONTROLLER_STANDBY : CONTROLLER_DRAINING
+      if (!isAdminOrControlPath) {
+        const overloaded = makeClientOverload429Error({ code: standbyCode, retryAfterSec: 1 })
+        res.setHeader('retry-after', '1')
+        return json(res, overloaded.status, overloaded.body)
+      }
       return json(res, 503, {
         error: {
           type: 'overloaded_error',
-          code: role === 'standby' ? CONTROLLER_STANDBY : CONTROLLER_DRAINING,
+          code: standbyCode,
           message: 'Gateway is switching versions; retry shortly',
         },
       })
@@ -1947,6 +1960,11 @@ async function serveRequest(req, res) {
       res.setHeader('Connection', 'close')
       if (p === '/health' || p === '/healthz') {
         return json(res, 503, { status: 'shutting_down' })
+      }
+      if (!isAdminOrControlPath) {
+        const overloaded = makeClientOverload429Error({ code: 'server_shutting_down', retryAfterSec: 1 })
+        res.setHeader('retry-after', '1')
+        return json(res, overloaded.status, overloaded.body)
       }
       return json(res, 503, {
         error: {
@@ -1974,16 +1992,9 @@ async function serveRequest(req, res) {
         p === '/chat/completions' ||
         p === '/responses')
     ) {
-      return json(
-        res,
-        503,
-        makeError({
-          type: ErrorType.OVERLOADED,
-          code: 'restore_in_progress',
-          message: 'Gateway is restoring from backup; retry shortly',
-          status: 503,
-        }).body,
-      )
+      const overloaded = makeClientOverload429Error({ code: 'restore_in_progress', retryAfterSec: 1 })
+      res.setHeader('retry-after', '1')
+      return json(res, overloaded.status, overloaded.body)
     }
 
     if (p.startsWith('/api/integration')) {
@@ -2283,6 +2294,9 @@ async function serveRequest(req, res) {
 
     if (isGeminiPublicPath(p)) {
       if (!(await requireProtocolAuthAsync(req, res))) return
+      if (parseMasterPinnedGeminiEnvId(req)) {
+        return handleGeminiPublic(req, res)
+      }
       const gemGen = req.method === 'POST' ? parseGeminiGeneratePath(p) : null
       const backend = resolveInferenceBackend(req)
       if (gemGen && backend === 'api') {
