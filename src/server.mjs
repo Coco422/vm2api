@@ -1252,8 +1252,8 @@ const { handleProtocol, handleSearch, handleImages } = createHandleProtocol({
 const { handleAgentSessions } = createHandleAgentSessions({
   json,
   readBody,
-  requireAuth,
-  requireAuthAsync,
+  requireAuth: requireProtocolAuth,
+  requireAuthAsync: requireProtocolAuthAsync,
   cfg,
   requestLog,
   stickyRouter,
