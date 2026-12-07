@@ -26,6 +26,34 @@ class Recovery(unittest.TestCase):
         archive = self.root / 'bundle.tar.gz'
         with tarfile.open(archive, 'w:gz') as tar: tar.add(stage, arcname='.')
         return archive
+    def test_pg_snapshot_excludes_raw_data_even_through_parent_extra_paths(self):
+        root=self.root/'app'; (root/'data').mkdir(parents=True); (root/'data/kin.db').write_text('frozen SQLite must never be current')
+        pgdata=self.root/'persist/pg18/data';pgdata.mkdir(parents=True);(pgdata/'base').write_text('live unsafe raw database')
+        (pgdata.parent/'config').write_text('durable PG config')
+        work=self.root/'agent/work';work.mkdir(parents=True)
+        config={'role':'control','root':str(root),'work':str(work),'extra_paths':[str(pgdata.parent)],'database':{'engine':'postgres','container':'pg18','user':'app','name':'app','controllers':['pg-a','pg-b'],'data_paths':[str(pgdata)]}}
+        def dump(config,target,log):
+            target.parent.mkdir(parents=True,exist_ok=True);target.write_bytes(b'PGDMPsynthetic');return {'engine':'postgres','format':'custom','pg_major':18,'usage_rows':7,'vm_rows':2,'user_rows':3}
+        inv={'tool':TOOL,'role':'control','root':str(root),'containers':[{'Name':'/pg18','Mounts':[{'Type':'bind','Source':str(pgdata)}]}]}
+        archive=self.root/'pg.tar.gz'
+        with patch.object(exporter,'inventory',return_value=inv),patch.object(exporter.dr_postgres,'snapshot',side_effect=dump),patch.object(exporter.sqlite3,'connect',side_effect=AssertionError('SQLite fallback forbidden')),patch.object(exporter.Path,'home',return_value=self.root/'empty-home'):
+            result=exporter.snapshot(config,archive)
+        self.assertEqual(result['database']['engine'],'postgres');self.assertEqual(result['database']['usage_rows'],7)
+        with tarfile.open(archive) as tar:
+            names=tar.getnames();self.assertFalse(any(name.endswith('/kin.db') or name.endswith('/data/base') for name in names));self.assertTrue(any(name.endswith('/kin.pg.dump') for name in names));self.assertTrue(any(name.endswith('/pg18/config') for name in names))
+        self.assertEqual(verify_bundle(archive)['database']['format'],'custom')
+    def test_pg_recovery_refuses_legacy_controller_before_mutation(self):
+        module=load_script('dr-restore')
+        module.validate_control_start({})
+        with self.assertRaisesRegex(ValueError,'legacy Compose startup is forbidden'):module.validate_control_start({'database':{'engine':'postgres'}})
+        plan=module.application_plan({'database':{'engine':'postgres','format':'custom'},'role':'control','root':'/opt/vm2api','containers':[]},[])
+        self.assertEqual(plan['database']['engine'],'postgres')
+    def test_pg_config_requires_explicit_bounded_sources(self):
+        config={'engine':'postgres','container':'pg18','user':'app','name':'app','controllers':['pg-a'],'data_paths':['/opt/vm2api-pg18/data']}
+        exporter.dr_postgres.validate_config(config)
+        for key,value in [('container','pg; command'),('controllers',[]),('data_paths',['/'])]:
+            with self.assertRaises(ValueError):exporter.dr_postgres.validate_config({**config,key:value})
+
     def test_verified_restore_preserves_billing_and_does_not_overwrite(self):
         archive = self.bundle(); self.assertEqual(verify_bundle(archive)['role'], 'control')
         out = self.root / 'restore'; extract_bundle(archive, out)

@@ -3,6 +3,8 @@
 from pathlib import Path
 import argparse, datetime, fcntl, hashlib, json, os, re, shutil, sqlite3, stat, subprocess, sys, tarfile, tempfile
 
+import dr_postgres
+
 TOOL = 'vm2api-dr-v1'
 SKIP_DIRS = {'run', 'logs', 'backups', '.cache', '.npm', 'audit-maintenance', 'ops', '__pycache__'}
 
@@ -42,11 +44,12 @@ def inventory(config):
         images.append({'id': item['Id'], 'tags': item.get('RepoTags') or [], 'alias': 'vm2api-dr:' + item['Id'].split(':')[1], 'bytes': item['Size'], 'projection': image_projection(item)})
     return {'tool': TOOL, 'role': config['role'], 'node_id': config.get('node_id'), 'root': config['root'], 'captured_at': now(), 'images': images, 'containers': containers, 'source_uid': os.getuid()}
 
-def copy_path(source, staging, manifest, *, include_runtime=False):
+def copy_path(source, staging, manifest, *, include_runtime=False, excluded_paths=()):
     """Copy regular persisted data without following links, sockets or runtime caches."""
     source = Path(source)
     if not source.exists() or source.is_symlink():
         return
+    if any(source.resolve() == path.resolve() or source.resolve().is_relative_to(path.resolve()) for path in excluded_paths): return
     parts = source.parts
     if not include_runtime and any(part in SKIP_DIRS for part in parts):
         return
@@ -55,7 +58,7 @@ def copy_path(source, staging, manifest, *, include_runtime=False):
         dest = staging / name; dest.mkdir(parents=True, exist_ok=True, mode=0o700)
         manifest[name] = {'type': 'directory', 'mode': stat.S_IMODE(info.st_mode), 'uid': info.st_uid, 'gid': info.st_gid}
         for child in sorted(source.iterdir()):
-            copy_path(child, staging, manifest, include_runtime=include_runtime)
+            copy_path(child, staging, manifest, include_runtime=include_runtime, excluded_paths=excluded_paths)
         return
     info = source.stat()
     if not stat.S_ISREG(info.st_mode) or source.name.endswith(('-wal', '-shm', '.lock')):
@@ -67,60 +70,75 @@ def copy_path(source, staging, manifest, *, include_runtime=False):
     manifest[name] = {'sha256': sha256(dest), 'bytes': dest.stat().st_size, 'mode': stat.S_IMODE(info.st_mode), 'uid': info.st_uid, 'gid': info.st_gid}
 
 def snapshot(config, dest):
+    engine = config.get('database', {}).get('engine', 'sqlite')
+    if engine not in {'sqlite', 'postgres'}: raise ValueError('Unsupported backup database engine')
+    excluded = dr_postgres.validate_config(config['database']) if engine == 'postgres' else []
+    def copy(source, staging, files, **kwargs):
+        return copy_path(source, staging, files, excluded_paths=excluded, **kwargs)
     inv = inventory(config)
     started = now()
     root = Path(config['root'])
     with tempfile.TemporaryDirectory(prefix='snapshot-', dir=config['work']) as tmp:
         stage = Path(tmp); files = {}
         if config['role'] == 'control':
-            # VACUUM INTO reads a consistent WAL snapshot without stopping the gateway.
-            target = stage / ('rootfs/' + str(root / 'data/kin.db').lstrip('/'))
-            target.parent.mkdir(parents=True, mode=0o700)
-            with sqlite3.connect('file:' + str(root / 'data/kin.db') + '?mode=ro', uri=True, timeout=30) as db:
-                db.execute('VACUUM INTO ?', (str(target),))
-            with sqlite3.connect('file:' + str(target) + '?mode=ro', uri=True) as db:
-                assert db.execute('PRAGMA quick_check').fetchone()[0] == 'ok'
-                inv['database'] = {'usage_rows': db.execute('SELECT COUNT(*) FROM usage_logs').fetchone()[0], 'vm_rows': db.execute('SELECT COUNT(*) FROM vms').fetchone()[0], 'user_rows': db.execute('SELECT COUNT(*) FROM users WHERE deleted_at IS NULL').fetchone()[0]}
-            original = (root / 'data/kin.db').stat(); mode = stat.S_IMODE(original.st_mode)
-            target.chmod(mode)
-            files[str(target.relative_to(stage))] = {'sha256': sha256(target), 'bytes': target.stat().st_size, 'mode': mode, 'uid': original.st_uid, 'gid': original.st_gid}
+            pg = config.get('database', {}).get('engine') == 'postgres'
+            if pg:
+                target = stage / ('rootfs/' + str(root / 'data/kin.pg.dump').lstrip('/'))
+                inv['database'] = dr_postgres.snapshot(config['database'], target, Path(config['work']) / 'postgres-export-private.log')
+                inv['database']['member'] = str(target.relative_to(stage))
+                target.chmod(0o600)
+                files[str(target.relative_to(stage))] = {'sha256': sha256(target), 'bytes': target.stat().st_size, 'mode': 0o600, 'uid': os.getuid(), 'gid': os.getgid()}
+            else:
+                # VACUUM INTO reads a consistent WAL snapshot without stopping the gateway.
+                target = stage / ('rootfs/' + str(root / 'data/kin.db').lstrip('/'))
+                target.parent.mkdir(parents=True, mode=0o700)
+                with sqlite3.connect('file:' + str(root / 'data/kin.db') + '?mode=ro', uri=True, timeout=30) as db:
+                    db.execute('VACUUM INTO ?', (str(target),))
+                with sqlite3.connect('file:' + str(target) + '?mode=ro', uri=True) as db:
+                    assert db.execute('PRAGMA quick_check').fetchone()[0] == 'ok'
+                    inv['database'] = {'usage_rows': db.execute('SELECT COUNT(*) FROM usage_logs').fetchone()[0], 'vm_rows': db.execute('SELECT COUNT(*) FROM vms').fetchone()[0], 'user_rows': db.execute('SELECT COUNT(*) FROM users WHERE deleted_at IS NULL').fetchone()[0]}
+                original = (root / 'data/kin.db').stat(); mode = stat.S_IMODE(original.st_mode)
+                target.chmod(mode)
+                files[str(target.relative_to(stage))] = {'sha256': sha256(target), 'bytes': target.stat().st_size, 'mode': mode, 'uid': original.st_uid, 'gid': original.st_gid}
             for name in ['.env', 'docker-compose.yml', 'src/config', 'vms', 'bin', 'share']:
-                copy_path(root / name, stage, files)
+                copy(root / name, stage, files)
             data = root / 'data'
             for child in sorted(data.iterdir()):
-                if child.name not in {'kin.db', 'kin.db-wal', 'kin.db-shm', 'cluster', 'backups', 'run'}:
-                    copy_path(child, stage, files)
+                if (not pg or not dr_postgres.raw_database_path(child, config['database'])) and child.name not in {'kin.pg.dump', 'kin.db', 'kin.db-wal', 'kin.db-shm', 'cluster', 'backups', 'run'}:
+                    copy(child, stage, files)
             # `run` normally contains sockets; its shared binary directory is durable payload.
             payload = data / 'run/slot-guest-bin'
-            copy_path(payload, stage, files, include_runtime=True)
+            copy(payload, stage, files, include_runtime=True)
         else:
             for name in ['vms', 'guest-bin', 'bin', 'share']:
-                copy_path(root / name, stage, files)
+                copy(root / name, stage, files)
         for authorized in (Path.home() / '.ssh').glob('authorized_keys*'):
-            copy_path(authorized, stage, files)
+            copy(authorized, stage, files)
         agent = Path(config['work']).parent
-        for name in ['dr-export.py', 'dr_common.py', 'source.json']:
-            copy_path(agent / name, stage, files)
+        for name in ['dr-export.py', 'dr_common.py', 'dr_postgres.py', 'source.json']:
+            copy(agent / name, stage, files)
         for extra in config.get('extra_paths', []):
-            copy_path(Path(extra), stage, files)
+            if config.get('database', {}).get('engine') == 'postgres' and dr_postgres.raw_database_path(extra, config['database']): continue
+            copy(Path(extra), stage, files)
         # Only explicit administrator-selected edge links are resolved; VM data links
         # still stay excluded. Restore links manually after reviewing the manifest.
         inv['recovery_links'] = {}
         for link in config.get('recovery_links', []):
             path = Path(link)
             if not path.is_symlink(): raise ValueError('Configured recovery link is no longer a link')
-            copy_path(path.resolve(strict=True), stage, files)
+            copy(path.resolve(strict=True), stage, files)
             inv['recovery_links'][str(path)] = os.readlink(path)
         # Include vm2api-owned dependency configuration (e.g. the existing 188 Mihomo).
         # Docker sockets/devices/volumes are runtime dependencies, never copied as host data.
         for container in inv['containers']:
             for mount in container.get('Mounts', []):
                 source = Path(mount['Source'])
+                if config.get('database', {}).get('engine') == 'postgres' and dr_postgres.raw_database_path(source, config['database']): continue
                 if mount['Type'] == 'bind' and str(source).startswith('/opt/') and not source.is_relative_to(root):
-                    copy_path(source, stage, files)
+                    copy(source, stage, files)
                 if container['Name'].lstrip('/') == 'vm2api-mihomo-188' and mount['Type'] == 'volume':
-                    copy_path(source, stage, files)
-        inv.update({'capture_started_at': started, 'capture_finished_at': now(), 'files': files, 'excluded': sorted(SKIP_DIRS), 'consistency': 'online consistent control SQLite; atomic persisted VM files; capture times recorded per node'})
+                    copy(source, stage, files)
+        inv.update({'capture_started_at': started, 'capture_finished_at': now(), 'files': files, 'excluded': sorted(SKIP_DIRS), 'consistency': ('online consistent control PostgreSQL custom dump; raw PG data excluded' if config.get('database', {}).get('engine') == 'postgres' else 'online consistent control SQLite') + '; atomic persisted VM files; capture times recorded per node'})
         (stage / 'manifest.json').write_text(json.dumps(inv, indent=2) + '\n')
         def preserve(info):
             attrs = files.get(info.name.removeprefix('./'))

@@ -26,7 +26,7 @@ def load_images(record, images_dir, log):
 
 def application_plan(manifest, loaded):
     mapping = {item['source_id']: item['alias'] for item in loaded}
-    return {'role': manifest['role'], 'root': manifest['root'], 'node_id': manifest.get('node_id'), 'containers': [{'name': item['Name'].lstrip('/'), 'image_alias': mapping.get(item['Image']), 'was_running': item['State']['Running'], 'original_user': item['Config'].get('User'), 'restart_policy': item['HostConfig'].get('RestartPolicy'), 'mounts': [{'source': mount['Source'], 'destination': mount['Destination'], 'type': mount['Type']} for mount in item.get('Mounts', [])]} for item in manifest['containers']]}
+    return {'database': manifest.get('database', {'engine': 'sqlite'}), 'role': manifest['role'], 'root': manifest['root'], 'node_id': manifest.get('node_id'), 'containers': [{'name': item['Name'].lstrip('/'), 'image_alias': mapping.get(item['Image']), 'was_running': item['State']['Running'], 'original_user': item['Config'].get('User'), 'restart_policy': item['HostConfig'].get('RestartPolicy'), 'mounts': [{'source': mount['Source'], 'destination': mount['Destination'], 'type': mount['Type']} for mount in item.get('Mounts', [])]} for item in manifest['containers']]}
 
 def start_dependencies(manifest, loaded):
     mapping = {item['source_id']: item['alias'] for item in loaded}; restored = []
@@ -74,6 +74,10 @@ def restore_record(daily, role, *, allow_partial=False):
     if role not in value.get('nodes', {}): raise ValueError('Requested node was not successfully backed up')
     return value['nodes'][role]
 
+def validate_control_start(manifest):
+    if manifest.get('database', {}).get('engine') == 'postgres':
+        raise ValueError('PG recovery requires pg_restore 18 into an empty database and verified current rolling controllers; legacy Compose startup is forbidden')
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--daily', required=True, type=Path)
@@ -91,6 +95,7 @@ def main():
     record = restore_record(args.daily, args.role, allow_partial=args.allow_partial); archive = args.daily / record['file']
     if sha256(archive) != record['sha256']: raise ValueError('Node archive checksum mismatch')
     manifest = verify_bundle(archive, args.role)
+    if args.start_control: validate_control_start(manifest)
     destination = args.destination.resolve() if args.destination else None
     if args.apply and not destination: raise ValueError('--apply requires --destination')
     if (args.start_control or args.start_dependencies) and not (args.apply and destination == Path('/') and args.confirm_live_target and args.load_images):

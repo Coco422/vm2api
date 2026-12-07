@@ -28,7 +28,11 @@ export function createRollingSupervisor({
   waitMs,
   queueLimit,
   forwardOnly = false,
+  beforeStart = null,
+  recoverInitial = null,
 }) {
+  if (beforeStart !== null && typeof beforeStart !== 'function') throw new Error('invalid preparation hook')
+  if (recoverInitial !== null && typeof recoverInitial !== 'function') throw new Error('invalid recovery hook')
   if (typeof forwardOnly !== 'boolean') throw new Error('invalid forwardOnly policy')
   for (const n of [drainMs, startMs, waitMs, queueLimit])
     if (!Number.isSafeInteger(n) || n <= 0 || n > 2147483647) throw new Error('invalid rolling limit')
@@ -39,6 +43,7 @@ export function createRollingSupervisor({
   let soleChild = null
   let transaction = null
   let stopping = false
+  let preparationAbort = null
 
   function deliver(worker, socket) {
     if (socket.destroyed) return
@@ -88,12 +93,34 @@ export function createRollingSupervisor({
   async function boot(name, readinessMs = startMs) {
     if (!Object.hasOwn(releases, name) || soleChild) throw new Error('invalid release or controller still running')
     const target = releases[name]
+    if (beforeStart) {
+      const startedAt = performance.now()
+      const abort = new AbortController()
+      preparationAbort = abort
+      try {
+        await within(
+          beforeStart({ name, target, signal: abort.signal }),
+          readinessMs,
+          'controller preparation timed out',
+        )
+        if (stopping) throw new Error('ingress stopped during preparation')
+        readinessMs -= Math.ceil(performance.now() - startedAt)
+        if (readinessMs <= 0) throw new Error('controller readiness budget exhausted')
+      } finally {
+        abort.abort()
+        if (preparationAbort === abort) preparationAbort = null
+      }
+    }
     const container = typeof target === 'object'
     const entry = container ? new URL('./container-worker.mjs', import.meta.url) : target
     const child = fork(entry, [], {
       env: {
         ...(container
-          ? { PATH: process.env.PATH, HOME: process.env.HOME, DOCKER_CONFIG: process.env.DOCKER_CONFIG }
+          ? {
+              PATH: process.env.PATH,
+              HOME: process.env.HOME,
+              DOCKER_CONFIG: process.env.DOCKER_CONFIG,
+            }
           : env),
         VM2API_ROLLING_CHILD: '1',
         ...(container ? { VM2API_ROLLING_TARGET: JSON.stringify(target) } : {}),
@@ -104,7 +131,8 @@ export function createRollingSupervisor({
     const worker = { child, name }
     soleChild = worker
     worker.exited = new Promise((resolve) => {
-      child.once('close', (code, signal) => {
+      // Exit confirms process ownership ended; IPC fd transfers can delay `close`.
+      child.once('exit', (code, signal) => {
         if (soleChild === worker && !(container && (code === 74 || signal))) soleChild = null
         if (active === worker && state === 'serving') {
           state = 'offline'
@@ -227,20 +255,38 @@ export function createRollingSupervisor({
   return {
     server,
     change,
-    status: () => ({ state, release: active?.name ?? null, queued: queue.size, pid: soleChild?.child.pid ?? null }),
+    status: () => ({
+      state,
+      release: active?.name ?? null,
+      queued: queue.size,
+      pid: soleChild?.child.pid ?? null,
+    }),
     async start(name) {
       if (state !== 'offline' || transaction || stopping) throw new Error('not idle')
       state = 'starting'
       try {
         serve(await boot(name))
       } catch (err) {
+        let reason = err
+        if (!stopping && !soleChild && recoverInitial) {
+          try {
+            const recovery = await recoverInitial({ name, error: err })
+            if (typeof recovery === 'string' && recovery !== name && Object.hasOwn(releases, recovery)) {
+              serve(await boot(recovery))
+              return
+            }
+          } catch (recoveryError) {
+            reason = recoveryError
+          }
+        }
         state = 'offline'
         rejectQueue()
-        throw err
+        throw reason
       }
     },
     async stop() {
       stopping = true
+      preparationAbort?.abort()
       if (transaction) await transaction.finished
       state = 'offline'
       rejectQueue()
