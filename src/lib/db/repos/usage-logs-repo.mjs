@@ -2035,7 +2035,7 @@ export class UsageLogsRepo {
           COALESCE(total_cost, 0) AS total_cost
         FROM usage_logs
       ),
-      scoped AS (
+      scoped AS MATERIALIZED (
         SELECT
           base.*,
           CAST(? AS TEXT) AS today_since,
