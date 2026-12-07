@@ -21,7 +21,7 @@ function userEntityCacheKey(db, userId) {
  * 3. Read through `cache.entity.getPanelUserByIdSync` for DB-backed UsersRepo instances.
  * Plain mock `usersRepo` objects without `.db` bypass global EntityCache to preserve test isolation.
  */
-export function resolveOwnerUserSync(req, userId, usersRepo = null) {
+function resolveOwnerUserSync(req, userId, usersRepo = null) {
   const uid = normalizeOwnerId(userId)
   if (!uid) return null
 
@@ -43,46 +43,6 @@ export function resolveOwnerUserSync(req, userId, usersRepo = null) {
     if (usersRepo.db) {
       const cacheKey = userEntityCacheKey(usersRepo.db, uid)
       owner = getCacheRuntime().entity.getPanelUserByIdSync(cacheKey, () => usersRepo.getById(uid))
-    } else {
-      owner = usersRepo.getById(uid)
-    }
-  } catch {
-    owner = null
-  }
-
-  if (hasReqObj && usersRepo.db) {
-    let memo = requestOwnerMemo.get(req)
-    if (!memo) {
-      memo = new Map()
-      requestOwnerMemo.set(req, memo)
-    }
-    memo.set(uid, owner || null)
-  }
-  return owner || null
-}
-
-export async function resolveOwnerUserAsync(req, userId, usersRepo = null) {
-  const uid = normalizeOwnerId(userId)
-  if (!uid) return null
-
-  const proj = req?.apiKeyRecord?._authProjection
-  if (proj?.ownerLoaded && normalizeOwnerId(proj.userId) === uid) {
-    return proj.owner || null
-  }
-
-  const hasReqObj = req && typeof req === 'object'
-  if (hasReqObj && usersRepo?.db) {
-    const memo = requestOwnerMemo.get(req)
-    if (memo?.has(uid)) return memo.get(uid)
-  }
-
-  if (!usersRepo?.getById) return null
-
-  let owner = null
-  try {
-    if (usersRepo.db) {
-      const cacheKey = userEntityCacheKey(usersRepo.db, uid)
-      owner = await getCacheRuntime().entity.getPanelUserById(cacheKey, () => usersRepo.getById(uid))
     } else {
       owner = usersRepo.getById(uid)
     }
@@ -147,7 +107,7 @@ export function endpointOwnerId(endpoint) {
   return normalizeOwnerId(endpoint?.owner_user_id)
 }
 
-export function ownerMatchesScope(owner, scope = PLATFORM_SCOPE) {
+function ownerMatchesScope(owner, scope = PLATFORM_SCOPE) {
   const type = scope?.type || 'platform'
   if (type === 'any') return true
   const normalized = normalizeOwnerId(owner)
@@ -201,18 +161,14 @@ export function ownerScopeFromRequest(req, usersRepo = null) {
 }
 
 /**
- * Slot an operator pinned with `x-kin-vm`. The master key may pin, and so may a managed key
- * whose owner is an admin, so operator test traffic can carry a user in the usage log.
- * Any other caller's header is ignored. The pin never widens what the key can reach.
+ * Slot an operator pinned with `x-kin-vm`. Only the master key may pin: a pinned call is the
+ * panel's own diagnostics (test chat, health monitor), which the scheduler serves outside key,
+ * pool and owner scope. Any other caller's header is ignored.
  */
-export function pinnedVmIdFromRequest(req, usersRepo = null) {
+export function pinnedVmIdFromRequest(req) {
   const pin = String(req?.headers?.['x-kin-vm'] || '').trim()
   if (!isValidVmId(pin)) return null
-  if (req?.apiKeyKind === 'master') return pin
-  const userId = normalizeOwnerId(req?.apiKeyRecord?.user_id)
-  if (req?.apiKeyKind !== 'managed' || !userId) return null
-  const owner = resolveOwnerUserSync(req, userId, usersRepo)
-  return isAdminRole(owner?.role) ? pin : null
+  return req?.apiKeyKind === 'master' ? pin : null
 }
 
 export function vmMatchesOwnerScope(vm, scope = PLATFORM_SCOPE) {

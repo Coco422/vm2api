@@ -12,8 +12,15 @@ import { isDeepStrictEqual } from 'node:util'
 import { slotHost } from './slot-host.mjs'
 import { maxRequestBytes, readRoutingConfigFile, streamIdleTimeoutMs } from '../core/config.mjs'
 import { US_TIMEZONES, validTimezone } from '../core/timezone.mjs'
-import { runtimeKind, isKvmRuntime, RUNTIME_KVM } from './runtime-kind.mjs'
-import { isValidVmId } from './vm-file.mjs'
+import {
+  runtimeKind,
+  isHostRuntime,
+  isKvmRuntime,
+  usesHostCodexRuntime,
+  RUNTIME_HOST,
+  RUNTIME_KVM,
+} from './runtime-kind.mjs'
+import { isValidVmId, readJsonParsedCached, resolvePackagedBin } from './vm-file.mjs'
 import { isCodexVm } from './vm-kind.mjs'
 import { defaultSeedPolicy, isTelemetryEnabled } from '../protocol/seed-policy.mjs'
 import { kernelBinPath, writeKernelConfig } from '../transport/rust-kernel-supervisor.mjs'
@@ -44,7 +51,9 @@ import {
   cragV2KernelWrapperScript,
   installedCragV2Root,
   materializeResolvedKernel,
+  resolveSharedStoreClaudeCurrentBin,
   resolveSharedStoreCragCurrentDir,
+  sharedStoreCragWouldChange,
   syncSharedStoreCrag,
 } from './wrap-cli-runtime.mjs'
 import { ensureGuestMachineIdFile } from '../identity/workstation-fingerprint.mjs'
@@ -123,7 +132,10 @@ import { publishKvmCragLicense } from './kvm-crag-license.mjs'
 import { clearKvmCragSubscription, kvmCragSubscriptionStatusCommand } from './kvm-crag-subscription.mjs'
 
 export const RUNTIME = 'docker'
-const WORKER_BIN = process.env.KIN_WORKER_BIN || '/opt/kin-gateway/bin/kin-worker'
+const WORKER_BIN = resolvePackagedBin('kin-worker', {
+  envVars: ['KIN_WORKER_BIN'],
+  includeRepoRoot: false,
+})
 const GID = String(process.env.KIN_VM_GID || 987)
 const UID_BASE = Number(process.env.KIN_VM_UID_BASE || 10000)
 const KVM_MEMORY_OVERHEAD_MIB = 512
@@ -180,7 +192,7 @@ function kvmContainerMemory(mem) {
 
 export { OS_REGISTRY, OS_CATALOG, OS_ORDER, imageForKernel, normalizeOsKernel } from './os-catalog.mjs'
 export { dockerLxcfsMountArgs } from './custom-os-runtime.mjs'
-export { normalizeTimezone, normalizeTimezone as normalizeUsTimezone, US_TIMEZONES } from '../core/timezone.mjs'
+export { normalizeTimezone, US_TIMEZONES } from '../core/timezone.mjs'
 export const STANDARD_LOCALE = 'en_US.UTF-8'
 
 const GENERAL_OS_ORDER = OS_ORDER.filter((k) => !OS_CATALOG[k]?.cragOnly)
@@ -188,10 +200,6 @@ const GENERAL_OS_ORDER = OS_ORDER.filter((k) => !OS_CATALOG[k]?.cragOnly)
 export function kernelForIndex(i) {
   const pool = GENERAL_OS_ORDER.length ? GENERAL_OS_ORDER : OS_ORDER
   return pool[(Number(i) - 1) % pool.length]
-}
-
-export function timezoneForIndex(i) {
-  return US_TIMEZONES[(Number(i) - 1) % US_TIMEZONES.length]
 }
 
 /**
@@ -295,7 +303,14 @@ export function containerName(vmId) {
 export function discardSlotContainer(vmId, { run = sh } = {}) {
   const name = containerName(vmId)
   const outcome = inspectContainerOutcome(name, { run })
-  if (outcome.status !== 'found') return { ok: true, removed: false }
+  if (outcome.status === 'missing') return { ok: true, removed: false }
+  if (outcome.status !== 'found') {
+    return {
+      ok: false,
+      code: 'container_inspect_failed',
+      error: outcome.error || '检查容器状态失败，无法确认槽位已关机',
+    }
+  }
   if (outcome.container.running || outcome.container.restarting) {
     return { ok: false, code: 'vm_running', error: '容器仍在运行，不能改编号' }
   }
@@ -607,19 +622,25 @@ export function cragCustomOsDockerMountArgs(
   if (!isV4CustomOsDockerSlot(vm, routing, { runtimeMode, capabilities, headlessBridge })) return []
   const args = ['--tmpfs', `${CUSTOM_OS_BRIDGE_TMPFS_DIR}:${CUSTOM_OS_BRIDGE_TMPFS_OPTS}`]
   const storeDir = resolveHostSharedStoreDir(projectRoot, { sharedStoreHostDir })
-  if (storeDir && (sharedStoreHostDir || fs.existsSync(storeDir))) {
-    if (projectRoot && fs.existsSync(storeDir)) {
-      try {
-        syncSharedStoreGuestBins(projectRoot, { sharedStoreHostDir: storeDir })
-      } catch {}
+  const autoCreateStore = Boolean(projectRoot && storeDir && !sharedStoreHostDir && isCragDebian13Kernel(vm?.kernel))
+  if (storeDir && (sharedStoreHostDir || fs.existsSync(storeDir) || autoCreateStore)) {
+    if (projectRoot && (fs.existsSync(storeDir) || autoCreateStore)) {
       try {
         syncSharedStoreCrag(projectRoot, {
           sharedStoreHostDir: storeDir,
           arch: cragSlotArch(projectRoot, vm),
+          createIfMissing: autoCreateStore,
         })
       } catch {}
+      if (fs.existsSync(storeDir)) {
+        try {
+          syncSharedStoreGuestBins(projectRoot, { sharedStoreHostDir: storeDir })
+        } catch {}
+      }
     }
-    args.push('--mount', `type=bind,source=${hostOf(storeDir)},target=${CUSTOM_OS_STORE_GUEST_DIR},readonly`)
+    if (sharedStoreHostDir || fs.existsSync(storeDir)) {
+      args.push('--mount', `type=bind,source=${hostOf(storeDir)},target=${CUSTOM_OS_STORE_GUEST_DIR},readonly`)
+    }
   }
   const slotManagedDir =
     managedSettingsDir ||
@@ -706,7 +727,7 @@ export function kvmVsockSandboxNeedsRecreate(existing, vm, options = {}) {
 export function syncLocalSlotRestartPolicies(vms, { routing, run = sh } = {}) {
   const changed = []
   for (const vm of vms) {
-    if (!vm?.id || vm.node_id || slotRestartPolicy(vm, routing) !== 'no') continue
+    if (!vm?.id || vm.node_id || isHostRuntime(vm) || slotRestartPolicy(vm, routing) !== 'no') continue
     const inspected = inspectContainerOutcome(containerName(vm.id), { run })
     if (inspected.status === 'missing') continue
     if (inspected.status === 'error') throw new Error(`slot restart policy ${vm.id}: ${inspected.error}`)
@@ -888,7 +909,8 @@ export function proxyEndpointFromVm(vm) {
 export function readWorkerProxyEndpoint(projectRoot, vmId) {
   try {
     const file = workerPaths(projectRoot, vmId).config
-    const doc = JSON.parse(fs.readFileSync(file, 'utf8'))
+    const doc = readJsonParsedCached(file)
+    if (!doc || typeof doc !== 'object') return undefined
     return proxyEndpointFromUrl(doc.proxy_url) || null
   } catch {
     return undefined
@@ -898,7 +920,8 @@ export function readWorkerProxyEndpoint(projectRoot, vmId) {
 export function readWorkerEgressMode(projectRoot, vmId) {
   try {
     const file = workerPaths(projectRoot, vmId).config
-    const doc = JSON.parse(fs.readFileSync(file, 'utf8'))
+    const doc = readJsonParsedCached(file)
+    if (!doc || typeof doc !== 'object') return ''
     return String(doc.egress_mode || '').trim()
   } catch {
     return ''
@@ -951,6 +974,12 @@ export function slotWorkerNeedsRecreate(existing, vm, paths) {
  * KVM restarts the guest kin-kernel unit; docker restart would reboot the VM.
  */
 export async function reloadSlotWorker(vm, projectRoot, { routing } = {}) {
+  if (usesHostCodexRuntime(vm)) {
+    const runtime = isHostRuntime(vm)
+      ? { ...(vm.runtime || {}), type: RUNTIME_HOST, stopped: false }
+      : vm.runtime || { type: RUNTIME_HOST, stopped: false }
+    return { ok: true, action: 'reloaded', host: true, runtime }
+  }
   const resolvedRouting = resolveSlotRouting(projectRoot, routing)
   return withCragRuntimeAdmission(vm, projectRoot, { routing: resolvedRouting, action: 'reload' }, () =>
     reloadSlotWorkerAdmitted(vm, projectRoot, { routing: resolvedRouting }),
@@ -1212,8 +1241,8 @@ function kvmEnvPairs(vm, { uid, gid, memMb, accel, hostName, machineId, shares, 
     `KIN_VM_ID=${vm.id}`,
     `KIN_VM_NAME=${slotName}`,
     `KIN_VM_OS=${vm.kernel}`,
-    `TZ=${vm.timezone || 'UTC'}`,
-    `LANG=${vm.locale || STANDARD_LOCALE}`,
+    `TZ=${vm.timezone || vm.fingerprint?.timezone || vm.machine_profile?.timezone || 'UTC'}`,
+    `LANG=${vm.locale || vm.fingerprint?.locale || vm.machine_profile?.locale || STANDARD_LOCALE}`,
     `KIN_KVM_UID=${uid}`,
     `KIN_KVM_GID=${gid}`,
     `KIN_KVM_MEMORY_MB=${memMb}`,
@@ -1325,16 +1354,27 @@ export function oauthAuthBinPath(projectRoot) {
  */
 export function syncSharedStoreGuestBins(
   projectRoot,
-  { sharedStoreHostDir = '', oauthAuthBin = projectRoot ? oauthAuthBinPath(projectRoot) : '', workerBin = '' } = {},
+  {
+    sharedStoreHostDir = '',
+    oauthAuthBin = projectRoot ? oauthAuthBinPath(projectRoot) : '',
+    workerBin = '',
+    includeSystemBins = true,
+  } = {},
 ) {
   const storeHost = resolveHostSharedStoreDir(projectRoot, { sharedStoreHostDir })
   if (!storeHost || !fs.existsSync(storeHost)) {
     return { ok: true, dir: '', synced: [], present: [] }
   }
-  const localWorker = projectRoot ? path.join(projectRoot, 'bin', 'kin-worker') : ''
   const resolvedWorker =
     String(workerBin || '').trim() ||
-    (localWorker && fs.existsSync(localWorker) ? localWorker : fs.existsSync(WORKER_BIN) ? WORKER_BIN : '')
+    resolvePackagedBin('kin-worker', {
+      envVars: ['KIN_WORKER_BIN'],
+      projectRoot,
+      includeRepoRoot: false,
+      includeSystemBins,
+      verifyEnvExists: true,
+      fallback: includeSystemBins && fs.existsSync(WORKER_BIN) ? WORKER_BIN : '',
+    })
   const candidates = [
     ['kin-oauth-auth', String(oauthAuthBin || '').trim()],
     ['kin-worker', resolvedWorker],
@@ -1681,22 +1721,28 @@ export function buildKvmRunArgs({
       env.push(`KIN_AGENT_TOKEN=${resolvedAgentToken}`)
     }
     const storeHost = resolveHostSharedStoreDir(projectRoot, { sharedStoreHostDir })
-    if (storeHost && (sharedStoreHostDir || fs.existsSync(storeHost))) {
-      if (projectRoot && fs.existsSync(storeHost)) {
-        try {
-          syncSharedStoreGuestBins(projectRoot, {
-            sharedStoreHostDir: storeHost,
-            ...(workerBin ? { workerBin } : {}),
-          })
-        } catch {}
+    const autoCreateStore = Boolean(projectRoot && storeHost && !sharedStoreHostDir && isCragDebian13Kernel(vm?.kernel))
+    if (storeHost && (sharedStoreHostDir || fs.existsSync(storeHost) || autoCreateStore)) {
+      if (projectRoot && (fs.existsSync(storeHost) || autoCreateStore)) {
         try {
           syncSharedStoreCrag(projectRoot, {
             sharedStoreHostDir: storeHost,
             arch: cragSlotArch(projectRoot, vm),
+            createIfMissing: autoCreateStore,
           })
         } catch {}
+        if (fs.existsSync(storeHost)) {
+          try {
+            syncSharedStoreGuestBins(projectRoot, {
+              sharedStoreHostDir: storeHost,
+              ...(workerBin ? { workerBin } : {}),
+            })
+          } catch {}
+        }
       }
-      customMounts.push('-v', `${hostOf(storeHost)}:${CUSTOM_OS_STORE_GUEST_DIR}:ro`)
+      if (sharedStoreHostDir || fs.existsSync(storeHost)) {
+        customMounts.push('-v', `${hostOf(storeHost)}:${CUSTOM_OS_STORE_GUEST_DIR}:ro`)
+      }
     }
     const osAssetsHost = resolveHostCragDebian13OsDir(projectRoot, { osAssetsHostDir })
     const explicitOsAssets = Boolean(String(osAssetsHostDir || '').trim())
@@ -1865,6 +1911,12 @@ export function finalizeKvmCidAfterStart(
 }
 
 export async function startVmRuntime(vm, projectRoot, { recreate = false, routing, accel, useInstalledCrag } = {}) {
+  if (usesHostCodexRuntime(vm)) {
+    const runtime = isHostRuntime(vm)
+      ? { ...(vm.runtime || {}), type: RUNTIME_HOST, stopped: false }
+      : vm.runtime || { type: RUNTIME_HOST, stopped: false }
+    return { ok: true, action: 'host-ready', host: true, runtime }
+  }
   const resolvedRouting = resolveSlotRouting(projectRoot, routing)
   return withCragRuntimeAdmission(vm, projectRoot, { routing: resolvedRouting, action: 'start' }, () =>
     startVmRuntimeAdmitted(vm, projectRoot, { recreate, routing: resolvedRouting, accel, useInstalledCrag }),
@@ -1897,19 +1949,32 @@ async function startVmRuntimeAdmitted(
   if (preserveCrag) {
     const installed = inspectInstalledCragEntry(projectRoot, vm)
     if (!installed.ok) return installed
-    if (isKvmRuntime(vm) && isCustomKvmMode({ vm })) {
+    if (isCustomOsSlot(vm) && !vm.node_id) {
       const storeHost = resolveHostSharedStoreDir(projectRoot)
-      if (storeHost && fs.existsSync(storeHost) && !resolveSharedStoreCragCurrentDir(storeHost)) {
+      const autoCreateStore = Boolean(storeHost && isCragDebian13Kernel(vm.kernel))
+      if (storeHost && (fs.existsSync(storeHost) || autoCreateStore)) {
+        const slotArch = cragSlotArch(projectRoot, vm)
         const installedDir = installedCragV2Root(projectRoot, vm)
-        if (installedDir) {
+        const currentStoreDir = fs.existsSync(storeHost) ? resolveSharedStoreCragCurrentDir(storeHost) : ''
+        const syncSource = useInstalledCrag === true ? installedDir : currentStoreDir || installedDir
+        const needsStoreSync =
+          Boolean(syncSource) &&
+          (!currentStoreDir ||
+            !resolveSharedStoreClaudeCurrentBin(storeHost) ||
+            sharedStoreCragWouldChange(syncSource, storeHost, slotArch, {
+              allowUnbundledStore: true,
+              sharedClaudeStoreRoot: storeHost,
+            }))
+        if (needsStoreSync) {
           const seeded = syncSharedStoreCrag(projectRoot, {
             sharedStoreHostDir: storeHost,
-            arch: cragSlotArch(projectRoot, vm),
-            srcDir: installedDir,
+            arch: slotArch,
+            srcDir: syncSource,
             allowUnbundledStore: true,
             allowPreviousClaude: true,
+            createIfMissing: autoCreateStore,
           })
-          if (!seeded.ok) return seeded
+          if (!seeded.ok && isKvmRuntime(vm) && isCustomKvmMode({ vm })) return seeded
         }
       }
     }
@@ -2351,6 +2416,18 @@ function confirmVmTeardown(vm, run) {
 
 export function destroyVmRuntime(vm, { requireConfirmation = false, run = sh } = {}) {
   if (!vm?.id) return { ok: false, error: 'vm required' }
+  if (isHostRuntime(vm)) {
+    const runtime = {
+      ...(vm.runtime || {}),
+      type: RUNTIME_HOST,
+      pid: null,
+      ip: null,
+      stopped: true,
+      removed: true,
+    }
+    vm.runtime = runtime
+    return { ok: true, action: 'absent', host: true, teardownConfirmed: true, runtime }
+  }
   if (requireConfirmation) return confirmVmTeardown(vm, run)
   const name = containerName(vm.id)
   const info = inspectContainer(name)
@@ -2367,9 +2444,20 @@ export function destroyVmRuntime(vm, { requireConfirmation = false, run = sh } =
 }
 
 export function stopVmRuntime(vm) {
+  if (isHostRuntime(vm)) {
+    const runtime = { ...(vm.runtime || {}), type: RUNTIME_HOST, pid: null, stopped: true }
+    vm.runtime = runtime
+    return { ok: true, action: 'absent', host: true, runtime }
+  }
   const name = containerName(vm.id)
   const outcome = inspectContainerOutcome(name)
-  if (outcome.status === 'error') return { ok: false, error: outcome.error }
+  if (outcome.status === 'error') {
+    if (usesHostCodexRuntime(vm)) {
+      if (vm.runtime) vm.runtime = { ...vm.runtime, pid: null, stopped: true }
+      return { ok: true, action: 'absent', host: true, runtime: vm.runtime || null }
+    }
+    return { ok: false, error: outcome.error }
+  }
   if (outcome.status === 'missing') {
     if (vm.runtime) vm.runtime = { ...vm.runtime, pid: null, ip: null, stopped: true }
     return { ok: true, action: 'absent', runtime: vm.runtime || null }
@@ -2390,24 +2478,4 @@ export function stopVmRuntime(vm) {
   vm.runtime.stopped = true
   vm.runtime.pid = null
   return { ok: true, action: 'stopped', runtime: vm.runtime }
-}
-
-export function listRuntimeVms() {
-  const r = sh([
-    'docker',
-    'ps',
-    '-a',
-    '--filter',
-    'label=kin.vm=1',
-    '--format',
-    '{{.Names}}\t{{.Status}}\t{{.Label "kin.vm.id"}}\t{{.Label "kin.vm.os"}}',
-  ])
-  if (!r.ok || !r.stdout) return []
-  return r.stdout
-    .split('\n')
-    .filter(Boolean)
-    .map((line) => {
-      const [name, status, id, os] = line.split('\t')
-      return { name, status, id, os }
-    })
 }

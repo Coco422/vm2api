@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { HealthPane } from './health-pane'
+import { healthProbeQueryOptions } from './queries'
 
 vi.mock('@tanstack/react-router', () => ({
   Link: ({
@@ -278,7 +279,7 @@ describe('Three-platform multi-model health probe settings', () => {
     expect(html).toContain('可用 1/2')
     expect(html).toContain('gpt-custom-preview')
     expect(html).toContain('移除模型 gpt-custom-preview')
-    expect(html).toContain('暂无在线槽位')
+    expect(html).toContain('暂无在线实例')
     expect(
       html.match(/<input[^>]*aria-label="OpenAI 探测间隔"[^>]*>/)?.[0]
     ).toContain('value="900"')
@@ -288,5 +289,37 @@ describe('Three-platform multi-model health probe settings', () => {
     expect(
       html.match(/<button[^>]*aria-label="启用 Google 健康缓存"[^>]*>/)?.[0]
     ).toContain('aria-checked="false"')
+  })
+
+  it('surfaces health probe status load failure instead of silently showing empty badges', async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, retryOnMount: false } },
+    })
+    await client.prefetchQuery({
+      queryKey: healthProbeQueryOptions().queryKey,
+      queryFn: () => Promise.reject(new Error('probe 500')),
+      retry: false,
+    })
+    try {
+      const html = renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client },
+          createElement(HealthPane, {
+            title: 'Health',
+            failover: {},
+            healthProbe: { enabled: true },
+            compatibility: {},
+            onFailoverChange() {},
+            onHealthProbeChange() {},
+            onCompatibilityChange() {},
+          })
+        )
+      )
+      expect(html).toContain('role="alert"')
+      expect(html).toContain('无法读取健康缓存状态：probe 500')
+    } finally {
+      client.clear()
+    }
   })
 })

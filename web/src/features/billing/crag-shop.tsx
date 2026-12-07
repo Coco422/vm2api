@@ -44,6 +44,11 @@ import {
   type GeminiHostStatus,
 } from '@/features/vm/queries'
 import {
+  ARTIFACT_ACCESS_QUERY_KEY,
+  ArtifactDownload,
+  artifactCatalogQueryKey,
+} from '@/features/wrap/artifact-download'
+import {
   formatPlanDetails,
   monthlyPrice,
   planMonths,
@@ -903,6 +908,7 @@ function HostOverview({
       />
       {!syncPending ? (
         <form
+          autoComplete='off'
           aria-label='兑换订阅使用券'
           className='max-w-xl space-y-2 border-t pt-3'
           onSubmit={(event) => {
@@ -1006,6 +1012,7 @@ function useHostStatus(enabled: boolean) {
     ...cragHostStatusQueryOptions(),
     enabled,
     refetchInterval: 10_000,
+    refetchIntervalInBackground: false,
   })
 }
 
@@ -1014,6 +1021,7 @@ function useGeminiHostStatus(enabled: boolean) {
     ...geminiCragSubscriptionQueryOptions(),
     enabled,
     refetchInterval: 10_000,
+    refetchIntervalInBackground: false,
   })
 }
 
@@ -1392,6 +1400,7 @@ function GeminiHostOverview({
         </dl>
       ) : null}
       <form
+        autoComplete='off'
         aria-label='兑换 CRAGGemini 订阅码'
         className='max-w-xl space-y-2 border-t pt-3'
         onSubmit={(event) => {
@@ -1423,6 +1432,7 @@ function GeminiHostOverview({
         </Button>
       </form>
       <form
+        autoComplete='off'
         aria-label='用订单号取回 CRAGGemini 订阅'
         className='max-w-xl space-y-2 border-t pt-3'
         onSubmit={(event) => {
@@ -1478,7 +1488,14 @@ function GeminiSubscriptionView({
   isAdmin: boolean
   productSwitcher: ReactNode
 }) {
+  const qc = useQueryClient()
   const geminiHost = useGeminiHostStatus(isAdmin)
+  const refreshArtifacts = () => {
+    void qc.invalidateQueries({ queryKey: ARTIFACT_ACCESS_QUERY_KEY })
+    void qc.invalidateQueries({
+      queryKey: artifactCatalogQueryKey('craggemini'),
+    })
+  }
   return (
     <ShopOrders
       product='craggemini'
@@ -1495,21 +1512,41 @@ function GeminiSubscriptionView({
       }
       overview={
         isAdmin
-          ? (onUpdated, ctx) => (
-              <div className='space-y-6'>
-                <CragCloudOrdersPanel
-                  product='craggemini'
-                  hostIdOverride={
-                    geminiHost.isError ? undefined : geminiHost.data?.host_id
-                  }
-                  channels={ctx.channels}
-                  busy={ctx.busy}
-                  onRenewOrder={ctx.onRenewOrder}
-                  onHostChanged={onUpdated}
-                />
-                <GeminiHostOverview host={geminiHost} onUpdated={onUpdated} />
-              </div>
-            )
+          ? (onUpdated, ctx) => {
+              const handleUpdated = () => {
+                onUpdated()
+                refreshArtifacts()
+              }
+              return (
+                <div className='space-y-6'>
+                  <ArtifactDownload
+                    product='craggemini'
+                    variant='card'
+                    showVersionPicker
+                    hideSubscribeLink
+                    refreshSignal={
+                      geminiHost.isError
+                        ? null
+                        : `${geminiHost.data?.active ? '1' : '0'}:${geminiHost.data?.revision ?? ''}`
+                    }
+                  />
+                  <CragCloudOrdersPanel
+                    product='craggemini'
+                    hostIdOverride={
+                      geminiHost.isError ? undefined : geminiHost.data?.host_id
+                    }
+                    channels={ctx.channels}
+                    busy={ctx.busy}
+                    onRenewOrder={ctx.onRenewOrder}
+                    onHostChanged={handleUpdated}
+                  />
+                  <GeminiHostOverview
+                    host={geminiHost}
+                    onUpdated={handleUpdated}
+                  />
+                </div>
+              )
+            }
           : null
       }
     />
@@ -1581,6 +1618,17 @@ export function CragSubscriptionPage() {
         isAdmin
           ? (onUpdated, ctx) => (
               <div className='space-y-6'>
+                <ArtifactDownload
+                  product='crag'
+                  variant='card'
+                  showVersionPicker
+                  hideSubscribeLink
+                  refreshSignal={
+                    host.isError
+                      ? null
+                      : `${host.data?.state ?? ''}:${host.data?.revision ?? ''}`
+                  }
+                />
                 <CragCloudOrdersPanel
                   host={host.isError ? undefined : host.data}
                   channels={ctx.channels}
@@ -1683,6 +1731,7 @@ function ShopOrders({
     enabled: isAdmin && !isGemini,
     retry: false,
     refetchInterval: catalogIntervalMs,
+    refetchIntervalInBackground: false,
   })
   const eligibleTargets =
     isAdmin && !targets.isError ? (targets.data?.targets ?? []) : []
@@ -1806,10 +1855,14 @@ function ShopOrders({
 
     refreshCatalog.current = (force = false) => loadCatalog(force)
     loadCatalog(false)
-    const interval = window.setInterval(
-      () => loadCatalog(false),
-      catalogIntervalMs
-    )
+    const interval = window.setInterval(() => {
+      if (
+        typeof document === 'undefined' ||
+        document.visibilityState !== 'hidden'
+      ) {
+        loadCatalog(false)
+      }
+    }, catalogIntervalMs)
     window.addEventListener('focus', onFocus)
     document.addEventListener('visibilitychange', onVisible)
     return () => {
@@ -1878,6 +1931,10 @@ function ShopOrders({
               void qc.invalidateQueries({
                 queryKey: geminiInventoryOptions().queryKey,
               })
+              void qc.invalidateQueries({ queryKey: ARTIFACT_ACCESS_QUERY_KEY })
+              void qc.invalidateQueries({
+                queryKey: artifactCatalogQueryKey('craggemini'),
+              })
             } else {
               void qc.invalidateQueries({
                 queryKey: cragHostStatusQueryOptions().queryKey,
@@ -1938,7 +1995,7 @@ function ShopOrders({
                       error.code === 'shop_activation_disabled'
                     ? '当前实例已暂停自动激活（VM2API_CRAG_SHOP_AUTO_ACTIVATION=0）。请先恢复自动激活配置后再重试原订单。'
                     : isApiError(error) &&
-                        /coupon|stock|sold_out|inventory|renew|price|amount|cap/.test(
+                        /access_pass|coupon|stock|sold_out|inventory|renew|price|amount|cap/.test(
                           error.code ?? ''
                         )
                       ? quoteProblem(error)
@@ -2131,7 +2188,10 @@ function ShopOrders({
   const selectedPlan = plans.find((plan) => plan.sku === planSku)
   const hasPurchaseOptions =
     plans.length > 0 ||
-    (!!commerce && (commerce.custom_enabled !== false || canRenew))
+    (!!commerce &&
+      (commerce.custom_enabled !== false ||
+        commerce.access_pass?.enabled === true ||
+        canRenew))
   const canOrder = hasPurchaseOptions && channels.length > 0
   const catalogMessage =
     catalog.status === 'loading'
@@ -2173,6 +2233,7 @@ function ShopOrders({
       last.months === selection.months &&
       last.coupon === selection.coupon &&
       last.renew_order_id === selection.renew_order_id &&
+      last.include_access_pass === selection.include_access_pass &&
       last.payment_method === paymentMethod &&
       last.expected_amount_minor === price &&
       last.activation_target?.vm_id === activation_target?.vm_id
@@ -2212,14 +2273,20 @@ function ShopOrders({
     if (!next) return
     const unitLabel = isGemini ? '席位' : '槽位'
     const matchedPlan = allPlans.find((plan) => plan.sku === selection.sku)
+    const accessPassBonus = commerce?.access_pass?.bonus_slots ?? 2
+    const accessPassDays = commerce?.access_pass?.bonus_days ?? 30
     const planLabel =
-      selection.sku === 'custom'
-        ? `自定义套餐（${selection.slots ?? '—'} ${unitLabel} · ${selection.months ?? '—'} 个月）`
-        : selection.sku === 'renewal'
-          ? '续费当前套餐'
-          : matchedPlan
-            ? `${matchedPlan.name ? `${matchedPlan.name} · ` : ''}${termLabel(matchedPlan.term, matchedPlan.sku, matchedPlan.months)} · ${quotaLabel(matchedPlan.slot_limit)} ${unitLabel}`
-            : selection.sku
+      selection.sku === 'access_pass'
+        ? `${commerce?.access_pass?.name ?? 'CRAGGemini 一次性使用权'}（赠送 ${accessPassBonus} ${unitLabel} · ${accessPassDays} 天）`
+        : selection.sku === 'custom'
+          ? selection.include_access_pass
+            ? `一次性使用权（送 ${accessPassBonus} ${unitLabel} · ${accessPassDays} 天）+ 扩展 ${selection.slots ?? '—'} ${unitLabel} · ${selection.months ?? '—'} 个月`
+            : `自定义套餐（${selection.slots ?? '—'} ${unitLabel} · ${selection.months ?? '—'} 个月）`
+          : selection.sku === 'renewal'
+            ? '续费当前套餐'
+            : matchedPlan
+              ? `${selection.include_access_pass ? '一次性使用权 + ' : ''}${matchedPlan.name ? `${matchedPlan.name} · ` : ''}${termLabel(matchedPlan.term, matchedPlan.sku, matchedPlan.months)} · ${quotaLabel(matchedPlan.slot_limit)} ${unitLabel}`
+              : selection.sku
     const resolvedAmount = price ?? matchedPlan?.amount_minor
     const amountLabel =
       resolvedAmount != null ? yuan(resolvedAmount) : '以收银台账单为准'
@@ -2619,6 +2686,9 @@ function ShopOrders({
                 customTitle={presentation?.custom_title}
                 device={device}
                 quoteEndpoint={`${root}/quote`}
+                accessPassEndpoint={
+                  !device && isGemini ? `${root}/access-pass` : undefined
+                }
                 paymentMethods={channels}
                 deliveryOptions={deliveryOptions}
                 layout={layout}

@@ -7,7 +7,7 @@ import http from 'node:http'
 import { EventEmitter } from 'node:events'
 import { WebSocket } from 'ws'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { createResponsesWsHandler } from '../../src/lib/protocol/responses-ws.mjs'
 
@@ -22,9 +22,9 @@ after(() => {
   fs.rmSync(sessionDir, { recursive: true, force: true })
 })
 
-function fixture(t) {
-  const db = createDatabase({ dbPath: ':memory:' })
-  t.after(() => db.close())
+async function fixture(t) {
+  const { db, close } = await openTestDatabase({ prefix: 'request_auth' })
+  t.after(close)
   const store = new ApiKeyStore({ db, hashSecret: 'local-auth-test' })
   const now = new Date().toISOString()
   store.users.insert({
@@ -54,8 +54,8 @@ function fixture(t) {
   return { store, key, session, json, ...auth }
 }
 
-test('panel session still reads the console but every protocol credential form rejects it', (t) => {
-  const f = fixture(t)
+test('panel session still reads the console but every protocol credential form rejects it', async (t) => {
+  const f = await fixture(t)
   for (const headers of [
     { cookie: `kin_panel_token=${f.session}` },
     { authorization: `Bearer ${f.session}` },
@@ -75,7 +75,7 @@ test('panel session still reads the console but every protocol credential form r
 })
 
 test('async protocol auth rejects every panel credential and enforces managed gates exactly once', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   for (const headers of [
     { cookie: `kin_panel_token=${f.session}` },
     { authorization: `Bearer ${f.session}` },
@@ -125,8 +125,8 @@ test('async protocol auth rejects every panel credential and enforces managed ga
   assert.equal(res.status, 429)
 })
 
-test('API key wins over a panel Cookie and invalid/disabled/expired/exhausted keys cannot fall back to it', (t) => {
-  const f = fixture(t)
+test('API key wins over a panel Cookie and invalid/disabled/expired/exhausted keys cannot fall back to it', async (t) => {
+  const f = await fixture(t)
   for (const credential of [{ authorization: `Bearer ${f.key.key}` }, { 'x-api-key': f.key.key }]) {
     const req = { headers: { cookie: `kin_panel_token=${f.session}`, ...credential } }
     assert.equal(f.requireProtocolAuth(req, {}), true)
@@ -153,8 +153,8 @@ test('API key wins over a panel Cookie and invalid/disabled/expired/exhausted ke
   assert.equal(run().res.body.error.code, 'api_key_quota_exhausted')
 })
 
-test('Cookie does not bypass key concurrency, user concurrency or RPM and master inference remains valid', (t) => {
-  const f = fixture(t)
+test('Cookie does not bypass key concurrency, user concurrency or RPM and master inference remains valid', async (t) => {
+  const f = await fixture(t)
   const run = () => {
     const res = {}
     const ok = f.requireProtocolAuth(
@@ -185,7 +185,7 @@ test('Cookie does not bypass key concurrency, user concurrency or RPM and master
 })
 
 test('all HTTP inference handlers reject panel sessions before reading input or scheduling upstream work', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   let reads = 0
   const handlers = createHandleProtocol({
     requireAuth: f.requireProtocolAuth,
@@ -218,7 +218,7 @@ test('all HTTP inference handlers reject panel sessions before reading input or 
 })
 
 test('Responses WebSocket rejects a panel Cookie during handshake without invoking inference', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   let calls = 0
   const json = (res, status, body) => {
     res.writeHead(status, { 'content-type': 'application/json' })

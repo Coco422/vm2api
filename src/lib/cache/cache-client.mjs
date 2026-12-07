@@ -20,6 +20,11 @@ const NOTIFY_CHANNEL = 'vm2api_cache_invalidate'
 const MAX_AUTO_PREFIX_DEPTH = 3
 const EPOCH_SYNC_TTL_MS = 30_000
 const DISTRIBUTED_LOCK_PREFIX = 'lock:'
+const LOCAL_LOCKS_PRUNE_THRESHOLD = 256
+const DEFAULT_CIRCUIT_FAILURE_THRESHOLD = 3
+const DEFAULT_CIRCUIT_COOLDOWNS_MS = [5_000, 10_000, 30_000]
+export const ALL_CACHE_PREFIXES = ['apikey:', 'billing:', 'sched:', 'dash:', 'entity:', 'risk:', 'live:', 'quota:']
+const RECONNECT_INVALIDATE_PREFIXES = ALL_CACHE_PREFIXES
 
 const RELEASE_LOCK_LUA = `
 if redis.call('GET', KEYS[1]) == ARGV[1] then
@@ -310,6 +315,31 @@ export class MultiTierCacheClient {
     this._epochs = new Map() // prefix -> { epoch: number, syncedAt: number }
     this._epochSyncTtlMs = EPOCH_SYNC_TTL_MS
     this._localLocks = new Map() // fullKey -> { token: string, expiresAt: number }
+    this._luaShaCache = new Map() // script -> sha1 hex
+    this._redisReconnectTimer = null
+    this._redisReconnectAttempt = 0
+    this._redisConnecting = false
+    this._redisHadDisconnect = false
+    this._redisRetryBaseMs = Math.max(10, Number(this.cacheConfig.redisRetryBaseMs) || 2_000)
+    this._redisRetryMaxMs = Math.max(this._redisRetryBaseMs, Number(this.cacheConfig.redisRetryMaxMs) || 30_000)
+    this._pgNotifyReconnectTimer = null
+    this._pgNotifyReconnectAttempt = 0
+    this._pgNotifyConnecting = false
+    this._pgNotifyHadDisconnect = false
+    this._pgNotifyRetryBaseMs = Math.max(10, Number(this.cacheConfig.pgNotifyRetryBaseMs) || 1_000)
+    this._cbFailureThreshold = Math.max(
+      1,
+      Number(this.cacheConfig.circuitFailureThreshold) || DEFAULT_CIRCUIT_FAILURE_THRESHOLD,
+    )
+    this._cbCooldownsMs =
+      Array.isArray(this.cacheConfig.circuitCooldownsMs) && this.cacheConfig.circuitCooldownsMs.length
+        ? this.cacheConfig.circuitCooldownsMs.map((ms) => Math.max(10, Number(ms) || 10))
+        : DEFAULT_CIRCUIT_COOLDOWNS_MS
+    this._cbConsecutiveFailures = 0
+    this._cbTripCount = 0
+    this._cbTotalTrips = 0
+    this._cbOpenUntil = 0
+    this._cbHadDisconnect = false
     this._closed = false
   }
 
@@ -317,8 +347,49 @@ export class MultiTierCacheClient {
     return !this.cacheConfig.disabled
   }
 
+  _isCircuitOpen(now = Date.now()) {
+    if (this._cbOpenUntil > now) return true
+    if (this._cbOpenUntil > 0) {
+      // Cooldown elapsed: transition to half-open probe.
+      this._cbOpenUntil = 0
+    }
+    return false
+  }
+
+  isCircuitOpen(now = Date.now()) {
+    return this._isCircuitOpen(now)
+  }
+
+  _recordRedisFailure(now = Date.now()) {
+    this.l2Errors += 1
+    // Do not double-trip or escalate cooldown for trailing in-flight failures while circuit is already open.
+    if (this._cbOpenUntil > now) return 0
+    this._cbConsecutiveFailures += 1
+    if (this._cbConsecutiveFailures >= this._cbFailureThreshold) {
+      const idx = Math.min(this._cbTripCount, this._cbCooldownsMs.length - 1)
+      const cooldown = this._cbCooldownsMs[idx]
+      this._cbTripCount += 1
+      this._cbTotalTrips += 1
+      this._cbOpenUntil = now + cooldown
+      this._cbHadDisconnect = true
+      return cooldown
+    }
+    return 0
+  }
+
+  _recordRedisSuccess() {
+    const recovered = this._cbHadDisconnect
+    this._cbConsecutiveFailures = 0
+    this._cbTripCount = 0
+    this._cbOpenUntil = 0
+    this._cbHadDisconnect = false
+    if (recovered) {
+      this._invalidateAllLocalAfterReconnect('redis_circuit_recovered')
+    }
+  }
+
   get hasRedis() {
-    return !!(this.redis && this.redisReady)
+    return !!(this.redis && this.redisReady && !this._isCircuitOpen())
   }
 
   isRedisReady() {
@@ -358,7 +429,77 @@ export class MultiTierCacheClient {
     }
   }
 
+  _invalidateAllLocalAfterReconnect(reason) {
+    this.l1.clear()
+    for (const entry of this.inflight.values()) entry.invalidated = true
+    this.inflight.clear()
+    for (const entry of this.swrRefreshing.values()) entry.invalidated = true
+    this._resetEpochSyncTimestamps()
+    this.invalidations += 1
+    const event = {
+      origin: 'reconnect',
+      reason,
+      keys: [],
+      prefixes: RECONNECT_INVALIDATE_PREFIXES,
+    }
+    for (const listener of this.invalidationListeners) {
+      try {
+        listener(event)
+      } catch {}
+    }
+  }
+
+  _createRedisClient(opts) {
+    return this.redisConfig.url
+      ? new Redis(this.redisConfig.url, opts)
+      : new Redis({
+          host: this.redisConfig.host,
+          port: this.redisConfig.port,
+          password: this.redisConfig.password,
+          db: this.redisConfig.db,
+          tls: this.redisConfig.tls,
+          ...opts,
+        })
+  }
+
+  _scheduleRedisReconnect() {
+    if (this._closed || !this.redisConfig || this.redis || this._redisReconnectTimer || this._redisConnecting) {
+      return
+    }
+    this._redisReconnectAttempt += 1
+    const delay = Math.min(this._redisRetryMaxMs, this._redisRetryBaseMs * 2 ** (this._redisReconnectAttempt - 1))
+    this._redisReconnectTimer = setTimeout(() => {
+      this._redisReconnectTimer = null
+      if (this._closed || !this.redisConfig || this.redis) return
+      void this._connectRedis()
+    }, delay)
+    this._redisReconnectTimer.unref?.()
+  }
+
+  async _disconnectPgNotify() {
+    if (this._pgNotifyReconnectTimer) {
+      clearTimeout(this._pgNotifyReconnectTimer)
+      this._pgNotifyReconnectTimer = null
+    }
+    this._pgNotifyReconnectAttempt = 0
+    this._pgNotifyHadDisconnect = false
+    if (this.pgNotifyClient) {
+      const notifyClient = this.pgNotifyClient
+      this.pgNotifyClient = null
+      try {
+        await notifyClient.query(`UNLISTEN ${NOTIFY_CHANNEL}`)
+      } catch {}
+      try {
+        notifyClient.release()
+      } catch {}
+    }
+  }
+
   async _connectRedis() {
+    if (this._closed || !this.redisConfig || this.redis || this._redisConnecting) return
+    this._redisConnecting = true
+    let client = null
+    let sub = null
     try {
       const opts = {
         connectTimeout: this.redisConfig.connectTimeout ?? 3_000,
@@ -368,30 +509,42 @@ export class MultiTierCacheClient {
         lazyConnect: true,
         retryStrategy: (times) => Math.min(times * 500, 15_000),
       }
-      const client = this.redisConfig.url
-        ? new Redis(this.redisConfig.url, opts)
-        : new Redis({
-            host: this.redisConfig.host,
-            port: this.redisConfig.port,
-            password: this.redisConfig.password,
-            db: this.redisConfig.db,
-            tls: this.redisConfig.tls,
-            ...opts,
-          })
+      client = this._createRedisClient(opts)
+
+      const onRedisRecovered = () => {
+        if (this.redisReady && this.redisSubReady && this._redisHadDisconnect) {
+          this._redisHadDisconnect = false
+          this._cbHadDisconnect = false
+          this._invalidateAllLocalAfterReconnect('redis_reconnect')
+        }
+      }
 
       client.on('ready', () => {
         this.redisReady = true
+        this._cbConsecutiveFailures = 0
+        this._cbTripCount = 0
+        this._cbOpenUntil = 0
         this._resetEpochSyncTimestamps()
+        onRedisRecovered()
       })
       client.on('close', () => {
-        this.redisReady = false
+        if (this.redis === client) {
+          this.redisReady = false
+          this._redisHadDisconnect = true
+        }
       })
       client.on('end', () => {
-        this.redisReady = false
+        if (this.redis === client) {
+          this.redisReady = false
+          this._redisHadDisconnect = true
+        }
       })
       client.on('error', (err) => {
         this.l2Errors += 1
-        this.redisReady = false
+        if (this.redis === client) {
+          this.redisReady = false
+          this._redisHadDisconnect = true
+        }
         if (!this._closed) {
           console.warn('[cache:redis]', err?.message || err)
         }
@@ -399,23 +552,40 @@ export class MultiTierCacheClient {
 
       this.redis = client
       await client.connect()
+      if (this._closed) {
+        try {
+          client.disconnect()
+        } catch {}
+        if (this.redis === client) this.redis = null
+        return
+      }
       this.redisReady = true
       this._resetEpochSyncTimestamps()
 
       // Dedicated Pub/Sub subscriber for cross-instance invalidation
-      const sub = client.duplicate({ lazyConnect: true, enableOfflineQueue: true })
+      sub = client.duplicate({ lazyConnect: true, enableOfflineQueue: true })
       sub.on('ready', () => {
         this.redisSubReady = true
         this._resetEpochSyncTimestamps()
+        onRedisRecovered()
       })
       sub.on('close', () => {
-        this.redisSubReady = false
+        if (this.redisSub === sub) {
+          this.redisSubReady = false
+          this._redisHadDisconnect = true
+        }
       })
       sub.on('end', () => {
-        this.redisSubReady = false
+        if (this.redisSub === sub) {
+          this.redisSubReady = false
+          this._redisHadDisconnect = true
+        }
       })
       sub.on('error', () => {
-        this.redisSubReady = false
+        if (this.redisSub === sub) {
+          this.redisSubReady = false
+          this._redisHadDisconnect = true
+        }
       })
       sub.on('message', (_channel, raw) => {
         this._handleRemoteInvalidation(raw)
@@ -423,31 +593,137 @@ export class MultiTierCacheClient {
       this.redisSub = sub
       await sub.connect()
       await sub.subscribe(`${this.prefix}invalidation`)
+      if (this._closed) {
+        try {
+          sub.disconnect()
+        } catch {}
+        try {
+          client.disconnect()
+        } catch {}
+        if (this.redisSub === sub) this.redisSub = null
+        if (this.redis === client) this.redis = null
+        this.redisReady = false
+        this.redisSubReady = false
+        return
+      }
       this.redisSubReady = true
+      this._redisReconnectAttempt = 0
+      if (this.pgNotifyClient || this._pgNotifyReconnectTimer) {
+        void this._disconnectPgNotify()
+      }
+      if (this._redisHadDisconnect) {
+        this._redisHadDisconnect = false
+        this._invalidateAllLocalAfterReconnect('redis_reconnect')
+      }
     } catch (err) {
       this.redisReady = false
       this.redisSubReady = false
+      this._redisHadDisconnect = true
       this.l2Errors += 1
+      if (sub) {
+        try {
+          sub.disconnect()
+        } catch {}
+      }
+      if (client) {
+        try {
+          client.disconnect()
+        } catch {}
+      }
+      if (this.redisSub === sub) this.redisSub = null
+      if (this.redis === client) this.redis = null
       console.warn('[cache:redis] unavailable, running in L1-only mode:', err?.message || err)
+    } finally {
+      this._redisConnecting = false
+      if (!this._closed && this.redisConfig && !this.redis) {
+        this._scheduleRedisReconnect()
+      }
     }
   }
 
+  _schedulePgNotifyReconnect() {
+    if (this._closed || this.hasRedis || !this.pgPool || this.pgNotifyClient || this._pgNotifyReconnectTimer) {
+      return
+    }
+    this._pgNotifyReconnectAttempt += 1
+    const delay = Math.min(30_000, this._pgNotifyRetryBaseMs * 2 ** (this._pgNotifyReconnectAttempt - 1))
+    this._pgNotifyReconnectTimer = setTimeout(() => {
+      this._pgNotifyReconnectTimer = null
+      if (this._closed || this.hasRedis || !this.pgPool || this.pgNotifyClient) return
+      void this._connectPgNotify()
+    }, delay)
+    this._pgNotifyReconnectTimer.unref?.()
+  }
+
   async _connectPgNotify() {
-    if (!this.pgPool) return
-    try {
-      const client = await this.pgPool.connect()
-      client.on('error', () => {
+    if (this._closed || !this.pgPool || this.pgNotifyClient || this._pgNotifyConnecting) return
+    this._pgNotifyConnecting = true
+    let client = null
+    let released = false
+    const releaseBroken = (c) => {
+      if (!c || released) return
+      released = true
+      if (this.pgNotifyClient === c) {
         this.pgNotifyClient = null
-      })
+      }
+      try {
+        c.release(true)
+      } catch {}
+    }
+    try {
+      client = await this.pgPool.connect()
+      if (this._closed || this.hasRedis) {
+        released = true
+        try {
+          client.release()
+        } catch {}
+        return
+      }
+      const onDisconnect = () => {
+        if (this.pgNotifyClient !== client) return
+        this._pgNotifyHadDisconnect = true
+        releaseBroken(client)
+        if (!this._closed && !this.hasRedis) {
+          this._schedulePgNotifyReconnect()
+        }
+      }
+      client.on('error', onDisconnect)
+      client.on('end', onDisconnect)
       client.on('notification', (msg) => {
         if (msg?.channel === NOTIFY_CHANNEL && msg.payload) {
           this._handleRemoteInvalidation(msg.payload)
         }
       })
       await client.query(`LISTEN ${NOTIFY_CHANNEL}`)
+      if (this._closed || this.hasRedis) {
+        released = true
+        try {
+          await client.query(`UNLISTEN ${NOTIFY_CHANNEL}`)
+        } catch {}
+        try {
+          client.release()
+        } catch {}
+        return
+      }
       this.pgNotifyClient = client
+      this._pgNotifyReconnectAttempt = 0
+      if (this._pgNotifyHadDisconnect) {
+        this._pgNotifyHadDisconnect = false
+        // Invalidate local L1 + domain caches AFTER LISTEN is active so any NOTIFY
+        // missed during the disconnect window cannot leave stale entries cached.
+        this._invalidateAllLocalAfterReconnect('pg_notify_reconnect')
+      }
     } catch (err) {
-      console.warn('[cache:pg-notify] listener unavailable:', err?.message || err)
+      this._pgNotifyHadDisconnect = true
+      if (client) releaseBroken(client)
+      if (!this._closed) {
+        console.warn('[cache:pg-notify] listener unavailable:', err?.message || err)
+        if (!this.hasRedis) {
+          this._schedulePgNotifyReconnect()
+        }
+      }
+    } finally {
+      this._pgNotifyConnecting = false
     }
   }
 
@@ -550,6 +826,7 @@ export class MultiTierCacheClient {
     try {
       const rKeys = stale.map((p) => this._epochRedisKey(p))
       const vals = await this.redis.mget(...rKeys)
+      this._recordRedisSuccess()
       const fetchedAt = Date.now()
       for (let i = 0; i < stale.length; i += 1) {
         const p = stale[i]
@@ -558,7 +835,7 @@ export class MultiTierCacheClient {
         this._epochs.set(p, { epoch: ep, syncedAt: fetchedAt })
       }
     } catch {
-      this.l2Errors += 1
+      this._recordRedisFailure()
     }
   }
 
@@ -596,6 +873,10 @@ export class MultiTierCacheClient {
           const pipe = this.redis.pipeline()
           for (const p of prefixes) pipe.incr(this._epochRedisKey(p))
           const results = await pipe.exec()
+          const allFailed =
+            Array.isArray(results) && results.length > 0 && results.every((entry) => Boolean(entry?.[0]))
+          if (allFailed) this._recordRedisFailure()
+          else this._recordRedisSuccess()
           if (Array.isArray(results)) {
             for (let i = 0; i < prefixes.length; i += 1) {
               const [err, val] = results[i] || []
@@ -613,9 +894,10 @@ export class MultiTierCacheClient {
             this._epochs.set(p, { epoch: ep, syncedAt: Date.now() })
             bumped[p] = ep
           }
+          this._recordRedisSuccess()
         }
       } catch {
-        this.l2Errors += 1
+        this._recordRedisFailure()
       }
     }
     return bumped
@@ -673,7 +955,9 @@ export class MultiTierCacheClient {
       let rKey = null
       try {
         rKey = await this.resolveRedisKey(key, prefixes)
+        if (!this.hasRedis) return { hit: false, value: undefined, tier: null }
         const { raw, pttl } = await this._readL2WithPttl(rKey)
+        this._recordRedisSuccess()
         if (raw != null) {
           let parsed
           try {
@@ -694,7 +978,7 @@ export class MultiTierCacheClient {
         }
         this.l2Misses += 1
       } catch {
-        this.l2Errors += 1
+        this._recordRedisFailure()
       }
     }
     return { hit: false, value: undefined, tier: null }
@@ -722,9 +1006,11 @@ export class MultiTierCacheClient {
     if (useL2 && this.hasRedis && effectiveTtl > 0) {
       try {
         const rKey = await this.resolveRedisKey(key, prefixes)
+        if (!this.hasRedis) return
         await this.redis.set(rKey, JSON.stringify(value), 'PX', effectiveTtl)
+        this._recordRedisSuccess()
       } catch {
-        this.l2Errors += 1
+        this._recordRedisFailure()
       }
     }
   }
@@ -783,13 +1069,25 @@ export class MultiTierCacheClient {
       maxL1TtlMs = null,
       bypass = false,
       cacheUndefined = false,
+      withMeta = false,
       now = Date.now(),
     } = {},
   ) {
-    if (!this.enabled) return loader()
+    if (!this.enabled) {
+      const value = await loader()
+      return withMeta ? { value, etag: computeEtag(value), cacheStatus: 'bypass' } : value
+    }
     const hardTtl = Math.max(1_000, Number(ttlMs) || this.cacheConfig.defaultTtlMs)
     const freshWindow = Math.min(hardTtl, Math.max(250, Number(freshTtlMs) || Math.floor(hardTtl / 2)))
     const l1Cap = maxL1TtlMs != null ? maxL1TtlMs : hardTtl
+    const envelopeOf = (val) =>
+      withMeta ? { v: val, ts: Date.now(), etag: computeEtag(val) } : { v: val, ts: Date.now() }
+    const etagOf = (env) => {
+      if (typeof env.etag === 'string' && env.etag) return env.etag
+      const tag = computeEtag(env.v)
+      env.etag = tag
+      return tag
+    }
 
     if (!bypass) {
       const cached = await this.get(key, { useL2, prefixes, maxL1TtlMs: l1Cap })
@@ -807,7 +1105,7 @@ export class MultiTierCacheClient {
         } else {
           const age = Math.max(0, now - env.ts)
           if (age <= freshWindow) {
-            return env.v
+            return withMeta ? { value: env.v, etag: etagOf(env), cacheStatus: 'hit' } : env.v
           }
           if (age <= hardTtl) {
             this.swrStaleHits += 1
@@ -818,11 +1116,13 @@ export class MultiTierCacheClient {
                 .then(() => loader())
                 .then(async (freshVal) => {
                   if (!bgToken.invalidated && (freshVal !== undefined || cacheUndefined)) {
-                    await this.set(
-                      key,
-                      { v: freshVal, ts: Date.now() },
-                      { ttlMs: hardTtl, l1TtlMs: l1Cap, jitter, useL2, prefixes },
-                    )
+                    await this.set(key, envelopeOf(freshVal), {
+                      ttlMs: hardTtl,
+                      l1TtlMs: l1Cap,
+                      jitter,
+                      useL2,
+                      prefixes,
+                    })
                   }
                 })
                 .catch(() => {})
@@ -832,7 +1132,7 @@ export class MultiTierCacheClient {
               bgToken.promise = bg
               this.swrRefreshing.set(key, bgToken)
             }
-            return env.v
+            return withMeta ? { value: env.v, etag: etagOf(env), cacheStatus: 'stale' } : env.v
           }
         }
       }
@@ -840,16 +1140,26 @@ export class MultiTierCacheClient {
       const existing = this.inflight.get(key)
       if (existing) {
         this.singleflightCoalesced += 1
-        return existing.promise
+        if (!withMeta) return existing.promise
+        const value = await existing.promise
+        const etag = existing.etag || (existing.etag = computeEtag(value))
+        return { value, etag, cacheStatus: 'hit' }
       }
+    } else {
+      const prev = this.inflight.get(key)
+      if (prev) prev.invalidated = true
+      const bg = this.swrRefreshing.get(key)
+      if (bg) bg.invalidated = true
     }
 
-    const token = { invalidated: false, promise: null }
+    const token = { invalidated: false, promise: null, etag: null }
     const promise = Promise.resolve()
       .then(() => loader())
       .then(async (value) => {
+        const env = envelopeOf(value)
+        if (env.etag) token.etag = env.etag
         if (!token.invalidated && (value !== undefined || cacheUndefined)) {
-          await this.set(key, { v: value, ts: Date.now() }, { ttlMs: hardTtl, l1TtlMs: l1Cap, jitter, useL2, prefixes })
+          await this.set(key, env, { ttlMs: hardTtl, l1TtlMs: l1Cap, jitter, useL2, prefixes })
         }
         return value
       })
@@ -858,8 +1168,14 @@ export class MultiTierCacheClient {
       })
 
     token.promise = promise
-    if (!bypass) this.inflight.set(key, token)
-    return promise
+    this.inflight.set(key, token)
+    if (!withMeta) return promise
+    const value = await promise
+    return {
+      value,
+      etag: token.etag || (token.etag = computeEtag(value)),
+      cacheStatus: bypass ? 'bypass' : 'miss',
+    }
   }
 
   /** Delete keys and/or prefixes locally + in Redis (via O(1) namespace epoch) + broadcast cross-instance invalidation. */
@@ -882,8 +1198,9 @@ export class MultiTierCacheClient {
           redisKeysToDel.add(versioned)
         }
         await this.redis.del(...redisKeysToDel)
+        this._recordRedisSuccess()
       } catch {
-        this.l2Errors += 1
+        this._recordRedisFailure()
       }
     }
 
@@ -905,8 +1222,9 @@ export class MultiTierCacheClient {
       if (this.hasRedis) {
         try {
           await this.redis.publish(`${this.prefix}invalidation`, msg)
+          this._recordRedisSuccess()
         } catch {
-          this.l2Errors += 1
+          this._recordRedisFailure()
         }
       } else if (this.pgPool && msg.length < 7_500) {
         this.pgPool.query('SELECT pg_notify($1, $2)', [NOTIFY_CHANNEL, msg]).catch(() => {})
@@ -920,9 +1238,16 @@ export class MultiTierCacheClient {
     try {
       const pipe = this.redis.pipeline()
       buildFn(pipe, (k) => this._redisKey(k))
-      return await pipe.exec()
+      const res = await pipe.exec()
+      const allFailed =
+        Array.isArray(res) &&
+        res.length > 0 &&
+        res.every((entry) => entry?.[0] && !/NOSCRIPT/i.test(String(entry[0]?.message || entry[0])))
+      if (allFailed) this._recordRedisFailure()
+      else this._recordRedisSuccess()
+      return res
     } catch {
-      this.l2Errors += 1
+      this._recordRedisFailure()
       return null
     }
   }
@@ -932,7 +1257,9 @@ export class MultiTierCacheClient {
     if (!this.enabled || !this.hasRedis || !Array.isArray(keys) || !keys.length) return null
     try {
       const rKeys = await Promise.all(keys.map((k) => this.resolveRedisKey(k, prefixes)))
+      if (!this.hasRedis) return null
       const rawList = await this.redis.mget(...rKeys)
+      this._recordRedisSuccess()
       if (!Array.isArray(rawList)) return null
       return rawList.map((raw, idx) => {
         if (raw == null) return null
@@ -945,7 +1272,7 @@ export class MultiTierCacheClient {
         }
       })
     } catch {
-      this.l2Errors += 1
+      this._recordRedisFailure()
       return null
     }
   }
@@ -954,9 +1281,11 @@ export class MultiTierCacheClient {
   async getRaw(key) {
     if (!this.hasRedis) return null
     try {
-      return await this.redis.get(this._redisKey(key))
+      const val = await this.redis.get(this._redisKey(key))
+      this._recordRedisSuccess()
+      return val
     } catch {
-      this.l2Errors += 1
+      this._recordRedisFailure()
       return null
     }
   }
@@ -971,9 +1300,10 @@ export class MultiTierCacheClient {
       } else {
         await this.redis.set(rKey, String(value))
       }
+      this._recordRedisSuccess()
       return true
     } catch {
-      this.l2Errors += 1
+      this._recordRedisFailure()
       return false
     }
   }
@@ -984,21 +1314,47 @@ export class MultiTierCacheClient {
     const list = (Array.isArray(keys) ? keys : [keys]).filter(Boolean)
     if (!list.length) return 0
     try {
-      return Number(await this.redis.del(...list.map((k) => this._redisKey(k)))) || 0
+      const n = Number(await this.redis.del(...list.map((k) => this._redisKey(k)))) || 0
+      this._recordRedisSuccess()
+      return n
     } catch {
-      this.l2Errors += 1
+      this._recordRedisFailure()
       return 0
     }
   }
 
-  /** Execute a Redis Lua script when Redis is ready; returns null when Redis is unavailable. */
+  _scriptSha(script) {
+    let sha = this._luaShaCache.get(script)
+    if (!sha) {
+      sha = crypto.createHash('sha1').update(script).digest('hex')
+      if (this._luaShaCache.size >= 64) this._luaShaCache.clear()
+      this._luaShaCache.set(script, sha)
+    }
+    return sha
+  }
+
+  async _execLua(script, resolvedKeys, args) {
+    if (typeof this.redis.evalsha === 'function') {
+      const sha = this._scriptSha(script)
+      try {
+        return await this.redis.evalsha(sha, resolvedKeys.length, ...resolvedKeys, ...args)
+      } catch (err) {
+        if (!/NOSCRIPT/i.test(String(err?.message || ''))) throw err
+      }
+    }
+    return await this.redis.eval(script, resolvedKeys.length, ...resolvedKeys, ...args)
+  }
+
+  /** Execute a Redis Lua script when Redis is ready (EVALSHA with NOSCRIPT fallback); returns null when unavailable. */
   async evalLua(script, keys = [], args = []) {
     if (!this.hasRedis) return null
     try {
       const prefixed = keys.map((k) => this._redisKey(k))
-      return await this.redis.eval(script, prefixed.length, ...prefixed, ...args)
+      const res = await this._execLua(script, prefixed, args)
+      this._recordRedisSuccess()
+      return res
     } catch {
-      this.l2Errors += 1
+      this._recordRedisFailure()
       return null
     }
   }
@@ -1008,11 +1364,29 @@ export class MultiTierCacheClient {
     if (!this.hasRedis) return null
     try {
       const resolved = await Promise.all(keys.map((k) => this.resolveRedisKey(k, prefixes)))
-      return await this.redis.eval(script, resolved.length, ...resolved, ...args)
+      if (!this.hasRedis) return null
+      const res = await this._execLua(script, resolved, args)
+      this._recordRedisSuccess()
+      return res
     } catch {
-      this.l2Errors += 1
+      this._recordRedisFailure()
       return null
     }
+  }
+
+  _pruneExpiredLocalLocks(now = Date.now()) {
+    for (const [key, entry] of this._localLocks) {
+      if (!entry || entry.expiresAt <= now) {
+        this._localLocks.delete(key)
+      }
+    }
+  }
+
+  _setLocalLock(fullKey, token, expiresAt, now = Date.now()) {
+    if (this._localLocks.size >= LOCAL_LOCKS_PRUNE_THRESHOLD) {
+      this._pruneExpiredLocalLocks(now)
+    }
+    this._localLocks.set(fullKey, { token, expiresAt })
   }
 
   _acquireLocalDistributedLock(fullKey, ttlMs) {
@@ -1021,8 +1395,9 @@ export class MultiTierCacheClient {
     if (existing && existing.expiresAt > now) {
       return { acquired: false, token: null, key: fullKey, backend: 'local' }
     }
+    if (existing) this._localLocks.delete(fullKey)
     const token = `${this.instanceId}:${crypto.randomBytes(8).toString('hex')}`
-    this._localLocks.set(fullKey, { token, expiresAt: now + ttlMs })
+    this._setLocalLock(fullKey, token, now + ttlMs, now)
     return { acquired: true, token, key: fullKey, backend: 'local' }
   }
 
@@ -1052,8 +1427,10 @@ export class MultiTierCacheClient {
         try {
           const rKey = this._redisKey(fullKey)
           const res = await this.redis.set(rKey, token, 'PX', ttl, 'NX')
+          this._recordRedisSuccess()
           if (res === 'OK') {
-            this._localLocks.set(fullKey, { token, expiresAt: Date.now() + ttl })
+            const now = Date.now()
+            this._setLocalLock(fullKey, token, now + ttl, now)
             return { acquired: true, token, key: fullKey, backend: 'redis' }
           }
           sawContention = true
@@ -1064,7 +1441,7 @@ export class MultiTierCacheClient {
           const sleepMs = Math.min(stepMs + jitter, Math.max(5, deadline - Date.now()))
           await new Promise((resolve) => setTimeout(resolve, sleepMs))
         } catch {
-          this.l2Errors += 1
+          this._recordRedisFailure()
           if (sawContention) {
             // A peer was already observed holding this Redis lock; stay fail-closed instead
             // of falling back to a local lock mid-wait (prevents single-use token replay).
@@ -1114,15 +1491,22 @@ export class MultiTierCacheClient {
       const res = await this.evalLua(RENEW_LOCK_LUA, [fullKey], [String(token), String(ttl)])
       if (res != null) {
         const ok = Number(res) === 1
-        if (ok) this._localLocks.set(fullKey, { token, expiresAt: Date.now() + ttl })
+        if (ok) {
+          const now = Date.now()
+          this._setLocalLock(fullKey, token, now + ttl, now)
+        }
         return ok
       }
     }
 
+    const now = Date.now()
     const local = this._localLocks.get(fullKey)
-    if (local && local.token === token && local.expiresAt > Date.now()) {
-      local.expiresAt = Date.now() + ttl
+    if (local && local.token === token && local.expiresAt > now) {
+      local.expiresAt = now + ttl
       return true
+    }
+    if (local && local.expiresAt <= now) {
+      this._localLocks.delete(fullKey)
     }
     return false
   }
@@ -1132,23 +1516,91 @@ export class MultiTierCacheClient {
     const t0 = clock()
     try {
       const res = await this.redis.ping()
+      this._recordRedisSuccess()
       const dt = clock() - t0
       return {
         ok: res === 'PONG',
         latencyMs: Number.isFinite(dt) ? Math.round(Math.max(dt, 0) * 1000) / 1000 : null,
       }
     } catch {
-      this.l2Errors += 1
+      this._recordRedisFailure()
       return { ok: false, latencyMs: null }
+    }
+  }
+
+  /**
+   * Read Redis `INFO memory`, `INFO stats`, `INFO clients` in a single 1-RTT pipeline
+   * (single-section arguments keep full Redis 2.6–8.x compatibility). Fail-open: returns null.
+   */
+  async getRedisInfo() {
+    if (!this.hasRedis) return null
+    try {
+      const sections = ['memory', 'stats', 'clients']
+      let chunks = []
+      let usedPipeline = false
+      let pipeHadError = false
+      if (typeof this.redis.pipeline === 'function') {
+        const pipe = this.redis.pipeline()
+        if (typeof pipe?.info === 'function') {
+          usedPipeline = true
+          for (const sec of sections) pipe.info(sec)
+          const results = await pipe.exec()
+          const list = Array.isArray(results) ? results : []
+          pipeHadError = list.some((entry) => Boolean(entry?.[0]))
+          chunks = list.map(([err, raw]) => (!err && typeof raw === 'string' ? raw : '')).filter(Boolean)
+        }
+      }
+      if (!chunks.length && usedPipeline && pipeHadError) {
+        this._recordRedisFailure()
+        return null
+      }
+      if (!chunks.length && !usedPipeline && typeof this.redis.info === 'function') {
+        const rawList = await Promise.all(sections.map((sec) => this.redis.info(sec)))
+        chunks = rawList.filter((r) => typeof r === 'string' && r.length > 0)
+      }
+      if (!chunks.length) return null
+      this._recordRedisSuccess()
+      const kv = new Map()
+      for (const block of chunks) {
+        for (const line of block.split(/\r?\n/)) {
+          if (!line || line.startsWith('#')) continue
+          const idx = line.indexOf(':')
+          if (idx <= 0) continue
+          kv.set(line.slice(0, idx).trim(), line.slice(idx + 1).trim())
+        }
+      }
+      const numOrNull = (k) => {
+        const raw = kv.get(k)
+        if (raw == null || raw === '') return null
+        const n = Number(raw)
+        return Number.isFinite(n) ? n : null
+      }
+      return {
+        used_memory: numOrNull('used_memory'),
+        used_memory_human: kv.get('used_memory_human') ?? null,
+        maxmemory: numOrNull('maxmemory'),
+        maxmemory_human: kv.get('maxmemory_human') ?? null,
+        maxmemory_policy: kv.get('maxmemory_policy') ?? null,
+        evicted_keys: numOrNull('evicted_keys'),
+        instantaneous_ops_per_sec: numOrNull('instantaneous_ops_per_sec'),
+        connected_clients: numOrNull('connected_clients'),
+        keyspace_hits: numOrNull('keyspace_hits'),
+        keyspace_misses: numOrNull('keyspace_misses'),
+      }
+    } catch {
+      this._recordRedisFailure()
+      return null
     }
   }
 
   stats() {
     const l1Total = this.l1.hits + this.l1.misses
     const l2Total = this.l2Hits + this.l2Misses
+    const circuitOpen = this._cbOpenUntil > Date.now()
+    const redisConnected = !!(this.redis && this.redisReady && !circuitOpen)
     return {
       enabled: this.enabled,
-      mode: this.hasRedis ? 'l1+redis' : this.pgNotifyClient ? 'l1+pg_notify' : 'l1',
+      mode: redisConnected ? 'l1+redis' : this.pgNotifyClient ? 'l1+pg_notify' : 'l1',
       l1: {
         size: this.l1.size(),
         max_items: this.l1.maxItems,
@@ -1160,7 +1612,9 @@ export class MultiTierCacheClient {
       },
       l2_redis: {
         configured: !!this.redisConfig,
-        connected: this.hasRedis,
+        connected: redisConnected,
+        circuit_open: circuitOpen,
+        circuit_trips: this._cbTotalTrips,
         hits: this.l2Hits,
         misses: this.l2Misses,
         hit_rate: l2Total > 0 ? Math.round((this.l2Hits / l2Total) * 10_000) / 10_000 : null,
@@ -1175,10 +1629,19 @@ export class MultiTierCacheClient {
 
   async close() {
     this._closed = true
+    if (this._redisReconnectTimer) {
+      clearTimeout(this._redisReconnectTimer)
+      this._redisReconnectTimer = null
+    }
+    if (this._pgNotifyReconnectTimer) {
+      clearTimeout(this._pgNotifyReconnectTimer)
+      this._pgNotifyReconnectTimer = null
+    }
     this.l1.clear()
     this.inflight.clear()
     this.swrRefreshing.clear()
     this._epochs.clear()
+    this._localLocks.clear()
     if (this.redisSub) {
       try {
         await this.redisSub.quit()
@@ -1202,13 +1665,14 @@ export class MultiTierCacheClient {
     }
     this.redisReady = false
     if (this.pgNotifyClient) {
-      try {
-        await this.pgNotifyClient.query(`UNLISTEN ${NOTIFY_CHANNEL}`)
-      } catch {}
-      try {
-        this.pgNotifyClient.release()
-      } catch {}
+      const notifyClient = this.pgNotifyClient
       this.pgNotifyClient = null
+      try {
+        await notifyClient.query(`UNLISTEN ${NOTIFY_CHANNEL}`)
+      } catch {}
+      try {
+        notifyClient.release()
+      } catch {}
     }
   }
 }

@@ -3,7 +3,7 @@ import type { ApiEndpoint } from '@/types/panel-api-endpoints'
 import type { ApiKeyItem } from '@/types/panel-keys'
 import type { PoolBindingMode, SchedulerPool } from '@/types/panel-pools'
 import type { Vm } from '@/types/panel-vm'
-import { slotDisplayTitle, slotRawEmail } from '@/lib/vm-kind'
+import { slotCodeOf, slotDisplayTitle, slotRawEmail } from '@/lib/vm-kind'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -752,7 +752,7 @@ export function KeyLimitsDialog({
                       </SelectItem>
                       {!isApi && isAdmin ? (
                         <SelectItem value='gemini'>
-                          Gemini · CRAGAnti
+                          Gemini · CRAGGemini
                         </SelectItem>
                       ) : null}
                     </SelectContent>
@@ -823,15 +823,25 @@ export function KeyLimitsDialog({
                                   }))
                                 }}
                               />
-                              <span
-                                className='truncate'
-                                title={slotRawEmail(vm) || undefined}
-                              >
-                                {slotDisplayTitle(vm)}
-                              </span>
-                              <span className='font-mono text-xs text-muted-foreground'>
-                                {vm.id}
-                              </span>
+                              {(() => {
+                                const title = slotDisplayTitle(vm)
+                                const codeLabel = slotCodeOf(vm) || vm.id
+                                return (
+                                  <>
+                                    <span
+                                      className='truncate'
+                                      title={slotRawEmail(vm) || undefined}
+                                    >
+                                      {title}
+                                    </span>
+                                    {codeLabel && codeLabel !== title ? (
+                                      <span className='font-mono text-xs text-muted-foreground'>
+                                        {codeLabel}
+                                      </span>
+                                    ) : null}
+                                  </>
+                                )
+                              })()}
                             </label>
                           ))
                         )}

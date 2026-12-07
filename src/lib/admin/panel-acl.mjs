@@ -186,10 +186,22 @@ export function authorizePanelRoute(method, path, role) {
   }
 
   // Kernel cache, license inventory and installation are operator-only, like /wrap-cli.
+  if (p === '/api/panel/artifacts' || p.startsWith('/api/panel/artifacts/')) {
+    return { ok: false, role: r, code: 'forbidden', message: '只有管理员可以管理制品下载' }
+  }
   if (p === '/api/panel/kernels' || p.startsWith('/api/panel/kernels/')) {
     return { ok: false, role: r, code: 'forbidden', message: '只有管理员可以管理内核' }
   }
+  // Problem-request evidence holds full request bodies; operator-only.
+  if (p === '/api/panel/evidence' || p.startsWith('/api/panel/evidence/')) {
+    return { ok: false, role: r, code: 'forbidden', message: '只有管理员可以查看问题请求证据' }
+  }
   if (p === '/api/panel/test-schedule/default' && m === 'PUT') {
+    return { ok: false, role: r, code: 'forbidden', message: '当前权限无法执行此操作' }
+  }
+  // Gemini `/usage` probe status, batch trigger, and per-environment probe are admin-only
+  // (mirrors `/api/panel/usage-probe` and `/api/panel/gemini/environments/*`).
+  if (p === '/api/panel/gemini/usage-probe' || /^\/api\/panel\/gemini\/environments\/[^/]+\/usage$/.test(p)) {
     return { ok: false, role: r, code: 'forbidden', message: '当前权限无法执行此操作' }
   }
 
@@ -201,6 +213,8 @@ export function authorizePanelRoute(method, path, role) {
     (p === '/api/panel/dashboard' ||
       p === '/api/panel/usage' ||
       p === '/api/panel/vms' ||
+      p === '/api/panel/credentials/lifecycles' ||
+      p === '/api/panel/credentials/lifecycles/events' ||
       p === '/api/panel/pool/stream' ||
       p === '/api/panel/cluster/nodes' ||
       p === '/api/panel/cluster/local' ||

@@ -7,7 +7,7 @@ import {
   usageProbeBackoffRemainingMs,
 } from './crs-usage-probe.mjs'
 import { getUsageCache } from './usage-cache.mjs'
-import { getVm, isCodexVm, vmHasClaudeCredential } from '../vm/vm-registry.mjs'
+import { getVm, isCodexVm, persistVmSubscriptionProfile, vmHasClaudeCredential } from '../vm/vm-registry.mjs'
 
 import { normalizeOwnerId, vmOwnerId } from '../admin/resource-owner.mjs'
 import { readConfirmedClaudeReset } from './claude-reset-credits.mjs'
@@ -85,6 +85,7 @@ export function createActiveUsageQuery({ probe = probeVmUsage, now = () => Date.
       const current = tenant || reset || poolScheduler ? getVm(projectRoot, vm.id) : vm
       if (tenant && !canRefresh(current)) return failure(404, 'vm_not_found', '槽位不存在')
       if (!matchesAccount(current)) return failure(409, 'usage_account_changed', '槽位账号已变更，请重新查询额度')
+      persistVmSubscriptionProfile(projectRoot, vm.id, result.subscription_profile)
       if (isOfficialUsageRateLimited(result)) {
         await accountQuota.ingestOAuthUsage(accountId, result, {
           startedAt: probeStartedAt,

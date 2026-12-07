@@ -77,6 +77,8 @@ const PANEL_ROUTE_SAMPLES = [
   ['POST', '/api/panel/vms/vm-01/deactivate'],
   ['POST', '/api/panel/vms/vm-01/reset'],
   ['POST', '/api/panel/vms/vm-01/reset-fingerprint'],
+  ['POST', '/api/panel/vms/vm-01/fingerprint/reset'],
+  ['POST', '/api/panel/vms/vm-01/migrate-host'],
   ['POST', '/api/panel/vms/vm-01/allocate-proxy'],
   ['POST', '/api/panel/vms/create'],
   ['GET', '/api/panel/vms/create-options'],
@@ -135,6 +137,7 @@ const PANEL_ROUTE_SAMPLES = [
   ['POST', '/api/panel/api-endpoints/e1/keys'],
   ['DELETE', '/api/panel/api-endpoints/e1/keys/k1'],
   ['POST', '/api/panel/anthropic/messages'],
+  ['POST', '/api/panel/anthropic/brand-sanitizer/preview'],
   ['POST', '/api/panel/api/messages'],
   ['GET', '/api/panel/proxies'],
   ['POST', '/api/panel/proxies/import'],
@@ -142,6 +145,7 @@ const PANEL_ROUTE_SAMPLES = [
   ['POST', '/api/panel/proxies/geo'],
   ['PUT', '/api/panel/proxies/config'],
   ['POST', '/api/panel/proxies/p1/probe'],
+  ['POST', '/api/panel/proxies/p1/anthropic-probe'],
   ['POST', '/api/panel/proxies/p1/geo'],
   ['POST', '/api/panel/proxies/p1/enable'],
   ['POST', '/api/panel/proxies/p1/disable'],
@@ -149,6 +153,7 @@ const PANEL_ROUTE_SAMPLES = [
   ['POST', '/api/panel/proxies/p1/unbind'],
   ['POST', '/api/panel/model-policy/sync-codex'],
   ['GET', '/api/panel/users'],
+  ['GET', '/api/panel/users/vms'],
   ['POST', '/api/panel/users'],
   ['PATCH', '/api/panel/users/u1'],
   ['DELETE', '/api/panel/users/u1'],
@@ -184,7 +189,7 @@ test('settings save imports public routing notify helpers', () => {
   const routes = fs.readFileSync(path.join(root, 'src/lib/admin/panel-routes.mjs'), 'utf8')
   assert.match(
     routes,
-    /import\s*\{[^}]*publicNotifyConfig[^}]*publicRoutingNotify[^}]*\}\s*from\s*['"]\.\/notify\.mjs['"]/,
+    /import\s*\{[^}]*publicNotifyConfig[^}]*publicRoutingConfig[^}]*\}\s*from\s*['"]\.\/notify\.mjs['"]/,
   )
 })
 

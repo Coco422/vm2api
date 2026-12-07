@@ -5,17 +5,20 @@ import {
   assistantStopReason,
   assistantVisibleOutput,
   classify503Subcategory,
+  extractCragLicenseCode,
   isCompleteAssistantMessage,
   isClientCancelledResult,
   isIncompleteAssistantMessage,
   isThirdPartyClientMessage,
-  isUnanswerablePromptMessage,
+  isUsagePolicyErrorMessage,
   isWrapConnectionError,
   ErrorCode,
 } from '../core/errors.mjs'
 import { isContentPolicyErrorCode } from '../core/refusal-guard.mjs'
 import { isPlanLimitMessage, parseLimitResetFromMessage, parseResetMs } from './quota-window.mjs'
-import { attachFailureDecision } from './unit-decision.mjs'
+import { attachFailureDecision, isGrantRevokedText } from './unit-decision.mjs'
+
+export const BARE_429_COOLDOWN_MS = 8_000
 
 const ENTITLEMENT_PATTERNS = [
   /extra usage required/i,
@@ -72,7 +75,17 @@ const ORGANIZATION_DISABLED_PATTERNS = [
   /organization has been disabled/i,
   /oauth authentication is currently not allowed/i,
   /organization.*(?:blocked|banned|disabled)/i,
+  /account_deactivated/i,
+  /workspace_deactivated/i,
 ]
+
+// Anthropic withholds replies until the account holder passes verification.
+const ACCOUNT_VERIFICATION_PATTERNS = [/portal\.anthropic\.com\/verify/i, /anthropic verification portal/i]
+
+export function isAccountVerificationText(text) {
+  const blob = String(text || '')
+  return ACCOUNT_VERIFICATION_PATTERNS.some((pattern) => pattern.test(blob))
+}
 
 // Static Pydantic / request-schema validation 400s fail the same way on every
 // healthy slot and must not open the unit circuit breaker.
@@ -247,7 +260,23 @@ function cacheRefusal(reason) {
 }
 
 function refusalCodes(result, code, workerCode) {
-  return [code, workerCode, result?.body?.error?.upstream_code, result?.code, result?.error_code]
+  return [
+    code,
+    workerCode,
+    result?.body?.error?.type,
+    result?.body?.error?.upstream_code,
+    result?.providerResult?.error?.code,
+    result?.providerResult?.error?.type,
+    result?.code,
+    result?.error_code,
+  ]
+}
+
+const PROXY_EDGE_403_RE = /<html|<!doctype|cloudflare|cf-ray|just a moment|proxy/i
+
+/** True when a 403 payload looks like an HTML, Cloudflare, or proxy-edge block. */
+export function isProxyEdge403Text(text) {
+  return PROXY_EDGE_403_RE.test(String(text || ''))
 }
 
 /**
@@ -262,9 +291,8 @@ export function isUnconfirmedAuthFailure(result = {}) {
   const hay = `${code} ${message} ${workerCode}`
   const authish =
     Number(result.status) === 401 ||
-    /token has been revoked|token_revoked|invalidated oauth token|oauth_revoked|invalid_grant|authentication_error|needs_refresh|credential needs refresh|no credential|credential_required/i.test(
-      hay,
-    )
+    isGrantRevokedText(hay) ||
+    /authentication_error|needs_refresh|credential needs refresh|no credential|credential_required/i.test(hay)
   if (!authish) return false
   if (result.terminalState === 'incomplete' || /upstream_stream_incomplete/i.test(hay)) return true
   if (/"request_id"\s*:\s*null/.test(message)) return true
@@ -386,8 +414,6 @@ export function clampOauth401CooldownMs(ms) {
 // OpenAI/codex revocations come as `error.code = "token_revoked"` with the message
 // "Encountered invalidated oauth token for user" — same grant death as Anthropic's
 // "token has been revoked", just spelled differently.
-const GRANT_DEAD = /token has been revoked|token_revoked|invalidated oauth token|oauth_revoked|invalid_grant/i
-
 function classifyOAuth401(hasRefresh, hay) {
   if (hasRefresh === false) {
     return {
@@ -398,7 +424,7 @@ function classifyOAuth401(hasRefresh, hay) {
       retrySameAccount: false,
     }
   }
-  if (GRANT_DEAD.test(String(hay || ''))) {
+  if (isGrantRevokedText(hay)) {
     return {
       scope: 'account',
       action: 'continue-and-cooldown',
@@ -451,6 +477,10 @@ function classifyUpstreamResultRaw(
       cooldownUntil: null,
       retrySameAccount: false,
     }
+  }
+  // A refusal marker takes precedence over repair hints and account-error text.
+  if (refusalCodes(result, bodyCode(result.body), resultErrorCode(result)).some((code) => code === 'refusal_guard')) {
+    return cacheRefusal('content_policy_refusal')
   }
   if (result.cragPolicyBlock === true && !result.committed) {
     if (result.cragCacheControlBlocked === true && !repaired && !disableRequestRepair) {
@@ -523,6 +553,7 @@ function classifyUpstreamResultRaw(
   const message = bodyMessage(result.body)
   const code = bodyCode(result.body)
   const workerCode = resultErrorCode(result)
+  const licenseCode = extractCragLicenseCode(result.body)
   const reset = resetFromHeaders(result.headers, now)
 
   const hay = `${code} ${message} ${workerCode}`
@@ -536,6 +567,33 @@ function classifyUpstreamResultRaw(
   ) {
     return continueWithoutCooldown({ scope: 'worker', reason: code, retrySameAccount: false })
   }
+  // After one resync+backoff retry on a single slot still answers license_invalid before commit,
+  // try another healthy slot without cooling down the account; a second slot stops immediately.
+  if (licenseCode === 'license_invalid' && result.license_retried === true && !result.committed) {
+    return continueWithoutCooldown({ scope: 'worker', reason: 'license_invalid', retrySameAccount: false })
+  }
+  // CRAG V5.1 locks one process to its initial account_uuid and returns 409
+  // principal_identity_drift if credentials.json switched accounts without a
+  // kernel restart. That is a local slot state error (never reached upstream),
+  // not a caller 4xx: fail over immediately via node-scoped circuit without
+  // account-wide cooldown (multiple slots may share the same account_uuid).
+  if (
+    status === 409 &&
+    !result.committed &&
+    (code === 'principal_identity_drift' ||
+      workerCode === 'principal_identity_drift' ||
+      result?.body?.error?.type === 'principal_identity_drift' ||
+      /drifted from locked principal/i.test(message))
+  ) {
+    return {
+      scope: 'worker',
+      action: 'continue',
+      reason: 'principal_identity_drift',
+      cooldownUntil: null,
+      retrySameAccount: false,
+      circuit: true,
+    }
+  }
   if (/Claude native launch failed/i.test(message)) {
     return {
       scope: 'worker',
@@ -548,6 +606,7 @@ function classifyUpstreamResultRaw(
     }
   }
   if (
+    licenseCode ||
     [code, workerCode].some((value) =>
       /^license_(required|expired|not_yet_valid|invalid|binding_mismatch|unconfigured|crag_host_over_quota|crag_host_usage_unverified)$/.test(
         value,
@@ -557,7 +616,7 @@ function classifyUpstreamResultRaw(
     return {
       scope: 'request',
       action: 'stop',
-      reason: code || workerCode,
+      reason: licenseCode || code || workerCode,
       cooldownUntil: null,
       retrySameAccount: false,
     }
@@ -577,7 +636,7 @@ function classifyUpstreamResultRaw(
   // Claude Code wraps an AUP refusal as "API Error" and the kernel often
   // surfaces it as HTTP 400. That is the prompt, not a repairable request
   // and not an account failure: stop, do not hop again, cache forever.
-  if (isUnanswerablePromptMessage(message) || isUnanswerablePromptMessage(hay)) {
+  if (isUsagePolicyErrorMessage(message) || isUsagePolicyErrorMessage(hay)) {
     return cacheRefusal('usage_policy_refusal')
   }
   if (refusalCodes(result, code, workerCode).some(isContentPolicyErrorCode)) {
@@ -598,12 +657,22 @@ function classifyUpstreamResultRaw(
       detail: { status, message: message.slice(0, 500) },
     }
   }
-  if (
-    /token has been revoked|token_revoked|invalidated oauth token|oauth_revoked|invalid_grant|authentication_error/i.test(
-      hay,
-    ) ||
-    status === 401
-  ) {
+  // Only the account holder can lift this, so a timed cooldown just re-burns the
+  // slot. Recoverable, so the reason must not contain `verification_required`:
+  // classifyErrorClass maps that to permanent_ban.
+  if (status === 403 && isAccountVerificationText(message)) {
+    return {
+      scope: 'account',
+      action: result.committed ? 'stop' : 'continue',
+      reason: 'account_verification',
+      cooldownUntil: null,
+      retrySameAccount: false,
+      pauseSchedule: true,
+      circuit: true,
+      detail: { status, message: message.slice(0, 500) },
+    }
+  }
+  if (isGrantRevokedText(hay) || /authentication_error/i.test(hay) || status === 401) {
     if (isUnconfirmedAuthFailure(result)) {
       return {
         scope: 'account',
@@ -636,8 +705,8 @@ function classifyUpstreamResultRaw(
     }
   }
   // Plan limit arrives as 429, as a kernel 502 provider_error, or (pre-restore)
-  // as 200 + SSE error. The text decides, not the status.
-  if (isPlanLimitMessage(message)) {
+  // as 200 + SSE error. Never let an upstream HTTP 400 body trigger failover.
+  if (status !== 400 && isPlanLimitMessage(message)) {
     return {
       scope: 'account',
       action: 'continue-and-cooldown',
@@ -794,7 +863,7 @@ function classifyUpstreamResultRaw(
   }
   if (status === 401) return classifyOAuth401(hasRefresh, hay)
   if (status === 403) {
-    if (/<html|cloudflare|proxy/i.test(message)) {
+    if (isProxyEdge403Text(message)) {
       return {
         scope: 'proxy',
         action: 'continue-and-cooldown',
@@ -901,12 +970,13 @@ function classifyUpstreamResultRaw(
     }
     return {
       scope: 'account',
-      action: 'continue',
+      action: 'continue-and-cooldown',
       reason: 'rate_limited_unknown',
-      // Retry-After says when to retry this request, not which models are
-      // exhausted. The usage probe resolves the window without parking
-      // unrelated models on the account.
-      cooldownUntil: null,
+      // Bounded short cooldown stops concurrent requests from hammering a
+      // bare-429 account while never honoring long Retry-After headers or
+      // parking unrelated models for long windows; the usage probe resolves
+      // any deeper quota limit asynchronously.
+      cooldownUntil: now + BARE_429_COOLDOWN_MS,
       retrySameAccount: false,
     }
   }

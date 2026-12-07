@@ -17,6 +17,8 @@
 import {
   CLI_IDENTITY,
   DEFAULT_PERSONA_PRESET,
+  DEFAULT_ZERO_BILLING_FORMAT,
+  DEFAULT_ZERO_BILLING_KEY,
   OFFICIAL_303_PRESET,
   OFFICIAL_IDENTITY_SET,
   canonicalPersonaCompat,
@@ -24,9 +26,13 @@ import {
   isPresetEnvEnabled,
   isPresetGuidanceEnabled,
   isPresetHarnessEnabled,
-  normalizePersonaPreset,
+  isPresetPrimaryEnvEnabled,
+  normalizeZeroBillingFormat,
+  parsePersonaPreset,
   personaPresetFromLegacyMode,
   presetFlagEnabled,
+  resolveZeroBillingConfig,
+  sanitizeZeroBillingKey,
   stripOfficialIdentityBlocks,
 } from './persona-template.mjs'
 import { validTimezone } from '../core/timezone.mjs'
@@ -57,31 +63,12 @@ export function isPromptSpecV1Caps(capabilities, health = null) {
 
 /** Canonicalize any preset string (`official_303` -> `official_full`). */
 export function normalizeUnifiedPreset(value, fallback = DEFAULT_PERSONA_PRESET) {
-  const raw = String(value ?? '')
-    .trim()
-    .toLowerCase()
-  if (!raw || raw === 'inherit' || raw === 'global' || raw === 'default') return fallback
-  if (raw === 'official_full' || raw === 'full' || raw === 'agent_official') return 'official_full'
-  if (
-    raw === 'official' ||
-    raw === 'official_prompt' ||
-    raw === 'prompt' ||
-    raw === 'agent_prompt' ||
-    raw === 'cc_prompt'
-  ) {
-    return 'official'
-  }
-  if (raw === 'zero' || raw === 'zero_inject' || raw === '0' || raw === '0inject' || raw === '0-inject') {
-    return 'zero'
-  }
-  if (raw === 'custom' || raw === 'diy' || raw === 'manual') return 'custom'
-  if (raw === OFFICIAL_303_PRESET || raw === '303' || raw === 'official-303') return 'official_full'
-  return fallback
+  return parsePersonaPreset(value, { fallback, allowCustom: true })
 }
 
 function explicitSlotPreset(slot) {
   if (!slot || typeof slot !== 'object') return null
-  return normalizeUnifiedPreset(slot.persona_preset, null)
+  return parsePersonaPreset(slot.persona_preset, { fallback: null, allowCustom: false })
 }
 
 /**
@@ -132,6 +119,19 @@ export function resolveUnifiedPreset({ routing = {}, slot = null, poolPolicy = n
   return { mode: fromGlobal, preset: fromGlobal, source: 'global', passthrough: false, poolMode: null }
 }
 
+/**
+ * True when the effective system prompt mode is fixed official (`official` or
+ * `official_full`, excluding pool `passthrough` / `zero_inject` / `override` and
+ * `zero` / `custom` presets). In fixed official mode, top-level `system[]` is
+ * strictly locked to 2.1.321 official prompt regardless of `official_cc_passthrough`
+ * or `crag_strict_passthrough`.
+ */
+export function isFixedOfficialMode({ routing = {}, slot = null, poolPolicy = null, modeOverride = null } = {}) {
+  const chosen = resolveUnifiedPreset({ routing, slot, poolPolicy, modeOverride })
+  if (chosen.passthrough) return false
+  return chosen.mode === 'official' || chosen.mode === 'official_full'
+}
+
 function emptyEnvironmentSections() {
   return {
     enabled: false,
@@ -146,7 +146,13 @@ function emptyEnvironmentSections() {
 
 function resolveLocaleValue(slot, identity) {
   const raw = String(
-    slot?.locale || slot?.fingerprint?.locale || identity?.locale || identity?.fingerprint?.locale || '',
+    slot?.locale ||
+      slot?.fingerprint?.locale ||
+      slot?.machine_profile?.locale ||
+      identity?.locale ||
+      identity?.fingerprint?.locale ||
+      identity?.machine_profile?.locale ||
+      '',
   ).trim()
   return raw || null
 }
@@ -155,8 +161,10 @@ function resolveTimezoneValue(slot, identity) {
   for (const candidate of [
     slot?.timezone,
     slot?.fingerprint?.timezone,
+    slot?.machine_profile?.timezone,
     identity?.timezone,
     identity?.fingerprint?.timezone,
+    identity?.machine_profile?.timezone,
   ]) {
     const valid = validTimezone(candidate)
     if (valid) return valid
@@ -194,17 +202,21 @@ export function resolveSystemPromptSpec({
   strictPassthrough = false,
   modeOverride = null,
   relocateCallerSystem = true,
+  callerSystemPolicy = null,
   customBlocks = null,
 } = {}) {
   const compat = canonicalPersonaCompat(routing?.compatibility || {})
   const chosen = resolveUnifiedPreset({ routing, slot, poolPolicy, modeOverride })
+  const fixedOfficial = !chosen.passthrough && (chosen.mode === 'official' || chosen.mode === 'official_full')
 
-  // Pool non-official policies (`zero_inject` / `override` / `append` / `passthrough`) take precedence
-  // over global officialPassthrough / strictPassthrough.
+  // Fixed official modes (`official` / `official_full`) always strip inbound official
+  // boilerplate and replace with fixed 2.1.321, ignoring officialPassthrough / strictPassthrough.
+  // Pool non-official policies (`zero_inject` / `override` / `append` / `passthrough`) also
+  // take precedence over global passthrough switches.
   const effectiveOfficialPassthrough =
-    poolPolicy?.applies && poolPolicy.mode !== 'official' ? false : officialPassthrough === true
+    fixedOfficial || (poolPolicy?.applies && poolPolicy.mode !== 'official') ? false : officialPassthrough === true
   const effectiveStrictPassthrough =
-    poolPolicy?.applies && poolPolicy.mode !== 'official' && poolPolicy.mode !== 'passthrough'
+    fixedOfficial || (poolPolicy?.applies && poolPolicy.mode !== 'official' && poolPolicy.mode !== 'passthrough')
       ? false
       : strictPassthrough === true
 
@@ -231,8 +243,9 @@ export function resolveSystemPromptSpec({
     }
   }
 
-  // Pool override: billing carries prompt_version=CLI_IDENTITY; caller/pool blocks replace system.
+  // Pool override: billing carries configured zero-injection field; caller/pool blocks replace system.
   if (chosen.poolMode === 'override') {
+    const zeroBilling = resolveZeroBillingConfig(compat)
     const clientPolicy = String(poolPolicy?.clientSystemPolicy || 'prepend_pool')
       .trim()
       .toLowerCase()
@@ -241,9 +254,11 @@ export function resolveSystemPromptSpec({
       version: PROMPT_SPEC_VERSION,
       mode: 'zero',
       identity: {
-        text: CLI_IDENTITY,
+        text: zeroBilling.value,
         in_system: false,
         in_billing: true,
+        billing_key: zeroBilling.key,
+        billing_format: zeroBilling.format,
       },
       sections: {
         core_prompt: false,
@@ -268,15 +283,18 @@ export function resolveSystemPromptSpec({
 
   // Mode 3 (`zero` / pool `zero_inject`):
   // Strip all official system prompts (including all 3 identity strings) from system[],
-  // put CLI_IDENTITY into billing prompt_version, zero sections, preserve caller business system verbatim.
+  // put configured zero-injection field into billing, zero sections, preserve caller business system verbatim.
   if (chosen.mode === 'zero') {
+    const zeroBilling = resolveZeroBillingConfig(compat)
     return {
       version: PROMPT_SPEC_VERSION,
       mode: 'zero',
       identity: {
-        text: CLI_IDENTITY,
+        text: zeroBilling.value,
         in_system: false,
         in_billing: true,
+        billing_key: zeroBilling.key,
+        billing_format: zeroBilling.format,
       },
       sections: {
         core_prompt: false,
@@ -322,10 +340,13 @@ export function resolveSystemPromptSpec({
   const corePrompt = isPresetHarnessEnabled(compat, mode)
   const behaviorGuidance = isPresetGuidanceEnabled(compat, mode)
   const envEnabled = isPresetEnvEnabled(compat, mode)
+  const primaryEnvEnabled = envEnabled && isPresetPrimaryEnvEnabled(compat, mode)
   const envInstructions = envEnabled && presetFlagEnabled(compat, 'persona_env_instructions_presets', mode)
   const envTimezone = envEnabled && presetFlagEnabled(compat, 'persona_timezone_presets', mode)
   const envLocale = envEnabled && presetFlagEnabled(compat, 'persona_locale_presets', mode)
   const envModelExtra = envEnabled && presetFlagEnabled(compat, 'model_env_extra_presets', mode)
+  const effectiveEnvEnabled =
+    envEnabled && (primaryEnvEnabled || envInstructions || envTimezone || envLocale || envModelExtra)
   const tzValue = envTimezone ? resolveTimezoneValue(slot, identity) : null
   const localeValue = envLocale ? resolveLocaleValue(slot, identity) : null
 
@@ -354,7 +375,7 @@ export function resolveSystemPromptSpec({
       core_prompt: corePrompt,
       behavior_guidance: behaviorGuidance,
       environment: {
-        enabled: envEnabled,
+        enabled: effectiveEnvEnabled,
         instructions: envInstructions,
         timezone: envTimezone,
         locale: envLocale,
@@ -364,7 +385,14 @@ export function resolveSystemPromptSpec({
       },
     },
     caller_system: {
-      policy: relocateCallerSystem ? 'relocate_user' : 'preserve',
+      policy:
+        callerSystemPolicy && CALLER_SYSTEM_POLICIES.includes(callerSystemPolicy)
+          ? callerSystemPolicy
+          : relocateCallerSystem
+            ? 'relocate_user'
+            : chosen.poolMode === 'append'
+              ? 'preserve'
+              : 'replace',
       strip_official_identity: true,
     },
     custom_blocks: resolvedCustomBlocks,
@@ -395,6 +423,9 @@ export function sanitizePromptSpec(raw) {
   const rawId = isPlainObject(raw.identity) ? raw.identity : {}
   const cleanedIdText = cleanShortString(rawId.text, 512) || CLI_IDENTITY
   const idText = mode !== 'custom' && isOfficialIdentityText(cleanedIdText) ? CLI_IDENTITY : cleanedIdText
+  const inBilling = rawId.in_billing === true
+  const billingKey = sanitizeZeroBillingKey(rawId.billing_key)
+  const billingFormat = normalizeZeroBillingFormat(rawId.billing_format)
   const rawSections = isPlainObject(raw.sections) ? raw.sections : {}
   const rawEnv = isPlainObject(rawSections.environment) ? rawSections.environment : {}
   const envEnabled = rawEnv.enabled === true
@@ -421,7 +452,7 @@ export function sanitizePromptSpec(raw) {
           if (entry.cache_control.ttl === '5m' || entry.cache_control.ttl === '1h') {
             cc.ttl = entry.cache_control.ttl
           }
-          if (entry.cache_control.scope === 'global' || entry.cache_control.scope === 'org') {
+          if (entry.cache_control.scope === 'org' || (entry.cache_control.scope === 'global' && cc.ttl === '1h')) {
             cc.scope = entry.cache_control.scope
           }
         }
@@ -441,7 +472,13 @@ export function sanitizePromptSpec(raw) {
     identity: {
       text: idText,
       in_system: rawId.in_system === true,
-      in_billing: rawId.in_billing === true,
+      in_billing: inBilling,
+      ...(billingKey ? { billing_key: billingKey } : inBilling ? { billing_key: DEFAULT_ZERO_BILLING_KEY } : {}),
+      ...(billingFormat
+        ? { billing_format: billingFormat }
+        : inBilling
+          ? { billing_format: DEFAULT_ZERO_BILLING_FORMAT }
+          : {}),
     },
     sections: {
       core_prompt: rawSections.core_prompt === true,

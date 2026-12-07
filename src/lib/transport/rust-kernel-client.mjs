@@ -9,6 +9,7 @@ import path from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import {
   callGoWorker,
+  callWorkerGet,
   callWorkerPost,
   credentialSummary,
   streamGoWorker,
@@ -169,6 +170,90 @@ export function triggerRustKernelCredentialsSync(vm, slotDir, options = {}) {
     if (!socketPath || !fs.existsSync(socketPath)) return null
   }
   const run = typeof options.notify === 'function' ? options.notify : notifyRustKernelCredentialsSync
+  return Promise.resolve()
+    .then(() => run(exec, options))
+    .catch(() => ({ ok: false, swallowed: true, via: 'rust-kernel' }))
+}
+
+/**
+ * Capability-gated slot/session reset signal (`POST /internal/v1/slot/reset`).
+ * Sent only when the target CRAG v2 kernel advertises `slot_machine_profile_v1`
+ * (or when a test provides an explicit `post` transport / `checkCapability: false`).
+ */
+export async function notifyRustKernelSlotReset(
+  exec,
+  {
+    sessionId = null,
+    wipeDisk = true,
+    timeoutMs = 3000,
+    checkCapability = true,
+    health = null,
+    checkSocketExists = true,
+    signal,
+    post = null,
+  } = {},
+) {
+  const paths = rustKernelPaths(exec)
+  if (!post) {
+    if (!paths.socketPath) return { ok: false, skipped: true, reason: 'socket_missing', via: 'rust-kernel' }
+    if (checkSocketExists && !fs.existsSync(paths.socketPath)) {
+      return { ok: false, skipped: true, reason: 'socket_missing', via: 'rust-kernel' }
+    }
+  }
+  try {
+    if (checkCapability && !post) {
+      const liveHealth = health || (await rustKernelHealth(exec, { timeoutMs: Math.min(timeoutMs, 1500), signal }))
+      const caps = liveHealth?.capabilities
+      const hasSlotResetCap =
+        liveHealth?.crag_slot_reset_v1 === true || (Array.isArray(caps) && caps.includes('slot_machine_profile_v1'))
+      if (!hasSlotResetCap) {
+        return { ok: false, skipped: true, reason: 'capability_missing', via: 'rust-kernel' }
+      }
+    }
+    const send =
+      typeof post === 'function'
+        ? post
+        : (targetExec, requestPath, body, opts) =>
+            callWorkerPost(withRustKernelExec(targetExec), requestPath, body, opts)
+    const cleanSession = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : null
+    const payload = {
+      ...(cleanSession ? { session_id: cleanSession } : {}),
+      wipe_disk: wipeDisk !== false,
+    }
+    const result = await send(exec, '/internal/v1/slot/reset', payload, {
+      timeoutMs,
+      signal,
+      requireInternalToken: true,
+    })
+    return {
+      ok: result?.ok === true,
+      status: Number(result?.status) || 0,
+      body: result?.body ?? null,
+      via: 'rust-kernel',
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      status: 0,
+      error: String(error?.message || error),
+      via: 'rust-kernel',
+    }
+  }
+}
+
+export function triggerRustKernelSlotReset(vm, slotDir, options = {}) {
+  if (!vm || isCodexVm(vm)) return null
+  if (!slotDir && !vm?.runtime?.kernel_socket && !vm?.runtime?.worker_run_dir) return null
+  const exec = {
+    vmId: vm.id,
+    vm,
+    homeDir: slotDir ? path.join(slotDir, 'cli-home') : '',
+  }
+  if (typeof options.notify !== 'function' && typeof options.post !== 'function') {
+    const { socketPath } = rustKernelPaths(exec)
+    if (!socketPath || !fs.existsSync(socketPath)) return null
+  }
+  const run = typeof options.notify === 'function' ? options.notify : notifyRustKernelSlotReset
   return Promise.resolve()
     .then(() => run(exec, options))
     .catch(() => ({ ok: false, swallowed: true, via: 'rust-kernel' }))
@@ -538,6 +623,7 @@ export async function dispatchRustAgentSession(opts = {}) {
           let bytes = 0
           res.on('data', (chunk) => {
             if (settled) return
+            armTimer()
             const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
             bytes += buf.length
             if (bytes > AGENT_SESSION_MAX_RESPONSE_BYTES) {
@@ -597,6 +683,11 @@ export async function dispatchRustAgentSession(opts = {}) {
                 },
               },
             })
+          })
+          res.once('close', () => {
+            if (settled || res.complete) return
+            if (signal?.aborted) return onAbort()
+            finish(incomplete())
           })
           return
         }
@@ -702,6 +793,11 @@ export async function dispatchRustAgentSession(opts = {}) {
             },
           })
         })
+        res.once('close', () => {
+          if (settled || res.complete) return
+          if (signal?.aborted) return onAbort()
+          finish(incomplete())
+        })
       },
     )
 
@@ -738,6 +834,28 @@ export function supportsCragTelemetryUpload(health) {
   return supportsCragTelemetryApply(health) && health.crag_telemetry_upload_v1 === true
 }
 
+export function supportsCragTelemetryLog(health) {
+  return supportsCragTelemetryApply(health) && health.crag_telemetry_log_v1 === true
+}
+
+export function supportsCragTelemetryAudit(health) {
+  return supportsCragTelemetryUpload(health) && health.crag_telemetry_audit_v1 === true
+}
+
+export async function readCragTelemetryAudit(exec, timeoutMs = 2500) {
+  const result = await callWorkerPost(
+    withRustKernelExec(exec),
+    '/internal/v1/telemetry/audit',
+    {},
+    {
+      timeoutMs,
+      requireInternalToken: true,
+    },
+  )
+  if (!result.ok || !Array.isArray(result.body?.rows)) throw new Error('telemetry_audit_unavailable')
+  return result.body.rows.map((row) => JSON.stringify(row)).join('\n')
+}
+
 function sanitizeTelemetryIso(value) {
   return typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : null
 }
@@ -746,10 +864,89 @@ function sanitizeTelemetryError(value) {
   return typeof value === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(value) ? value : null
 }
 
+function sanitizeTelemetryCount(value) {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null
+}
+
+function sanitizeTelemetrySource(value) {
+  return typeof value === 'string' && /^[a-z][a-z0-9_-]{0,31}$/.test(value) ? value : null
+}
+
+export function sanitizeCragTelemetryStatus(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  if (typeof raw.enabled !== 'boolean' || typeof raw.upload_confirmed !== 'boolean') return null
+  return {
+    enabled: raw.enabled,
+    opted_out: raw.opted_out === true,
+    upload_confirmed: raw.upload_confirmed,
+    last_upload_at: sanitizeTelemetryIso(raw.last_upload_at),
+    last_attempt_at: sanitizeTelemetryIso(raw.last_attempt_at),
+    last_error: sanitizeTelemetryError(raw.last_error),
+    audit_write_error: sanitizeTelemetryError(raw.audit_write_error),
+    pending_events: sanitizeTelemetryCount(raw.pending_events) ?? 0,
+    sent_events_total: sanitizeTelemetryCount(raw.sent_events_total) ?? 0,
+    failed_batches_total: sanitizeTelemetryCount(raw.failed_batches_total) ?? 0,
+  }
+}
+
+export function sanitizeCragTelemetryLogEntries(rawEntries) {
+  if (!Array.isArray(rawEntries)) return []
+  return rawEntries.slice(-40).flatMap((record) => {
+    if (!record || typeof record !== 'object' || Array.isArray(record)) return []
+    const at = sanitizeTelemetryIso(record.at)
+    if (!at || typeof record.ok !== 'boolean') return []
+    const events = sanitizeTelemetryCount(record.events)
+    if (events === null) return []
+    const error = sanitizeTelemetryError(record.error)
+    const source = sanitizeTelemetrySource(record.source)
+    return [
+      JSON.stringify({
+        at,
+        ok: record.ok,
+        events,
+        error,
+        ...(source ? { source } : {}),
+      }),
+    ]
+  })
+}
+
+export async function fetchCragTelemetryLog(exec, timeoutMs = 4000) {
+  const { status, body, transportError } = await callWorkerGet(withRustKernelExec(exec), '/internal/v1/telemetry/log', {
+    timeoutMs,
+    requireInternalToken: true,
+    maxResponseBytes: 65536,
+  })
+  if (status === 404 || status === 405 || transportError === true || status === 0) {
+    return {
+      ok: false,
+      unsupported: true,
+      status,
+      ...(transportError ? { transportError: true } : {}),
+    }
+  }
+  if (status !== 200 || !body || typeof body !== 'object' || Array.isArray(body) || body.ok !== true) {
+    return {
+      ok: false,
+      unsupported: false,
+      status,
+      error: sanitizeTelemetryError(body?.error?.code || body?.error?.type) || 'telemetry_log_unavailable',
+    }
+  }
+  const entries = sanitizeCragTelemetryLogEntries(body.entries)
+  const telemetryStatus = sanitizeCragTelemetryStatus(body.status)
+  return {
+    ok: true,
+    entries,
+    status: telemetryStatus,
+  }
+}
+
 const CRAG_TELEMETRY_ERRORS = {
   telemetry_policy_not_published: 'CRAG 未读到已发布的槽内设置',
   telemetry_native_settings_blocked: 'Claude Code 槽内设置或 OS 特征阻止开启遥测',
   telemetry_restart_required: '槽内设置已发布；需排空并重启 CRAG 内核',
+  telemetry_audit_unavailable: 'CRAG 无法清理遥测上传回执',
 }
 
 function cleanUpstreamTelemetryField(value, maxLen) {
@@ -769,11 +966,11 @@ function formatTelemetryErrorMessage(summary, reason, upstreamMessage) {
 
 const CRAG_TELEMETRY_SCOPES = new Set(['native_claude_launch', 'headless_bridge'])
 
-export async function verifyCragTelemetryPolicy(exec, enabled, timeoutMs) {
+export async function verifyCragTelemetryPolicy(exec, enabled, timeoutMs, auditRetentionDays) {
   const { status, body } = await callWorkerPost(
     withRustKernelExec(exec),
     '/internal/v1/telemetry/apply',
-    { enabled },
+    { enabled, ...(auditRetentionDays === undefined ? {} : { audit_retention_days: auditRetentionDays }) },
     { timeoutMs, requireInternalToken: true },
   )
   if (
@@ -781,12 +978,14 @@ export async function verifyCragTelemetryPolicy(exec, enabled, timeoutMs) {
     body?.ok === true &&
     body.applied === true &&
     body.enabled === enabled &&
+    (auditRetentionDays === undefined || body.audit_retention_days === auditRetentionDays) &&
     CRAG_TELEMETRY_SCOPES.has(body.scope) &&
     typeof body.upload_confirmed === 'boolean'
   ) {
     const uploadConfirmed = enabled ? body.upload_confirmed === true : false
     const lastUploadAt = sanitizeTelemetryIso(body.last_upload_at)
     const lastError = enabled ? sanitizeTelemetryError(body.last_error) : null
+    const auditWriteError = sanitizeTelemetryError(body.audit_write_error)
     return {
       ok: true,
       applied: true,
@@ -794,8 +993,10 @@ export async function verifyCragTelemetryPolicy(exec, enabled, timeoutMs) {
       enabled,
       scope: body.scope,
       upload_confirmed: uploadConfirmed,
+      ...(auditRetentionDays === undefined ? {} : { audit_retention_days: auditRetentionDays }),
       ...(lastUploadAt ? { last_upload_at: lastUploadAt } : {}),
       ...(lastError ? { last_error: lastError } : {}),
+      ...(auditWriteError ? { audit_write_error: auditWriteError } : {}),
     }
   }
   const code = body?.error?.type
@@ -952,6 +1153,7 @@ export function toPublicKernelHealth(health, engine) {
         health?.worker_version != null ||
         health?.version != null
   const reachable = engine === 'rust' ? rustKernelReachable(health) : processUp
+  const cragTelemetry = cragV2KernelActive({ health }) ? sanitizeCragTelemetryStatus(health?.telemetry) : null
   return {
     reachable,
     process_up: processUp,
@@ -969,6 +1171,7 @@ export function toPublicKernelHealth(health, engine) {
     vm_telemetry: health?.vm_telemetry === true,
     telemetry_ready: health?.telemetry_ready === true,
     telemetry: toPublicTelemetryState(health?.telemetry),
+    ...(cragTelemetry ? { crag_telemetry: cragTelemetry } : {}),
     error_code: reachable ? null : health?.code || `${engine}_worker_unavailable`,
   }
 }

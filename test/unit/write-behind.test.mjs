@@ -4,7 +4,10 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
+import { createPgLogWriter } from '../../src/lib/db/pg/pg-log-writer.mjs'
+import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
+import { retainFailedPgUsage, pendingAccountingWrites, flushAccounting } from '../../src/company/accounting-barrier.mjs'
 import {
   configureWriteBehind,
   resetWriteBehindStats,
@@ -16,9 +19,9 @@ import {
   writeBehindArmed,
 } from '../../src/lib/db/write-behind.mjs'
 
-test('finish returns before the usage row is written, and flush commits it', () => {
+test('finish returns before the usage row is written, and flush commits it', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-write-behind-'))
-  const db = createDatabase({ dataDir: dir })
+  const { db, close } = await openTestDatabase({ prefix: 'wb_finish' })
   const store = new RequestLogStore({ dataDir: dir, db, mode: 'normal' })
   armWriteBehind(db)
   try {
@@ -33,7 +36,7 @@ test('finish returns before the usage row is written, and flush commits it', () 
   } finally {
     armWriteBehind(null)
     flushWrites()
-    db.close()
+    await close()
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
@@ -42,7 +45,7 @@ for (const phase of ['BEGIN IMMEDIATE', 'statement', 'COMMIT']) {
   test(`${phase} failure keeps an atomic batch and replays each ledger row once`, async () => {
     const { enqueueWrite } = await import('../../src/lib/db/write-behind.mjs')
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-write-behind-fault-'))
-    const db = createDatabase({ dataDir: dir })
+    const { db, close } = await openTestDatabase({ prefix: 'wb_company' })
     db.exec('CREATE TABLE fault_ledger (id TEXT PRIMARY KEY, amount INTEGER)')
     let fail = true
     armWriteBehind({
@@ -74,15 +77,15 @@ for (const phase of ['BEGIN IMMEDIATE', 'statement', 'COMMIT']) {
       fail = false
       flushWrites()
       armWriteBehind(null)
-      db.close()
+      await close()
       fs.rmSync(dir, { recursive: true, force: true })
     }
   })
 }
 
-test('a failed summary insert is retained; retry preserves completion-time ownership', () => {
+test('a failed summary insert is retained; retry preserves completion-time ownership', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-write-behind-summary-'))
-  const db = createDatabase({ dataDir: dir })
+  const { db, close } = await openTestDatabase({ prefix: 'wb_company' })
   const store = new RequestLogStore({ dataDir: dir, db, mode: 'normal' })
   armWriteBehind(db)
   const insert = store.repo.insertSummaryIfAbsent.bind(store.repo)
@@ -106,7 +109,7 @@ test('a failed summary insert is retained; retry preserves completion-time owner
     fail = false
     flushWrites()
     armWriteBehind(null)
-    db.close()
+    await close()
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
@@ -144,9 +147,9 @@ test('graceful shutdown waits for queued ledger recovery before reporting comple
   assert.deepEqual(exits, [0])
 })
 
-test('write-behind enforces bounded maxQueueSize by draining a batch synchronously on overflow without data loss', () => {
+test('write-behind enforces bounded maxQueueSize by draining a batch synchronously on overflow without data loss', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-write-behind-cap-'))
-  const db = createDatabase({ dataDir: dir })
+  const { db, close } = await openTestDatabase({ prefix: 'wb_company' })
   resetWriteBehindStats()
   armWriteBehind(db, { maxQueueSize: 5, batchSize: 3 })
   try {
@@ -178,7 +181,117 @@ test('write-behind enforces bounded maxQueueSize by draining a batch synchronous
     configureWriteBehind({ maxQueueSize: 10_000, batchSize: 32 })
     armWriteBehind(null)
     flushWrites()
-    db.close()
-    fs.rmSync(dir, { recursive: true, force: true })
+    await close()
+  }
+})
+
+test('failed callbacks retain the complete batch and unarmed writes fail closed', async () => {
+  const { db, close } = await openTestDatabase({ prefix: 'wb_retry' })
+  let fail = true
+  armWriteBehind(db, { maxQueueSize: 4, batchSize: 4 })
+  const insert = db.prepare(
+    'INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO NOTHING',
+  )
+  try {
+    enqueueWrite(() => insert.run('before-fault', '1', new Date().toISOString()))
+    enqueueWrite(() => {
+      if (fail) throw new Error('recoverable failure')
+    })
+    enqueueWrite(() => insert.run('after-fault', '2', new Date().toISOString()))
+    assert.throws(flushWrites, { code: 'WRITE_BEHIND_PENDING' })
+    assert.equal(pendingWrites(), 3)
+    assert.equal(
+      db.prepare("SELECT count(*) AS n FROM settings WHERE key IN ('before-fault', 'after-fault')").get().n,
+      0,
+    )
+    fail = false
+    flushWrites()
+    assert.equal(pendingWrites(), 0)
+    assert.equal(
+      db.prepare("SELECT count(*) AS n FROM settings WHERE key IN ('before-fault', 'after-fault')").get().n,
+      2,
+    )
+    armWriteBehind(null)
+    assert.throws(() => enqueueWrite(() => {}), /not armed/)
+    assert.equal(pendingWrites(), 0)
+  } finally {
+    fail = false
+    flushWrites()
+    armWriteBehind(null)
+    configureWriteBehind({ maxQueueSize: 10_000, batchSize: 32 })
+    await close()
+  }
+})
+
+test('PG write failure stays behind the accounting barrier and replays once with original ownership', async () => {
+  const { db, close } = await openTestDatabase({ prefix: 'company_pg_failed_usage' })
+  const repo = new UsageLogsRepo(db)
+  let databaseUnavailable = true
+  armWriteBehind({
+    exec(sql) {
+      if (databaseUnavailable) throw new Error('test database temporarily unavailable')
+      return db.exec(sql)
+    },
+  })
+  const writer = createPgLogWriter(
+    {
+      async query() {
+        throw new Error('test PG writer failure')
+      },
+    },
+    {
+      flushIntervalMs: 60_000,
+      onError() {},
+      onRetainUsage: (summary) => retainFailedPgUsage(repo, summary),
+    },
+  )
+  try {
+    writer.enqueueUsageLog({
+      id: 'pg-retry',
+      request_id: 'pg-retry',
+      created_at: new Date().toISOString(),
+      vm_id: 'reused-vm',
+      user_id: 'original-tenant',
+      vm_owner_user_id: 'original-tenant',
+      status: 200,
+      input_tokens: 5,
+      actual_cost: 3,
+    })
+    await writer.flush()
+    assert.equal(writer.stats().dropped, 0)
+    assert.equal(pendingAccountingWrites(null, writer), 1)
+    await assert.rejects(flushAccounting(null, writer), { code: 'WRITE_BEHIND_PENDING' })
+    assert.equal(repo.getByRequestId('pg-retry'), null)
+    databaseUnavailable = false
+    await flushAccounting(null, writer)
+    await flushAccounting(null, writer)
+    assert.equal(pendingAccountingWrites(null, writer), 0)
+    assert.equal(repo.getByRequestId('pg-retry').vm_owner_user_id, 'original-tenant')
+    assert.equal(repo.getByRequestId('pg-retry').actual_cost, 3)
+    assert.equal(db.prepare('SELECT count(*) AS n FROM usage_logs').get().n, 1)
+  } finally {
+    databaseUnavailable = false
+    await writer.close()
+    flushWrites()
+    armWriteBehind(null)
+    await close()
+  }
+})
+
+test('a rejected PG enqueue falls back to retained ledger writes', async () => {
+  const { db, close } = await openTestDatabase({ prefix: 'company_pg_full_usage' })
+  armWriteBehind(db)
+  const rejectedWriter = { enqueueUsageLog: () => false, stats: () => ({ closed: false }) }
+  const store = new RequestLogStore({ db, mode: 'normal', pgLogWriter: rejectedWriter })
+  try {
+    const req = store.start({ headers: {}, apiKeyRecord: { user_id: 'alice' } })
+    store.finish(req, { status: 200, vm_id: 'vm-a', total_cost: 2 })
+    assert.equal(pendingWrites(), 1)
+    flushWrites()
+    assert.equal(store.repo.getByRequestId(req.request_id).user_id, 'alice')
+  } finally {
+    flushWrites()
+    armWriteBehind(null)
+    await close()
   }
 })

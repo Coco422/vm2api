@@ -3,14 +3,14 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
 import { createEmployeeHandler } from '../../src/company/employee-api.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
 
-function fixture(t, options = {}) {
+async function fixture(t, options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'company-api-'))
-  const db = createDatabase({ dataDir: root })
+  const { db, close } = await openTestDatabase({ prefix: 'company_employee' })
   const store = new ApiKeyStore({ db, hashSecret: 'local-test' })
   for (const id of ['alice', 'bob'])
     store.users.insert({ id, username: id, role: 'user', enabled: true, password_hash: 'unused' })
@@ -85,8 +85,8 @@ function fixture(t, options = {}) {
     usage: (_db, args) => ({ ...args }),
     ...options,
   })
-  t.after(() => {
-    db.close()
+  t.after(async () => {
+    await close()
     fs.rmSync(root, { recursive: true, force: true })
   })
   const call = async (method, url, { token = key.key, body = {}, headers = {} } = {}) => {
@@ -110,13 +110,13 @@ function fixture(t, options = {}) {
 }
 
 test('company feature defaults closed and unrelated paths remain delegated', async (t) => {
-  const { call } = fixture(t, { enabled: false })
+  const { call } = await fixture(t, { enabled: false })
   assert.equal((await call('GET', '/api/company/me')).status, 404)
   assert.equal((await call('GET', '/api/panel/me')).handled, false)
 })
 
 test('same key authenticates every request, scopes VM by key AND owner, never reveals credentials', async (t) => {
-  const { call } = fixture(t)
+  const { call } = await fixture(t)
   const res = await call('GET', '/api/company/me?user_id=bob')
   assert.equal(res.status, 200)
   assert.equal(res.headers['Cache-Control'], 'no-store')
@@ -131,7 +131,7 @@ test('same key authenticates every request, scopes VM by key AND owner, never re
 })
 
 test('budget exhausted can read own usage, without resetting the budget', async (t) => {
-  const { call, store, key } = fixture(t)
+  const { call, store, key } = await fixture(t)
   store.update(key.id, { quota: 1 })
   store.repo.recordUsage(key.id, { cost: 2 })
   const res = await call('GET', '/api/company/me')
@@ -144,7 +144,7 @@ test('budget exhausted can read own usage, without resetting the budget', async 
 })
 
 test('setting the Key amount limit to zero removes the cap without clearing recorded spend', async (t) => {
-  const { call, store, key } = fixture(t)
+  const { call, store, key } = await fixture(t)
   store.update(key.id, { quota: 1 })
   store.recordUsage(key.id, {}, { officialCost: 2 })
   assert.equal(store.getById(key.id).status, 'quota_exhausted')
@@ -159,7 +159,7 @@ test('setting the Key amount limit to zero removes the cap without clearing reco
 })
 
 test('revocation, rotation, expiry and disabled employee take effect immediately', async (t) => {
-  const { call, store, key } = fixture(t)
+  const { call, store, key } = await fixture(t)
   store.update(key.id, { status: 'disabled' })
   assert.equal((await call('GET', '/api/company/me')).status, 403)
   store.update(key.id, { status: 'active', expires_at: '2020-01-01T00:00:00Z' })
@@ -173,7 +173,7 @@ test('revocation, rotation, expiry and disabled employee take effect immediately
 })
 
 test('master, panel session, unowned, API category and privileged owners cannot enter', async (t) => {
-  const { call, store, key } = fixture(t)
+  const { call, store, key } = await fixture(t)
   for (const token of ['master-key', 'kin-panel-test', '', store.create({}).key])
     assert.ok((await call('GET', '/api/company/me', { token })).status >= 400)
   store.users.update({ ...store.users.getById('alice'), role: 'admin' })
@@ -184,14 +184,14 @@ test('master, panel session, unowned, API category and privileged owners cannot 
 })
 
 test('foreign and missing VMs respond identically; no privileged operation runs', async (t) => {
-  const { call, calls } = fixture(t)
+  const { call, calls } = await fixture(t)
   for (const id of ['other', 'not-allowed', 'missing'])
     assert.equal((await call('POST', `/api/company/vms/${id}/reset-query`)).status, 404)
   assert.equal(calls.length, 0)
 })
 
 test('only usage queries and allowed actions exist; writes cannot smuggle config', async (t) => {
-  const { call, calls } = fixture(t)
+  const { call, calls } = await fixture(t)
   for (const action of ['reset', 'cooldown/clear', 'schedulable', 'oauth/credential', 'start'])
     assert.equal((await call('POST', `/api/company/vms/mine/${action}`)).status, 404)
   assert.equal((await call('PATCH', '/api/company/vms/mine')).status, 404)
@@ -212,7 +212,7 @@ test('only usage queries and allowed actions exist; writes cannot smuggle config
 })
 
 test('reset preserves idempotency header, projects a safe response, scopes args', async (t) => {
-  const { call, calls } = fixture(t)
+  const { call, calls } = await fixture(t)
   assert.equal((await call('POST', '/api/company/vms/mine/reset-redeem')).status, 400)
   const res = await call('POST', '/api/company/vms/mine/reset-redeem', {
     headers: { 'idempotency-key': 'local-operation-1' },
@@ -226,7 +226,7 @@ test('reset preserves idempotency header, projects a safe response, scopes args'
 })
 
 test('unknown quota remains null, unassigned key never sees the global pool', async (t) => {
-  const { call, write, store, key } = fixture(t)
+  const { call, write, store, key } = await fixture(t)
   write('mine', 'bob')
   assert.deepEqual((await call('GET', '/api/company/me')).body.data.vms, [])
   write('mine', 'alice', { account_uuid: 'new-account' })
@@ -236,7 +236,7 @@ test('unknown quota remains null, unassigned key never sees the global pool', as
 })
 
 test('restore maintenance blocks company mutations and reads', async (t) => {
-  const { call, calls } = fixture(t, { isRestoring: () => true })
+  const { call, calls } = await fixture(t, { isRestoring: () => true })
   assert.equal((await call('GET', '/api/company/me')).status, 503)
   assert.equal((await call('POST', '/api/company/vms/mine/reset-query')).status, 503)
   assert.equal(calls.length, 0)
@@ -244,7 +244,7 @@ test('restore maintenance blocks company mutations and reads', async (t) => {
 
 test('revocation while an operation body is arriving cannot reach the upstream', async (t) => {
   let revoke
-  const { call, store, key, calls } = fixture(t, {
+  const { call, store, key, calls } = await fixture(t, {
     readBody: async () => {
       revoke()
       return {}
@@ -260,7 +260,7 @@ test('overlapping operations on one VM are rejected, and errors do not reveal up
   const pending = new Promise((resolve) => {
     release = resolve
   })
-  const { call } = fixture(t, {
+  const { call } = await fixture(t, {
     operations: {
       buildClaudeResetQuery: async () => {
         await pending
@@ -278,7 +278,7 @@ test('overlapping operations on one VM are rejected, and errors do not reveal up
 })
 
 test('OpenAI VM uses its own cached quota fields, and an unknown window stays unknown', async (t) => {
-  const { call, store, key, write } = fixture(t)
+  const { call, store, key, write } = await fixture(t)
   write('gpt', 'alice', {
     platform: 'openai',
     family: 'codex',
@@ -291,7 +291,7 @@ test('OpenAI VM uses its own cached quota fields, and an unknown window stays un
 })
 
 test('daily request route always uses the authenticated key and caller, and validates query parameters', async (t) => {
-  const { call, db, key } = fixture(t)
+  const { call, db, key } = await fixture(t)
   const logs = new UsageLogsRepo(db)
   for (const [id, owner, keyId] of [
     ['mine', 'alice', key.id],

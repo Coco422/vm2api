@@ -43,6 +43,10 @@ fn sample_snapshot(num_nodes: usize, conc: u32) -> ConfigSnapshot {
             enabled: true,
             temp_unschedulable_until_ms: None,
             temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
         });
         members.push(PoolMemberConfig {
             node_key: CompactString::from(&key),
@@ -102,6 +106,14 @@ fn make_acquire(req_id: &str, sid: &str, mid: Option<&str>) -> AcquireRequest {
         keep_pin_on_model_gate: false,
         model_gated_node_keys: vec![],
         skip_session_gate: false,
+        session_affinity_first: true,
+        continuing_node_keys: vec![],
+        quota_group: None,
+        is_large_cold: false,
+        estimated_uncached_tokens: None,
+        is_fable_model: false,
+        model_group: None,
+        bypass_model_group_quota: false,
     }
 }
 
@@ -254,6 +266,7 @@ async fn all_14_internal_v1_endpoints_full_lifecycle_contract() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     };
     let (st, br) = send_router(
         &app,
@@ -491,6 +504,7 @@ async fn bootstrap_accepts_sticky_payload_larger_than_axum_default_2mib() {
         active_sticky_bindings: bindings,
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     };
     let body = serde_json::to_value(&boot).unwrap();
     let size = serde_json::to_vec(&body).unwrap().len();
@@ -527,6 +541,7 @@ async fn standby_drain_returns_http_403_standby_drain_forbidden() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     };
     let (st, _) = send_router(
         &app,
@@ -563,6 +578,7 @@ async fn sse_events_endpoint_replays_valid_cursor() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
     let r = eng.acquire(make_acquire("rs1", "ss1", None)).await.unwrap();
     eng.release(ReleaseRequest {
@@ -576,6 +592,7 @@ async fn sse_events_endpoint_replays_valid_cursor() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 
     // Request replay after ep_sse:1 (should stream seq 2 LeaseAcquired & seq 3 LeaseReleased)
@@ -663,6 +680,7 @@ async fn live_tcp_client_abort_mid_session_gate_wait_unblocks_next_waiter() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
     let running = start_server(
         DaemonConfig {
@@ -732,6 +750,7 @@ async fn live_tcp_client_abort_mid_session_gate_wait_unblocks_next_waiter() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 
     let r3 = tokio::time::timeout(Duration::from_secs(2), h3)
@@ -750,6 +769,7 @@ async fn live_tcp_client_abort_mid_session_gate_wait_unblocks_next_waiter() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
     assert_eq!(eng.health().active_session_gates, 0);
 
@@ -771,6 +791,7 @@ async fn background_reaper_task_reclaims_expired_lease_automatically() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
     let running = start_server(
         DaemonConfig {
@@ -821,6 +842,7 @@ async fn unix_domain_socket_0600_keepalive_and_cleanup() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
 
     let running = start_server(
@@ -916,6 +938,7 @@ fn stress_500_concurrency_acquire_p99_and_zero_ghost_leases() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
 
     // Run server and client on separate multi-thread runtimes (mirroring real sidecar isolation).
@@ -976,6 +999,7 @@ fn stress_500_concurrency_acquire_p99_and_zero_ghost_leases() {
                     ttft_ms: None,
                     tokens_used: None,
                     quota_headers: None,
+                    cooldown_scope: None,
                 });
                 us
             }));
@@ -1125,7 +1149,7 @@ fn stress_500_concurrency_acquire_p99_and_zero_ghost_leases() {
 }
 
 #[tokio::test]
-async fn http_acquire_returns_429_with_retry_after_on_session_in_flight() {
+async fn http_acquire_no_queue_waits_in_session_gate_fifo_and_enforces_session_queue_limits() {
     let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
     eng.bootstrap(BootstrapRequest {
         controller_epoch: CompactString::const_new("ep1"),
@@ -1135,9 +1159,27 @@ async fn http_acquire_returns_429_with_retry_after_on_session_in_flight() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
     let app = build_router(Arc::clone(&eng), Arc::new(TEST_TOKEN.to_owned()));
 
+    let release_ok = |engine: &SchedulerEngine, lease_id: CompactString| {
+        engine.release(ReleaseRequest {
+            lease_id,
+            outcome: ReleaseOutcome::Ok,
+            http_status: None,
+            error_class: None,
+            error_signature: None,
+            error_message: None,
+            retry_after_sec: None,
+            ttft_ms: None,
+            tokens_used: None,
+            quota_headers: None,
+            cooldown_scope: None,
+        });
+    };
+
+    // 1. Same-session r2 with no_queue=true waits in SessionGate FIFO and succeeds once r1 releases.
     let r1 = eng
         .acquire(make_acquire("r1", "sid_busy", None))
         .await
@@ -1152,25 +1194,101 @@ async fn http_acquire_returns_429_with_retry_after_on_session_in_flight() {
         .header(INTERNAL_TOKEN_HEADER, TEST_TOKEN)
         .body(Body::from(serde_json::to_vec(&r2).unwrap()))
         .unwrap();
-    let resp = app.oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(resp.headers().get("retry-after").unwrap(), "1");
+    let eng_rel = Arc::clone(&eng);
+    let r1_lease = r1.lease_id.clone();
+    let releaser = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        eng_rel.release(ReleaseRequest {
+            lease_id: r1_lease,
+            outcome: ReleaseOutcome::Ok,
+            http_status: None,
+            error_class: None,
+            error_signature: None,
+            error_message: None,
+            retry_after_sec: None,
+            ttft_ms: None,
+            tokens_used: None,
+            quota_headers: None,
+            cooldown_scope: None,
+        });
+    });
+    let resp = app.clone().oneshot(req).await.unwrap();
+    releaser.await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
     let body: serde_json::Value =
         serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(body["error"]["code"], "session_in_flight");
+    assert!(
+        body["session_gate_wait_ms"].as_u64().unwrap_or(0) >= 20,
+        "expected SessionGate FIFO wait, got {body}"
+    );
+    release_ok(
+        &eng,
+        CompactString::from(body["lease_id"].as_str().unwrap()),
+    );
 
-    eng.release(ReleaseRequest {
-        lease_id: r1.lease_id,
-        outcome: ReleaseOutcome::Ok,
-        http_status: None,
-        error_class: None,
-        error_signature: None,
-        error_message: None,
-        retry_after_sec: None,
-        ttft_ms: None,
-        tokens_used: None,
-        quota_headers: None,
-    });
+    // 2. When SessionGate times out, HTTP returns 429 + retry-after: 1 + session_queue_timeout.
+    let mut snap_timeout = sample_snapshot(2, 4);
+    snap_timeout.config_version = 2;
+    snap_timeout.pools[0].session_queue_timeout_ms = 50;
+    assert!(
+        eng.sync_config(ConfigSyncRequest {
+            config_version: 2,
+            config_snapshot: snap_timeout,
+        })
+        .applied
+    );
+    let mut r3_req = make_acquire("r3", "sid_timeout", None);
+    r3_req.min_config_version = 2;
+    let r3 = eng.acquire(r3_req).await.unwrap();
+    let mut r4 = make_acquire("r4", "sid_timeout", None);
+    r4.min_config_version = 2;
+    r4.no_queue = true;
+    let req_to = Request::builder()
+        .method(Method::POST)
+        .uri("/internal/v1/schedule/acquire")
+        .header("content-type", "application/json")
+        .header(INTERNAL_TOKEN_HEADER, TEST_TOKEN)
+        .body(Body::from(serde_json::to_vec(&r4).unwrap()))
+        .unwrap();
+    let resp_to = app.clone().oneshot(req_to).await.unwrap();
+    assert_eq!(resp_to.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(resp_to.headers().get("retry-after").unwrap(), "1");
+    let body_to: serde_json::Value =
+        serde_json::from_slice(&resp_to.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body_to["error"]["code"], "session_queue_timeout");
+    release_ok(&eng, r3.lease_id);
+
+    // 3. When session_queue_max=0, HTTP returns 429 + retry-after: 1 + session_queue_full.
+    let mut snap_full = sample_snapshot(2, 4);
+    snap_full.config_version = 3;
+    snap_full.pools[0].session_queue_max = 0;
+    assert!(
+        eng.sync_config(ConfigSyncRequest {
+            config_version: 3,
+            config_snapshot: snap_full,
+        })
+        .applied
+    );
+    let mut r5_req = make_acquire("r5", "sid_full", None);
+    r5_req.min_config_version = 3;
+    let r5 = eng.acquire(r5_req).await.unwrap();
+    let mut r6 = make_acquire("r6", "sid_full", None);
+    r6.min_config_version = 3;
+    r6.no_queue = true;
+    let req_full = Request::builder()
+        .method(Method::POST)
+        .uri("/internal/v1/schedule/acquire")
+        .header("content-type", "application/json")
+        .header(INTERNAL_TOKEN_HEADER, TEST_TOKEN)
+        .body(Body::from(serde_json::to_vec(&r6).unwrap()))
+        .unwrap();
+    let resp_full = app.oneshot(req_full).await.unwrap();
+    assert_eq!(resp_full.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(resp_full.headers().get("retry-after").unwrap(), "1");
+    let body_full: serde_json::Value =
+        serde_json::from_slice(&resp_full.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body_full["error"]["code"], "session_queue_full");
+    release_ok(&eng, r5.lease_id);
 }
 
 #[tokio::test]
@@ -1184,6 +1302,7 @@ async fn http_acquire_returns_403_on_unauthorized_pool_and_forbidden_pin() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
     let app = build_router(eng, Arc::new(TEST_TOKEN.to_owned()));
 
@@ -1226,6 +1345,7 @@ async fn http_switch_returns_404_missing_lease_and_422_poison_abort() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
     let app = build_router(Arc::clone(&eng), Arc::new(TEST_TOKEN.to_owned()));
 
@@ -1313,6 +1433,7 @@ async fn http_delete_sticky_via_query_and_invalid_json_returns_400() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
     let r = eng
         .acquire(make_acquire("r1", "s1", Some("m1")))
@@ -1332,6 +1453,7 @@ async fn http_delete_sticky_via_query_and_invalid_json_returns_400() {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 
     let app = build_router(eng, Arc::new(TEST_TOKEN.to_owned()));
@@ -1368,12 +1490,14 @@ async fn http_events_evicted_after_512_returns_409_snapshot_required() {
         active_sticky_bindings: vec![],
         active_penalties: vec![],
         initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
     });
     // Emit >512 events via unrest calls
     for _ in 0..520 {
         eng.unrest(UnrestRequest {
             node_key: CompactString::const_new("claude_vm:vm1"),
             model_scope: None,
+            permanent_only: false,
         });
     }
 
@@ -1389,4 +1513,636 @@ async fn http_events_evicted_after_512_returns_409_snapshot_required() {
     assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(body["error"]["code"], "snapshot_required");
     assert_eq!(body["error"]["current_epoch"], "ep_ring");
+}
+
+#[tokio::test]
+async fn http_live_snapshot_requires_auth_and_returns_engine_state() {
+    let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_live"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: sample_snapshot(2, 4),
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+    });
+    let r = eng
+        .acquire(make_acquire("r-live", "sess-live", None))
+        .await
+        .unwrap();
+
+    let app = build_router(Arc::clone(&eng), Arc::new(TEST_TOKEN.to_owned()));
+    let (unauth_st, _) = send_router(&app, Method::GET, "/internal/v1/live", None, None).await;
+    assert_eq!(unauth_st, StatusCode::UNAUTHORIZED);
+
+    let (st, body) = send_router(
+        &app,
+        Method::GET,
+        "/internal/v1/live",
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["global_queue_depth"], 0);
+    assert_eq!(body["nodes"].as_array().unwrap().len(), 2);
+    assert_eq!(body["pools"].as_array().unwrap().len(), 1);
+    assert_eq!(body["pools"][0]["pool_id"], "pool_main");
+    assert_eq!(body["main_pools"]["anthropic"]["pool_id"], "pool_main");
+    assert_eq!(body["main_pools"]["anthropic"]["available_count"], 2);
+    assert_eq!(body["main_pools"]["anthropic"]["unrestricted_count"], 2);
+    assert_eq!(body["main_pools"]["anthropic"]["restricted_count"], 0);
+    assert_eq!(body["main_pools"]["anthropic"]["unavailable_count"], 0);
+    assert_eq!(
+        body["main_pools"]["anthropic"]["nodes"][0]["availability_state"],
+        "available"
+    );
+    assert_eq!(body["main_pools"]["anthropic"]["nodes"][0]["rank"], 0);
+    assert_eq!(
+        body["main_pools"]["anthropic"]["nodes"][0]["effective_sub_weight"],
+        10
+    );
+
+    eng.release(ReleaseRequest {
+        lease_id: r.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        http_status: None,
+        error_class: None,
+        error_signature: None,
+        error_message: None,
+        retry_after_sec: None,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+        cooldown_scope: None,
+    });
+}
+
+#[tokio::test]
+async fn http_sticky_delete_record_reset_and_acquire_ssot_fields() {
+    let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_ssot_http"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: sample_snapshot(2, 4),
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+    });
+    let app = build_router(Arc::clone(&eng), Arc::new(TEST_TOKEN.to_owned()));
+
+    let (st1, acq1) = send_router(
+        &app,
+        Method::POST,
+        "/internal/v1/schedule/acquire",
+        Some(TEST_TOKEN),
+        Some(serde_json::to_value(make_acquire("hr1", "hs_1", None)).unwrap()),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+    assert!(acq1["prior_node_key"].is_null());
+    assert_eq!(acq1["prior_generation"], 0);
+    assert_eq!(acq1["reset_generation"], 0);
+    assert_eq!(acq1["sticky_generation"], 1);
+    let lid1 = acq1["lease_id"].as_str().unwrap().to_owned();
+    eng.commit(CommitRequest {
+        lease_id: CompactString::from(lid1.as_str()),
+    });
+    eng.release(ReleaseRequest {
+        lease_id: CompactString::from(lid1),
+        outcome: ReleaseOutcome::Ok,
+        http_status: None,
+        error_class: None,
+        error_signature: None,
+        error_message: None,
+        retry_after_sec: None,
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+        cooldown_scope: None,
+    });
+
+    // Quiet delete via JSON body record_reset: false
+    let (st_q, del_q) = send_router(
+        &app,
+        Method::DELETE,
+        "/internal/v1/sticky",
+        Some(TEST_TOKEN),
+        Some(serde_json::json!({ "session_id": "hs_1", "record_reset": false })),
+    )
+    .await;
+    assert_eq!(st_q, StatusCode::OK);
+    assert_eq!(del_q["deleted"], 1);
+    assert!(del_q.get("reset_watermarks").is_none());
+
+    // Explicit delete on missing session still records watermark when record_reset omitted (defaults true)
+    let (st_d, del_d) = send_router(
+        &app,
+        Method::DELETE,
+        "/internal/v1/sticky",
+        Some(TEST_TOKEN),
+        Some(serde_json::json!({ "session_id": "hs_1" })),
+    )
+    .await;
+    assert_eq!(st_d, StatusCode::OK);
+    assert_eq!(del_d["deleted"], 0);
+    assert_eq!(del_d["reset_watermarks"][0]["scope_key"], "session:hs_1");
+    assert_eq!(del_d["reset_watermarks"][0]["reset_generation"], 1);
+
+    let (st2, acq2) = send_router(
+        &app,
+        Method::POST,
+        "/internal/v1/schedule/acquire",
+        Some(TEST_TOKEN),
+        Some(serde_json::to_value(make_acquire("hr2", "hs_1", None)).unwrap()),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+    assert_eq!(acq2["reset_generation"], 1);
+    assert_eq!(acq2["sticky_generation"], 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn s2_stress_12k_sticky_and_saturated_200_waiter_burst_zero_leaks() {
+    let sock_path =
+        std::env::temp_dir().join(format!("kin-sched-s2-bench-{}.sock", std::process::id()));
+    let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+
+    // Part A: 10 nodes x 64 conc + 12,000 preloaded live sticky bindings (6k session + 6k machine)
+    // under CacheFirst (worst-case path that used to run O(|session_sticks|) scans!)
+    let mut snap = sample_snapshot(10, 64);
+    snap.pools[0].intra_tier_strategy = IntraTierStrategy::CacheFirst;
+    snap.pools[0].unbound_idle_first_window_seconds = 3_600;
+    let now = scheduler_core::now_ms();
+    let mut stickies = Vec::with_capacity(12_000);
+    for i in 0..6_000usize {
+        let node = &snap.nodes[i % snap.nodes.len()];
+        stickies.push(StickyBindingDto {
+            scope_kind: StickyScopeKind::Session,
+            pool_id: CompactString::const_new("pool_main"),
+            model_family: ModelFamily::Claude,
+            identity_id: CompactString::from(format!("pre_sess_{i}")),
+            node_key: node.node_key.clone(),
+            node_type: node.node_type,
+            node_id: node.node_id.clone(),
+            machine_id: None,
+            bound_at_ms: now.saturating_sub(10_000),
+            last_seen_ms: now.saturating_sub(5_000),
+            expires_at_ms: now + 86_400_000,
+            hits: 1,
+            generation: 1,
+            stood_in: false,
+        });
+        stickies.push(StickyBindingDto {
+            scope_kind: StickyScopeKind::Machine,
+            pool_id: CompactString::const_new("pool_main"),
+            model_family: ModelFamily::Claude,
+            identity_id: CompactString::from(format!("pre_mach_{i}")),
+            node_key: node.node_key.clone(),
+            node_type: node.node_type,
+            node_id: node.node_id.clone(),
+            machine_id: Some(CompactString::from(format!("pre_mach_{i}"))),
+            bound_at_ms: now.saturating_sub(10_000),
+            last_seen_ms: now.saturating_sub(5_000),
+            expires_at_ms: now + 604_800_000,
+            hits: 1,
+            generation: 1,
+            stood_in: false,
+        });
+    }
+
+    let boot = eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep_s2"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: snap,
+        active_sticky_bindings: stickies,
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+    });
+    assert_eq!(boot.sticky_loaded, 12_000);
+
+    let server_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    let client_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let running = server_rt
+        .block_on(start_server(
+            DaemonConfig {
+                socket_path: Some(sock_path.clone()),
+                listen_addr: None,
+                token: TEST_TOKEN.to_owned(),
+                cap_file: None,
+                lease_ttl_ms: 120_000,
+                reap_interval_ms: 5_000,
+            },
+            Arc::clone(&eng),
+        ))
+        .unwrap();
+
+    // A1: 500 concurrent in-engine acquires under 12,000 live sticky bindings (must stay O(1)!)
+    let mut core_12k_us = client_rt.block_on(async {
+        let mut out = Vec::with_capacity(500);
+        let barrier = Arc::new(tokio::sync::Barrier::new(500));
+        let mut handles = Vec::with_capacity(500);
+        for i in 0..500usize {
+            let e = Arc::clone(&eng);
+            let b = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                let mut r = make_acquire(
+                    &format!("s2_core_{i}"),
+                    &format!("s2_sid_{i}"),
+                    Some(&format!("s2_mid_{}", i % 50)),
+                );
+                r.controller_epoch = CompactString::const_new("ep_s2");
+                b.wait().await;
+                let t0 = Instant::now();
+                let resp = e.acquire(r).await.unwrap();
+                let us = t0.elapsed().as_micros() as u64;
+                e.commit(CommitRequest {
+                    lease_id: resp.lease_id.clone(),
+                });
+                e.release(ReleaseRequest {
+                    lease_id: resp.lease_id,
+                    outcome: ReleaseOutcome::Ok,
+                    http_status: None,
+                    error_class: None,
+                    error_signature: None,
+                    error_message: None,
+                    retry_after_sec: None,
+                    ttft_ms: None,
+                    tokens_used: None,
+                    quota_headers: None,
+                    cooldown_scope: None,
+                });
+                us
+            }));
+        }
+        for h in handles {
+            out.push(h.await.unwrap());
+        }
+        out
+    });
+    core_12k_us.sort_unstable();
+    let core_12k_p50 = core_12k_us[250];
+    let core_12k_p99 = core_12k_us[495];
+
+    // A2: 500 pooled UDS HTTP/1.1 Keep-Alive acquires under 12,000 live sticky bindings
+    let mut uds_12k_us = client_rt.block_on(async {
+        let mut out = Vec::with_capacity(500);
+        let total = 500usize;
+        let workers = 8usize;
+        let ready = Arc::new(tokio::sync::Barrier::new(workers));
+        let next_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let sp = sock_path.clone();
+            let counter = Arc::clone(&next_idx);
+            let rb = Arc::clone(&ready);
+            handles.push(tokio::spawn(async move {
+                let stream = tokio::net::UnixStream::connect(&sp).await.unwrap();
+                let (mut sender, conn) = http1::handshake(TokioIo::new(stream)).await.unwrap();
+                let conn_task = tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                rb.wait().await;
+                let mut local = Vec::new();
+                loop {
+                    let i = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= total {
+                        break;
+                    }
+                    let mut req_dto = make_acquire(
+                        &format!("s2_uds_{i}"),
+                        &format!("s2_usid_{i}"),
+                        Some(&format!("s2_umid_{}", i % 50)),
+                    );
+                    req_dto.controller_epoch = CompactString::const_new("ep_s2");
+                    let acq_bytes = serde_json::to_vec(&req_dto).unwrap();
+                    let req = Request::builder()
+                        .method(Method::POST)
+                        .uri("/internal/v1/schedule/acquire")
+                        .header("host", "localhost")
+                        .header("content-type", "application/json")
+                        .header(INTERNAL_TOKEN_HEADER, TEST_TOKEN)
+                        .body(http_body_util::Full::new(bytes::Bytes::from(acq_bytes)))
+                        .unwrap();
+                    let t0 = Instant::now();
+                    let resp = sender.send_request(req).await.unwrap();
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    let body = resp.into_body().collect().await.unwrap().to_bytes();
+                    let us = t0.elapsed().as_micros() as u64;
+                    let acq: AcquireResponse = serde_json::from_slice(&body).unwrap();
+                    local.push(us);
+
+                    let rel_bytes = serde_json::to_vec(&serde_json::json!({
+                        "lease_id": acq.lease_id,
+                        "outcome": "ok"
+                    }))
+                    .unwrap();
+                    let rel_req = Request::builder()
+                        .method(Method::POST)
+                        .uri("/internal/v1/schedule/release")
+                        .header("host", "localhost")
+                        .header("content-type", "application/json")
+                        .header(INTERNAL_TOKEN_HEADER, TEST_TOKEN)
+                        .body(http_body_util::Full::new(bytes::Bytes::from(rel_bytes)))
+                        .unwrap();
+                    let rel_resp = sender.send_request(rel_req).await.unwrap();
+                    assert_eq!(rel_resp.status(), StatusCode::OK);
+                    let _ = rel_resp.into_body().collect().await.unwrap();
+                }
+                conn_task.abort();
+                local
+            }));
+        }
+        for h in handles {
+            out.extend(h.await.unwrap());
+        }
+        out
+    });
+    uds_12k_us.sort_unstable();
+    let uds_12k_p50 = uds_12k_us[250];
+    let uds_12k_p99 = uds_12k_us[495];
+
+    // Part B: Saturated 10 seats (5 nodes x 2 conc) x 200 concurrent waiters (queue_max=150)
+    // + mid-wait cancels + mid-burst 429 cooldown + O(1) direct handoff latency measurement
+    let mut burst_snap = sample_snapshot(5, 2);
+    burst_snap.config_version = 2;
+    burst_snap.pools[0].queue_max = 150;
+    burst_snap.pools[0].queue_wait_ms = 8_000;
+    eng.sync_config(ConfigSyncRequest {
+        config_version: 2,
+        config_snapshot: burst_snap,
+    });
+
+    let (ok_count, qfull_count, aborted_count, mut handoff_us) = client_rt.block_on(async {
+        let barrier = Arc::new(tokio::sync::Barrier::new(200));
+        let last_release_us = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let epoch_t0 = Instant::now();
+        let injected_429 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ok = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let qfull = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let aborted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handoffs = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+        let mut handles = Vec::with_capacity(200);
+        let mut cancel_txs = Vec::new();
+
+        for i in 0..200usize {
+            let e = Arc::clone(&eng);
+            let b = Arc::clone(&barrier);
+            let lrel = Arc::clone(&last_release_us);
+            let inj = Arc::clone(&injected_429);
+            let ok_c = Arc::clone(&ok);
+            let qf_c = Arc::clone(&qfull);
+            let ab_c = Arc::clone(&aborted);
+            let h_vec = Arc::clone(&handoffs);
+            let cancel_rx = if (50..65).contains(&i) {
+                let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+                cancel_txs.push(tx);
+                Some(rx)
+            } else {
+                None
+            };
+            handles.push(tokio::spawn(async move {
+                let mut r =
+                    make_acquire(&format!("burst_req_{i}"), &format!("burst_sid_{i}"), None);
+                r.controller_epoch = CompactString::const_new("ep_s2");
+                r.min_config_version = 2;
+                b.wait().await;
+                let acq_t0 = Instant::now();
+                let acq_opt = if let Some(rx) = cancel_rx {
+                    tokio::select! {
+                        biased;
+                        res = e.acquire(r) => Some(res),
+                        _ = rx => None,
+                    }
+                } else {
+                    Some(e.acquire(r).await)
+                };
+                let Some(acq_res) = acq_opt else {
+                    ab_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                };
+                match acq_res {
+                    Ok(resp) => {
+                        let waited = acq_t0.elapsed() >= Duration::from_millis(2);
+                        let now_u = epoch_t0.elapsed().as_micros() as u64;
+                        let rel_u = lrel.load(std::sync::atomic::Ordering::Acquire);
+                        if waited && rel_u > 0 && now_u >= rel_u {
+                            h_vec.lock().unwrap().push(now_u - rel_u);
+                        }
+                        tokio::time::sleep(Duration::from_millis(8)).await;
+                        let do_429 = resp.selected_node.node_key == "claude_vm:vm1"
+                            && !inj.swap(true, std::sync::atomic::Ordering::AcqRel);
+                        lrel.store(
+                            epoch_t0.elapsed().as_micros() as u64,
+                            std::sync::atomic::Ordering::Release,
+                        );
+                        if do_429 {
+                            e.release(ReleaseRequest {
+                                lease_id: resp.lease_id,
+                                outcome: ReleaseOutcome::Error,
+                                http_status: Some(429),
+                                error_class: Some(ErrorClass::RateLimit429),
+                                error_signature: None,
+                                error_message: Some("burst_429".to_owned()),
+                                retry_after_sec: Some(15),
+                                ttft_ms: None,
+                                tokens_used: None,
+                                quota_headers: None,
+                                cooldown_scope: None,
+                            });
+                        } else {
+                            e.release(ReleaseRequest {
+                                lease_id: resp.lease_id,
+                                outcome: ReleaseOutcome::Ok,
+                                http_status: None,
+                                error_class: None,
+                                error_signature: None,
+                                error_message: None,
+                                retry_after_sec: None,
+                                ttft_ms: None,
+                                tokens_used: None,
+                                quota_headers: None,
+                                cooldown_scope: None,
+                            });
+                        }
+                        ok_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Err(ScheduleError::PoolQueueFull { .. }) => {
+                        qf_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Err(other) => panic!("unexpected burst error: {other:?}"),
+                }
+            }));
+        }
+
+        // Cancel up to 15 mid-wait `acquire()` futures to verify RAII AdmissionTicketGuard cleanup + relay
+        tokio::time::sleep(Duration::from_millis(6)).await;
+        for tx in cancel_txs {
+            let _ = tx.send(());
+        }
+        for h in handles {
+            let _ = h.await;
+        }
+        let hv = std::mem::take(&mut *handoffs.lock().unwrap());
+        (
+            ok.load(std::sync::atomic::Ordering::Relaxed),
+            qfull.load(std::sync::atomic::Ordering::Relaxed),
+            aborted.load(std::sync::atomic::Ordering::Relaxed),
+            hv,
+        )
+    });
+
+    handoff_us.sort_unstable();
+    let handoff_p50 = handoff_us.get(handoff_us.len() / 2).copied().unwrap_or(0);
+    let handoff_p99 = handoff_us
+        .get((handoff_us.len() * 99) / 100)
+        .copied()
+        .unwrap_or(0);
+
+    eprintln!(
+        "[BENCH S2-12k-sticky] core_p50={core_12k_p50}us core_p99={core_12k_p99}us | uds_p50={uds_12k_p50}us uds_p99={uds_12k_p99}us | [S2-burst-200] ok={ok_count} qfull={qfull_count} aborted={aborted_count} handoff_samples={} handoff_p50={handoff_p50}us handoff_p99={handoff_p99}us",
+        handoff_us.len()
+    );
+
+    assert!(
+        qfull_count >= 1,
+        "expected queue_max=150 fast 429s, got {qfull_count}"
+    );
+    assert!(
+        ok_count >= 120,
+        "expected >=120 completed requests, got {ok_count}"
+    );
+    let h = eng.health();
+    let live = eng.live_snapshot();
+    assert_eq!(h.active_leases, 0, "zero ghost leases after S2 stress");
+    assert_eq!(
+        h.active_session_gates, 0,
+        "zero leaked session gates after S2 stress"
+    );
+    assert_eq!(
+        live.global_queue_depth, 0,
+        "zero stuck queue waiters after S2 stress"
+    );
+
+    #[cfg(not(debug_assertions))]
+    {
+        assert!(
+            core_12k_p99 < 1_000,
+            "12k-sticky core 500-conc P99 must be < 1000us in release mode, got {core_12k_p99}us"
+        );
+        assert!(
+            uds_12k_p99 < 2_000,
+            "12k-sticky UDS P99 must be < 2000us in release mode, got {uds_12k_p99}us"
+        );
+        assert!(
+            handoff_p99 < 5_000,
+            "Saturated O(1) handoff P99 must be < 5000us in release mode, got {handoff_p99}us"
+        );
+    }
+
+    let _ = running.shutdown_tx.send(());
+    server_rt.block_on(running.join_handle).unwrap().unwrap();
+    drop(client_rt);
+    drop(server_rt);
+}
+
+#[tokio::test]
+async fn cache_invalidate_route_enforces_token_and_invokes_sink() {
+    use scheduler_daemon::router::{CacheInvalidationSink, build_router_with_cache_sink};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct MockSink {
+        calls: Mutex<Vec<(Vec<String>, Option<String>)>>,
+    }
+
+    impl CacheInvalidationSink for MockSink {
+        fn invalidate_prefixes(&self, prefixes: &[String], reason: Option<&str>) -> usize {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((prefixes.to_vec(), reason.map(str::to_owned)));
+            prefixes.len()
+        }
+    }
+
+    let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    let sink = Arc::new(MockSink::default());
+    let app = build_router_with_cache_sink(
+        Arc::clone(&eng),
+        Arc::new(TEST_TOKEN.to_owned()),
+        Some(sink.clone()),
+    );
+
+    // 1. Missing token -> 401
+    let (st, _) = send_router(
+        &app,
+        Method::POST,
+        "/internal/v1/cache/invalidate",
+        None,
+        Some(serde_json::json!({"prefixes": ["apikey:"]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 2. Authorized request -> invokes sink and returns count
+    let (st, body) = send_router(
+        &app,
+        Method::POST,
+        "/internal/v1/cache/invalidate",
+        Some(TEST_TOKEN),
+        Some(serde_json::json!({
+            "prefixes": ["apikey:", "entity:", "risk:"],
+            "reason": "panel_update"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["invalidated"], 3);
+
+    {
+        let calls = sink.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].0,
+            vec![
+                "apikey:".to_owned(),
+                "entity:".to_owned(),
+                "risk:".to_owned()
+            ]
+        );
+        assert_eq!(calls[0].1.as_deref(), Some("panel_update"));
+    }
+
+    // 3. Default build_router (sink = None) -> returns ok=true, invalidated=0
+    let default_app = build_router(eng, Arc::new(TEST_TOKEN.to_owned()));
+    let (st, body) = send_router(
+        &default_app,
+        Method::POST,
+        "/internal/v1/cache/invalidate",
+        Some(TEST_TOKEN),
+        Some(serde_json::json!({"prefixes": ["apikey:"]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["invalidated"], 0);
 }

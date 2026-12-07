@@ -1,6 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import type { QuotaTierKey, QuotaTierPolicy } from '@/types/panel-vm'
+import type {
+  DailySessionTierKey,
+  QuotaTierKey,
+  QuotaTierPolicy,
+} from '@/types/panel-vm'
 import {
   ChevronDown,
   ChevronRight,
@@ -8,8 +12,10 @@ import {
   Gauge,
   HardDrive,
   Info,
+  MessageSquare,
   ServerCog,
 } from 'lucide-react'
+import { validTimezone, zoneNowLabel } from '@/lib/timezone'
 import { isCodexVm } from '@/lib/vm-kind'
 import { Button } from '@/components/ui/button'
 import {
@@ -28,14 +34,21 @@ import {
   RPM_STEPS,
   withCurrent,
 } from '@/features/vm/scheduling-steps'
+import { TimezonePicker } from '@/features/vm/timezone-picker'
 import {
   PlatformAccountList,
   QuotaSummary,
   RatioSetting,
 } from './quota-controls'
 import {
+  DAILY_SESSION_LIMIT_MAX,
+  DAILY_SESSION_STEPS,
+  DAILY_SESSION_TIER_META,
   type Obj,
+  dailySessionGateError,
+  formatDailySessionGateSummary,
   formatRpm,
+  normalizeDailySessionGate,
   numberOf,
   quotaDialogClass,
   recordOf,
@@ -48,7 +61,7 @@ import {
   StepperSetting,
 } from './scheduler-controls'
 
-type DialogKind = 'gates' | 'concurrency' | 'rpm' | 'details'
+type DialogKind = 'gates' | 'concurrency' | 'rpm' | 'daily_sessions' | 'details'
 
 const TIERS: { key: QuotaTierKey; label: string; hint: string }[] = [
   { key: 'default', label: '默认', hint: '未知套餐或没有凭证的账号' },
@@ -78,6 +91,25 @@ function cloneTiers(
   return Object.fromEntries(
     TIERS.map(({ key }) => [key, { ...(source[key] || {}) }])
   ) as Record<QuotaTierKey, QuotaTierPolicy>
+}
+
+function cloneQuotaDraft(source: Obj): Obj {
+  const rawGate = recordOf(source.daily_session_gate)
+  const normalized = normalizeDailySessionGate(rawGate)
+  return {
+    ...source,
+    ...(source.weekly_split && typeof source.weekly_split === 'object'
+      ? { weekly_split: { ...recordOf(source.weekly_split) } }
+      : {}),
+    daily_session_gate: {
+      enabled: normalized.enabled,
+      reset_timezone:
+        typeof rawGate.reset_timezone === 'string'
+          ? rawGate.reset_timezone
+          : normalized.reset_timezone,
+      tier_limits: { ...normalized.tier_limits },
+    },
+  }
 }
 
 function ratioValue(
@@ -250,7 +282,7 @@ function ClaudeGates({
         <SliderSetting
           id='claude-gate-overshoot'
           label='闸线超出量'
-          desc='已入座的会话可以越过闸线继续跑这么多，再让出这台 VM；从「闸线 − 临界带宽」起就不再优先给新会话开席位，且同一账号一次只跑一个请求（读数滞后于在飞请求）。0 表示到闸线即切。'
+          desc='已建立的活跃会话允许额外超出配额闸线继续运行此比例，之后切到其他可用账号；从「闸线 − 临界带宽」起不再优先接入新会话，且同一账号一次只执行一个请求。设为 0% 表示到达闸线立即切换。'
           value={Math.round(numberOf(quota.gate_overshoot, 0.05) * 100)}
           min={0}
           max={10}
@@ -280,7 +312,7 @@ function ClaudeGates({
         <SliderSetting
           id='claude-critical-band'
           label='临界带宽'
-          desc='闸线下这一段与超出量一起构成临近闸线区：一次只跑一个请求，并按单笔冷缓存风险判断。'
+          desc='闸线下这一段与超出量一起构成临近闸线区：不再优先给新会话开席位，并按单笔冷缓存风险判断。'
           value={Math.round(numberOf(quota.critical_band, 0.05) * 100)}
           min={1}
           max={15}
@@ -319,7 +351,7 @@ function ClaudeGates({
           <span>
             <span className='block text-sm font-medium'>实验：周仓拆分</span>
             <span className='block text-xs text-muted-foreground'>
-              保留当前固定份额行为，仅 Claude 可用。
+              在 Fable 和常规模型之间分配周额度，仅 Claude 可用。
             </span>
           </span>
           {weeklyExpanded ? (
@@ -334,7 +366,8 @@ function ClaudeGates({
               <div>
                 <Label>启用周仓拆分</Label>
                 <p className='text-xs text-muted-foreground'>
-                  7d 余量按固定比例留给 Max/Fable。
+                  Fable 占周额度的 x，常规模型占 1−x；0% 表示不允许 Fable，100%
+                  表示只允许 Fable。
                 </p>
               </div>
               <Switch
@@ -448,6 +481,133 @@ function ClaudeRpm({
   )
 }
 
+function ClaudeDailySessionGate({
+  quota,
+  onGateChange,
+}: {
+  quota: Obj
+  onGateChange: (next: Obj) => void
+}) {
+  const rawGate = recordOf(quota.daily_session_gate)
+  const normalized = normalizeDailySessionGate(rawGate)
+  const enabled = rawGate.enabled === true
+  const tzValue =
+    typeof rawGate.reset_timezone === 'string'
+      ? rawGate.reset_timezone
+      : normalized.reset_timezone
+  const tzValid = Boolean(validTimezone(tzValue))
+  const tzNow = tzValid ? zoneNowLabel(tzValue) : ''
+  const gateError = dailySessionGateError(quota)
+
+  const patchGate = (patch: Obj) =>
+    onGateChange({
+      enabled,
+      reset_timezone: tzValue,
+      tier_limits: { ...normalized.tier_limits },
+      ...patch,
+    })
+
+  const setTierLimit = (key: DailySessionTierKey, next: number) =>
+    patchGate({
+      tier_limits: {
+        ...normalized.tier_limits,
+        [key]: Math.min(DAILY_SESSION_LIMIT_MAX, Math.max(0, Math.round(next))),
+      },
+    })
+
+  return (
+    <div className='space-y-4'>
+      <div className='flex items-center justify-between gap-4 rounded-lg border p-3'>
+        <div className='min-w-0 space-y-0.5'>
+          <Label htmlFor='claude-daily-session-enabled'>
+            启用每日新会话闸门
+          </Label>
+          <p className='text-xs leading-5 text-muted-foreground'>
+            按自然日限制单个 Anthropic / Claude 账号新建主会话的总数。达到上限后
+            仅拦截新会话落入该账号（子代理的新会话同样计入），既有会话的续接继续放行，跨日自动恢复。
+          </p>
+        </div>
+        <Switch
+          id='claude-daily-session-enabled'
+          aria-label='启用每日新会话闸门'
+          checked={enabled}
+          onCheckedChange={(next) => patchGate({ enabled: next })}
+        />
+      </div>
+
+      <div className='space-y-2 rounded-lg border p-3'>
+        <div className='flex flex-wrap items-center justify-between gap-2'>
+          <div className='space-y-0.5'>
+            <Label>自然日重置时区</Label>
+            <p className='text-xs leading-5 text-muted-foreground'>
+              每日 00:00 按此时区重置计数；默认 UTC，可改为 Asia/Shanghai 或任意
+              IANA 时区。
+            </p>
+          </div>
+          {tzNow ? (
+            <span className='rounded-md bg-muted px-2 py-0.5 text-xs text-muted-foreground tabular-nums'>
+              当前 {tzNow}
+            </span>
+          ) : null}
+        </div>
+        <TimezonePicker
+          value={tzValue}
+          className='w-full sm:w-64'
+          onChange={(reset_timezone) => patchGate({ reset_timezone })}
+        />
+        {!tzValid ? (
+          <p role='alert' className='text-xs text-destructive'>
+            重置时区无效，请填写合法的 IANA 时区名称（例如 UTC、Asia/Shanghai）
+          </p>
+        ) : null}
+      </div>
+
+      <div className='rounded-lg border'>
+        <div className='border-b px-3 py-2.5'>
+          <div className='text-sm font-medium'>按账号等级配置每日上限</div>
+          <p className='text-xs leading-5 text-muted-foreground'>
+            0 表示该等级不限（不会回落到「默认」）；单实例可在 VM
+            调度弹窗单独覆盖。
+            {!enabled ? ' 当前总开关未启用，可先预设各等级上限再开启。' : ''}
+          </p>
+        </div>
+        <div className='divide-y'>
+          {DAILY_SESSION_TIER_META.map((item) => {
+            const value = normalized.tier_limits[item.key]
+            return (
+              <div key={item.key} className='space-y-2 px-3 py-3'>
+                <StepperSetting
+                  id={`claude-daily-session-${item.key}`}
+                  label={item.label}
+                  desc={item.hint}
+                  value={value}
+                  min={0}
+                  max={DAILY_SESSION_LIMIT_MAX}
+                  unit='个'
+                  fallback={0}
+                  onChange={(next) => setTierLimit(item.key, next)}
+                />
+                <ChipGroup
+                  label={`${item.label}每日新会话常用值`}
+                  value={value}
+                  options={withCurrent(DAILY_SESSION_STEPS, value)}
+                  onChange={(next) => setTierLimit(item.key, next)}
+                />
+              </div>
+            )
+          })}
+        </div>
+      </div>
+
+      {gateError && tzValid ? (
+        <p role='alert' className='text-xs text-destructive'>
+          {gateError}
+        </p>
+      ) : null}
+    </div>
+  )
+}
+
 export function QuotaTierPane({
   tiers,
   quota,
@@ -468,7 +628,9 @@ export function QuotaTierPane({
   onFailoverChange: (patch: Obj) => void
   saving?: boolean
   pending?: boolean
-  pendingCards?: Partial<Record<'gates' | 'concurrency' | 'rpm', boolean>>
+  pendingCards?: Partial<
+    Record<'gates' | 'concurrency' | 'rpm' | 'dailySessions', boolean>
+  >
   maxBodyMib?: number
 }) {
   const list = useQuery(vmsListQueryOptions(5000))
@@ -477,7 +639,9 @@ export function QuotaTierPane({
   const [draftTiers, setDraftTiers] = useState<
     Record<QuotaTierKey, QuotaTierPolicy>
   >(cloneTiers(tiers))
-  const [draftQuota, setDraftQuota] = useState<Obj>({ ...quota })
+  const [draftQuota, setDraftQuota] = useState<Obj>(() =>
+    cloneQuotaDraft(quota)
+  )
   const [weeklyExpanded, setWeeklyExpanded] = useState(false)
   const triggerRefs = useRef<
     Partial<Record<DialogKind, HTMLButtonElement | null>>
@@ -494,7 +658,7 @@ export function QuotaTierPane({
   const openDialog = (kind: DialogKind) => {
     if (saving) return
     setDraftTiers(cloneTiers(tiers))
-    setDraftQuota({ ...quota })
+    setDraftQuota(cloneQuotaDraft(quota))
     setTier('default')
     setWeeklyExpanded(false)
     setDialog(kind)
@@ -503,6 +667,7 @@ export function QuotaTierPane({
     if (!saving) setDialog(null)
   }
   const gatesOrderError = exhaustionGuardOrderError(draftQuota)
+  const dailySessionError = dailySessionGateError(draftQuota)
   const apply = () => {
     if (!dialog || saving) return
     if (dialog === 'details') {
@@ -570,6 +735,13 @@ export function QuotaTierPane({
           max_rpm: numberOf(policy.max_rpm, TIER_DEFAULTS[key].max_rpm),
         })
       })
+    } else if (dialog === 'daily_sessions') {
+      if (dailySessionError) return
+      onQuotaChange({
+        daily_session_gate: normalizeDailySessionGate(
+          draftQuota.daily_session_gate
+        ),
+      })
     }
     setDialog(null)
   }
@@ -602,7 +774,9 @@ export function QuotaTierPane({
         ? '执行并发'
         : dialog === 'rpm'
           ? '请求速率'
-          : '生效账号与本槽覆盖'
+          : dialog === 'daily_sessions'
+            ? '每日新会话闸门'
+            : '生效账号与当前实例覆盖'
 
   return (
     <div className='space-y-4'>
@@ -611,7 +785,7 @@ export function QuotaTierPane({
         title='Claude 配额'
         desc={`${claudeItems.length} 个账号。GPT 配额在 OpenAI 页。`}
       >
-        <div className='grid grid-cols-1 gap-3 lg:grid-cols-2 xl:grid-cols-3'>
+        <div className='grid grid-cols-1 gap-3 lg:grid-cols-2 xl:grid-cols-4'>
           <QuotaSummary
             icon={Clock3}
             title='配额闸线'
@@ -657,6 +831,18 @@ export function QuotaTierPane({
             disabled={saving}
             onClick={() => openDialog('rpm')}
           />
+          <QuotaSummary
+            icon={MessageSquare}
+            title='每日新会话闸门'
+            value={formatDailySessionGateSummary(quota.daily_session_gate)}
+            desc='按账号等级限制 Anthropic 单实例每日新建主会话数；0 = 不限'
+            pending={pendingCards ? !!pendingCards.dailySessions : pending}
+            buttonRef={(node) => {
+              triggerRefs.current.daily_sessions = node
+            }}
+            disabled={saving}
+            onClick={() => openDialog('daily_sessions')}
+          />
         </div>
         <Button
           ref={(node) => {
@@ -671,10 +857,11 @@ export function QuotaTierPane({
           <Info className='size-4 text-muted-foreground' aria-hidden />
           <span className='min-w-0 flex-1'>
             <span className='block text-sm font-medium'>
-              生效账号与本槽覆盖
+              生效账号与当前实例覆盖
             </span>
             <span className='block text-xs font-normal text-muted-foreground'>
-              查看来源、运行状态，并进入单槽 VM 调度；这里不复制逐槽编辑器。
+              查看账号来源、运行状态，并直达单实例调度配置（单实例独立覆写请在「VM
+              管理」详情弹窗调整）。
             </span>
           </span>
         </Button>
@@ -683,7 +870,7 @@ export function QuotaTierPane({
       <PaneSection
         icon={HardDrive}
         title='请求体上限'
-        desc='入站请求正文的最大大小（受当前进程 KIN_MAX_BODY 封顶），图片和工具写入的大文件都算在内，超过返回 413。Claude 与 GPT 共用（Gemini 独立走宿主限制）；保存后 Claude 槽在无在飞请求时重载 kernel，GPT 槽的 codex-kernel 在下次空闲请求时应用新上限。'
+        desc='入站请求正文的最大大小（受当前进程 KIN_MAX_BODY 封顶），图片和工具写入的大文件都算在内，超过返回 413。Claude 与 GPT 共用（Gemini 独立走宿主限制）；保存后 Claude 实例在无进行中请求时重载 kernel，GPT 实例的 codex-kernel 在下次空闲请求时应用新上限。'
       >
         <fieldset disabled={saving} className='min-w-0 border-0 p-0'>
           <SliderSetting
@@ -729,7 +916,10 @@ export function QuotaTierPane({
       >
         <DialogContent
           showCloseButton={!saving}
-          className={quotaDialogClass(dialog ?? '', dialog === 'gates')}
+          className={quotaDialogClass(
+            dialog ?? '',
+            dialog === 'gates' || dialog === 'daily_sessions'
+          )}
         >
           <DialogHeader>
             <DialogTitle>{title}</DialogTitle>
@@ -790,6 +980,17 @@ export function QuotaTierPane({
                 }
               />
             ) : null}
+            {dialog === 'daily_sessions' ? (
+              <ClaudeDailySessionGate
+                quota={draftQuota}
+                onGateChange={(daily_session_gate) =>
+                  setDraftQuota((current) => ({
+                    ...current,
+                    daily_session_gate,
+                  }))
+                }
+              />
+            ) : null}
             {dialog === 'details' ? (
               <PlatformAccountList
                 platform='claude'
@@ -812,7 +1013,11 @@ export function QuotaTierPane({
             {dialog !== 'details' ? (
               <Button
                 type='button'
-                disabled={saving || (dialog === 'gates' && !!gatesOrderError)}
+                disabled={
+                  saving ||
+                  (dialog === 'gates' && !!gatesOrderError) ||
+                  (dialog === 'daily_sessions' && !!dailySessionError)
+                }
                 className='min-h-11'
                 onClick={apply}
               >

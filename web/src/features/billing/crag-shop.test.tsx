@@ -734,7 +734,12 @@ describe('CRAG buyer presentation and activation wire', () => {
     expect(html).toContain(
       '每张码从兑换时独立计时，未到期额度相加；不绑定、不启动 VM。'
     )
-    expect(state.hostInput?.type).toBe('password')
+    expect(state.hostInput?.type).toBe('text')
+    expect((state.hostInput as Record<string, unknown>)['data-masked']).toBe(
+      'true'
+    )
+    expect(state.hostInput?.className).toContain('masked-input')
+    expect(state.hostInput?.autoComplete).toBe('chrome-off')
     fillHostCode('   ')
     expect(
       state.buttons.find((button) => button.children === '兑换到本机')?.disabled
@@ -1867,5 +1872,27 @@ describe('CRAG 画布本地缓存、哈希跳过与防超时加载', () => {
     } finally {
       click('Claude CRAG')
     }
+  })
+
+  it('标签页切到后台后跳过定时目录轮询', async () => {
+    vi.useFakeTimers()
+    state.values = []
+    vi.stubGlobal('localStorage', makeStorage())
+    stubBrowserEnv()
+    ;(document as { visibilityState: string }).visibilityState = 'hidden'
+    vi.mocked(api).mockResolvedValue(catalog)
+
+    render()
+    const catalogEffect = vi.mocked(useEffect).mock.calls[1]?.[0]
+    const cleanup = catalogEffect?.()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(api).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(api).toHaveBeenCalledTimes(1)
+
+    if (typeof cleanup === 'function') cleanup()
+    vi.useRealTimers()
   })
 })

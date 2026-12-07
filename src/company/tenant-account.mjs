@@ -86,6 +86,8 @@ export function updateTenantAccount(panelUsers, { userId, username }, body) {
   } catch (error) {
     db.exec('ROLLBACK')
     if (
+      (error.code === '23505' &&
+        /users.*(?:username|email)|(?:username|email).*users/.test(error.constraint || error.message)) ||
       error.message.includes('UNIQUE constraint failed: users.username') ||
       error.message.includes('UNIQUE constraint failed: users.email')
     ) {

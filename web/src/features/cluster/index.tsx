@@ -97,9 +97,12 @@ function checkedTime(iso: string | null | undefined): string | null {
 
 export function ClusterPage() {
   const qc = useQueryClient()
-  const dash = useQuery(dashboardQueryOptions(5000))
+  const dash = useQuery({
+    ...dashboardQueryOptions(5000),
+    refetchIntervalInBackground: false,
+  })
   const me = useQuery(meQueryOptions())
-  const cluster = useQuery(clusterNodesQueryOptions())
+  const cluster = useQuery(clusterNodesQueryOptions(5000))
   const localLink = useQuery(clusterLocalQueryOptions())
   const pools = useQuery(vmPoolsQueryOptions())
   const canManage = me.data?.role === 'admin'
@@ -254,9 +257,8 @@ ANTI-PATTERN: Local board vs remote table, lifetime spend per host, one-sample l
               label='槽位'
               value={String(summary.slots)}
               hint={[
-                `接单中 ${summary.on}`,
-                `受限 ${summary.restricted}`,
-                summary.stopped ? `停 ${summary.stopped}` : '',
+                `可用 ${summary.available}`,
+                summary.unavailable ? `不可用 ${summary.unavailable}` : '',
               ]
                 .filter(Boolean)
                 .join(' · ')}

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { Vm } from '@/types/panel-vm'
+import { isAutoSlotName, slotCodeOf, slotCustomName } from '@/lib/vm-kind'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -48,7 +49,10 @@ export function VmNameField({
   onSave,
   onSaveId,
 }: VmNameFieldProps) {
-  const current = String(vm.name || '')
+  const code = slotCodeOf(vm)
+  const custom = slotCustomName(vm)
+  const current =
+    custom || (isAutoSlotName(vm.name) ? '' : String(vm.name || '').trim())
   const currentId = String(vm.id || '')
   const [draft, setDraft] = useState(current)
   const [idDraft, setIdDraft] = useState(currentId)
@@ -61,15 +65,22 @@ export function VmNameField({
   const tooLong = [...next].length > VM_DISPLAY_NAME_MAX
   const idProblem = vmIdError(nextId, currentId)
   const busy = saving || savingId
+  const canClearToCode = Boolean(code && current && !next)
 
   if (!canEdit) {
     return (
       <div className='mb-4 flex flex-wrap items-baseline gap-x-4 gap-y-1 text-sm'>
+        {code ? (
+          <span className='text-muted-foreground'>
+            槽位编号{' '}
+            <span className='font-mono text-xs text-foreground'>{code}</span>
+          </span>
+        ) : null}
         <span>
-          名称 <span className='font-medium'>{current || '—'}</span>
+          自定义名称 <span className='font-medium'>{current || '—'}</span>
         </span>
         <span className='text-muted-foreground'>
-          编号 <span className='font-mono text-xs'>{currentId}</span>
+          ID <span className='font-mono text-xs'>{currentId}</span>
         </span>
       </div>
     )
@@ -79,14 +90,19 @@ export function VmNameField({
     <div className='mb-4 space-y-2'>
       <div className='flex flex-wrap items-end gap-2'>
         <form
-          className='flex flex-wrap items-end gap-2'
+          autoComplete='off'
+          className='flex w-full flex-wrap items-end gap-2 sm:w-auto'
           onSubmit={(event) => {
             event.preventDefault()
-            if (busy || !dirty || !next || tooLong) return
-            onSave(next)
+            if (busy || !dirty || tooLong) return
+            if (next) {
+              onSave(next)
+            } else if (canClearToCode) {
+              onSave(code)
+            }
           }}
         >
-          <div className='space-y-1'>
+          <div className='min-w-0 flex-1 space-y-1 sm:flex-none'>
             <Label
               htmlFor='vm-display-name'
               className='text-xs text-muted-foreground'
@@ -96,10 +112,11 @@ export function VmNameField({
             <Input
               id='vm-display-name'
               value={draft}
+              placeholder={code ? `默认 ${code}` : '输入自定义名称'}
               maxLength={VM_DISPLAY_NAME_MAX}
               disabled={busy}
               spellCheck={false}
-              className='h-8 w-56'
+              className='h-8 w-full sm:w-56'
               aria-label='自定义名称'
               onChange={(event) => setDraft(event.target.value)}
             />
@@ -108,21 +125,22 @@ export function VmNameField({
             size='sm'
             type='submit'
             className='cursor-pointer'
-            disabled={busy || !dirty || !next || tooLong}
+            disabled={busy || !dirty || (!next && !canClearToCode) || tooLong}
             loading={saving}
           >
             保存名称
           </Button>
         </form>
         <form
-          className='flex flex-wrap items-end gap-2'
+          autoComplete='off'
+          className='flex w-full flex-wrap items-end gap-2 sm:w-auto'
           onSubmit={(event) => {
             event.preventDefault()
             if (busy || !idDirty || idProblem || !onSaveId) return
             onSaveId(nextId)
           }}
         >
-          <div className='space-y-1'>
+          <div className='min-w-0 flex-1 space-y-1 sm:flex-none'>
             <Label htmlFor='vm-id' className='text-xs text-muted-foreground'>
               编号
             </Label>
@@ -132,7 +150,7 @@ export function VmNameField({
               maxLength={VM_ID_MAX}
               disabled={busy || !onSaveId}
               spellCheck={false}
-              className='h-8 w-40 font-mono text-xs'
+              className='h-8 w-full font-mono text-xs sm:w-40'
               aria-label='编号'
               onChange={(event) => setIdDraft(event.target.value)}
             />

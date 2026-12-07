@@ -1,15 +1,28 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { updateCrag, cragUpdateInventory, localPanelApi, runningCragHashes } from '../../scripts/update-crag.mjs'
+import {
+  updateCrag,
+  cragUpdateInventory,
+  localPanelApi,
+  parseUpdateCragArgs,
+  runningCragHashes,
+} from '../../scripts/update-crag.mjs'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { seedEncryptedPackage } from '../fixtures/crag-license.mjs'
-import { verifyCragV2Tree } from '../../src/lib/vm/wrap-cli-runtime.mjs'
+import { fixtureAuthority, seedEncryptedPackage } from '../fixtures/crag-license.mjs'
+import { syncSharedStoreCrag, verifyCragV2Tree } from '../../src/lib/vm/wrap-cli-runtime.mjs'
 
-function fixture(t) {
+function setPackageVersion(dir, version) {
+  const file = path.join(dir, 'manifest.json')
+  const manifest = JSON.parse(fs.readFileSync(file))
+  fs.writeFileSync(file, JSON.stringify({ ...manifest, software_version: version }))
+}
+
+function fixture(t, { installedVersion, targetVersion } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-update-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   fs.mkdirSync(path.join(root, 'src/config'), { recursive: true })
@@ -24,6 +37,7 @@ function fixture(t) {
     { id: 'vm-codex', platform: 'openai', status: 'running' },
   ]
   const pkg = seedEncryptedPackage(root, { revision: 'old' })
+  if (installedVersion) setPackageVersion(pkg, installedVersion)
   for (const vm of vms) {
     fs.writeFileSync(path.join(root, 'vms', `${vm.id}.json`), JSON.stringify(vm))
     const dir = path.join(root, 'vms', vm.id, 'cli-home/.kin')
@@ -33,6 +47,7 @@ function fixture(t) {
       fs.cpSync(pkg, path.join(dir, 'crag-v2'), { recursive: true })
   }
   seedEncryptedPackage(root, { revision: 'new' })
+  if (targetVersion) setPackageVersion(pkg, targetVersion)
   const calls = []
   // Mirrors a `requireInternalToken` probe: CRAG identity is only trusted from
   // an authenticated internal response.
@@ -121,6 +136,67 @@ test('CRAG update is idempotent and does not pause or restart already current sl
   f.calls.length = 0
   assert.equal((await updateCrag(f.root, f)).ok, true)
   assert.deepEqual(f.calls, [])
+})
+
+for (const latest of [false, true]) {
+  test(`automatic CRAG update preserves newer slots and dormant copies (latest=${latest})`, async (t) => {
+    const f = fixture(t, { installedVersion: '5.0.1', targetVersion: '5.0.0' })
+    const ids = ['vm-live', 'vm-stop', 'vm-cache']
+    const manifests = ids.map((id) => path.join(f.root, 'vms', id, 'cli-home/.kin/crag-v2/manifest.json'))
+    const before = manifests.map((file) => fs.readFileSync(file))
+    const records = ids.map((id) => fs.readFileSync(path.join(f.root, 'vms', `${id}.json`)))
+    const result = await updateCrag(f.root, {
+      ...f,
+      latest,
+      coreWait: { timeoutMs: 0 },
+      api: () => assert.fail('newer slots must never reach managed install'),
+      coreHashes: () => assert.fail('preserved newer slots must not be probed or restarted'),
+    })
+    assert.equal(result.ok, true)
+    assert.deepEqual(f.calls, [], 'newer slots must never reach managed install')
+    for (const [i, id] of ids.entries()) {
+      assert.deepEqual(fs.readFileSync(manifests[i]), before[i])
+      assert.deepEqual(fs.readFileSync(path.join(f.root, 'vms', `${id}.json`)), records[i])
+      assert.equal(result.items.find((item) => item.id === id).reason, 'newer_version')
+    }
+  })
+}
+
+for (const [installedVersion, targetVersion, tag] of [
+  ['5.0.1', '5.0.0', 'v5.0.0'],
+  ['5.0.9', '5.0.10', ''],
+]) {
+  test(`CRAG update ${installedVersion} -> ${targetVersion} with tag=${tag || 'automatic'}`, async (t) => {
+    const f = fixture(t, { installedVersion, targetVersion })
+    assert.equal((await updateCrag(f.root, { ...f, tag })).ok, true)
+    assert.deepEqual(
+      f.calls[0].body.targets.map(({ id }) => id),
+      ['vm-live', 'vm-stop'],
+    )
+    for (const id of ['vm-live', 'vm-stop', 'vm-cache']) {
+      const manifest = JSON.parse(fs.readFileSync(path.join(f.root, 'vms', id, 'cli-home/.kin/crag-v2/manifest.json')))
+      assert.equal(manifest.software_version, targetVersion)
+    }
+  })
+}
+
+test('automatic CRAG downgrade protection uses cluster installation versions without local probes', async (t) => {
+  const f = fixture(t, { targetVersion: '5.0.0' })
+  for (const vm of f.vms.slice(0, 2)) {
+    fs.writeFileSync(
+      path.join(f.root, 'vms', `${vm.id}.json`),
+      JSON.stringify({
+        ...vm,
+        node_id: 'node-one',
+        kernel_installation: { kernel: 'crag', version: '5.0.10' },
+      }),
+    )
+    fs.rmSync(path.join(f.root, 'vms', vm.id, 'cli-home/.kin/crag-v2'), { recursive: true })
+  }
+  const result = await updateCrag(f.root, f)
+  assert.deepEqual(f.calls, [])
+  assert.equal(result.items.find(({ id }) => id === 'vm-live').reason, 'newer_version')
+  assert.equal(result.items.find(({ id }) => id === 'vm-stop').reason, 'newer_version')
 })
 
 test('local KVM CRAG update replaces active and stopped packages through the managed install', async (t) => {
@@ -373,3 +449,252 @@ test('mixed-arch active local CRAG slots pull and verify each slot against its o
   assert.deepEqual(pulledArchs, ['primary', 'arm64'])
   assert.equal(verifyCragV2Tree(path.join(f.root, 'vms/vm-cache/cli-home/.kin/crag-v2'), { arch: 'arm64' }).ok, true)
 })
+
+test('updateCrag defaults to pinned deploy/payload.json (latest=false) unless latest=true or --latest CLI flag is given', async (t) => {
+  const f = fixture(t)
+  const seenPulls = []
+  const pull = async (_root, opts) => {
+    seenPulls.push(opts)
+    return { ok: true, release: { tag: 'payload-2026.11.20-crag-3.1.8', payload_tag: 'payload-2026.11.20-crag-3.1.8' } }
+  }
+  await updateCrag(f.root, { ...f, pull })
+  await updateCrag(f.root, { ...f, pull, latest: true })
+  assert.deepEqual(seenPulls, [
+    { kernel: 'crag', tag: '', latest: false },
+    { kernel: 'crag', tag: '', latest: true },
+  ])
+
+  assert.deepEqual(parseUpdateCragArgs(['/opt/vm2api']), {
+    root: path.resolve('/opt/vm2api'),
+    tag: '',
+    latest: false,
+  })
+  assert.deepEqual(parseUpdateCragArgs(['/opt/vm2api', '--latest']), {
+    root: path.resolve('/opt/vm2api'),
+    tag: '',
+    latest: true,
+  })
+  assert.deepEqual(parseUpdateCragArgs(['/opt/vm2api', 'v5.0.0', '--latest']), {
+    root: path.resolve('/opt/vm2api'),
+    tag: 'v5.0.0',
+    latest: true,
+  })
+})
+
+const unixTest = process.platform === 'win32' ? test.skip : test
+
+unixTest(
+  'updateCrag detects shared store CRAG/Claude drift on crag-debian13 slots and fails closed if panel leaves store stale',
+  async (t) => {
+    const f = fixture(t, { installedVersion: '5.0.3', targetVersion: '5.0.3' })
+    const vmFile = path.join(f.root, 'vms', 'vm-live.json')
+    const vmRec = JSON.parse(fs.readFileSync(vmFile, 'utf8'))
+    fs.writeFileSync(vmFile, JSON.stringify({ ...vmRec, kernel: 'crag-debian13', runtime: { type: 'kvm' } }))
+
+    // Align vm-live's slot .kin/crag-v2 with the latest target package so only shared store drift remains.
+    const latestPkg = path.join(f.root, 'share/crag/kernels/v2/amd64')
+    const liveInstalled = path.join(f.root, 'vms/vm-live/cli-home/.kin/crag-v2')
+    fs.rmSync(liveInstalled, { recursive: true, force: true })
+    fs.cpSync(latestPkg, liveInstalled, { recursive: true })
+    const latestCore = JSON.parse(fs.readFileSync(path.join(latestPkg, 'manifest.json'), 'utf8')).payload
+      .plaintext_sha256
+
+    // Case 1: panel reports success without syncing store/ -> fail closed with crag_shared_store_mismatch.
+    const submitted = []
+    let items
+    const staleApi = async (endpoint, body) => {
+      if (endpoint === '/api/panel/kernels/crag-update') {
+        submitted.push(body.targets.map((entry) => entry.id))
+        items = body.targets.map(({ id, payload_tag }) => {
+          const vm = JSON.parse(fs.readFileSync(path.join(f.root, 'vms', `${id}.json`), 'utf8'))
+          const dest = path.join(f.root, 'vms', id, 'cli-home/.kin/crag-v2')
+          fs.rmSync(dest, { recursive: true, force: true })
+          fs.cpSync(latestPkg, dest, { recursive: true })
+          return { id, ok: true, status: vm.status, payload_tag }
+        })
+        return { job_id: 'stale-store-job' }
+      }
+      return { state: 'completed', report: { ok: true, items } }
+    }
+    await assert.rejects(
+      updateCrag(f.root, { ...f, api: staleApi, coreHashes: async () => [latestCore] }),
+      /crag_shared_store_mismatch:vm-live/,
+    )
+    assert.ok(submitted[0].includes('vm-live'))
+
+    // Case 2: panel syncs shared store (both crag/current and claude/current) -> succeeds and subsequent run is a no-op.
+    const syncedApi = async (endpoint, body) => {
+      if (endpoint === '/api/panel/kernels/crag-update') {
+        submitted.push(body.targets.map((entry) => entry.id))
+        const synced = syncSharedStoreCrag(f.root, { arch: 'amd64', createIfMissing: true })
+        assert.equal(synced.ok, true, synced.error)
+        items = body.targets.map(({ id, payload_tag }) => {
+          const vm = JSON.parse(fs.readFileSync(path.join(f.root, 'vms', `${id}.json`), 'utf8'))
+          const dest = path.join(f.root, 'vms', id, 'cli-home/.kin/crag-v2')
+          fs.rmSync(dest, { recursive: true, force: true })
+          fs.cpSync(latestPkg, dest, { recursive: true })
+          return { id, ok: true, status: vm.status, payload_tag }
+        })
+        return { job_id: 'synced-store-job' }
+      }
+      return { state: 'completed', report: { ok: true, items } }
+    }
+    const okRes = await updateCrag(f.root, { ...f, api: syncedApi, coreHashes: async () => [latestCore] })
+    assert.equal(okRes.ok, true)
+    assert.equal(fs.readlinkSync(path.join(f.root, 'store/crag/current')), 'versions/5.0.3')
+    assert.equal(fs.readlinkSync(path.join(f.root, 'store/claude/current')), 'versions/2.1.321/claude')
+
+    // Re-running once store/crag/current and store/claude/current match submits zero targets.
+    let secondCalled = false
+    const noopApi = async () => {
+      secondCalled = true
+      return { job_id: 'unexpected' }
+    }
+    const noopRes = await updateCrag(f.root, { ...f, api: noopApi, coreHashes: async () => [latestCore] })
+    assert.equal(noopRes.ok, true)
+    assert.equal(secondCalled, false)
+  },
+)
+
+unixTest(
+  'updateCrag short-circuits network pull on local pinned cache hit, refreshes existing store/ without custom-os CRAG slots, and keeps going when one slot is busy',
+  async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-update-cache-busy-'))
+    t.after(() => {
+      const makeWritable = (dir) => {
+        if (!fs.existsSync(dir)) return
+        try {
+          fs.chmodSync(dir, 0o755)
+        } catch {}
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          if (entry.isSymbolicLink()) continue
+          const p = path.join(dir, entry.name)
+          if (entry.isDirectory()) makeWritable(p)
+        }
+      }
+      makeWritable(root)
+      fs.rmSync(root, { recursive: true, force: true })
+    })
+    const authority = fixtureAuthority(root)
+    fs.mkdirSync(path.join(root, 'src/config'), { recursive: true })
+    fs.writeFileSync(path.join(root, 'src/config/routing.json'), JSON.stringify({ inference: { dataplane: 'wrap' } }))
+    fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+
+    // Seed old 6.0.5 / 2.1.321 slots + existing host store/ on 2.1.321.
+    const oldPkg = seedEncryptedPackage(root, {
+      authority,
+      arch: 'amd64',
+      revision: '6.0.5',
+      softwareVersion: '6.0.5',
+      claudeVersion: '2.1.321',
+    })
+    const initialStore = syncSharedStoreCrag(root, { arch: 'amd64', createIfMissing: true })
+    assert.equal(initialStore.ok, true, initialStore.error)
+    assert.equal(fs.readlinkSync(path.join(root, 'store/claude/current')), 'versions/2.1.321/claude')
+
+    const vms = [
+      { id: 'vm-busy', dataplane: 'crag', crag_kernel_version: 'v2', status: 'running', runtime: { arch: 'amd64' } },
+      { id: 'vm-idle', dataplane: 'crag', crag_kernel_version: 'v2', status: 'stopped', runtime: { arch: 'amd64' } },
+      { id: 'vm-cache', dataplane: 'wrap', status: 'running', runtime: { arch: 'amd64' } },
+    ]
+    for (const vm of vms) {
+      fs.writeFileSync(path.join(root, 'vms', `${vm.id}.json`), JSON.stringify(vm))
+      const kinDir = path.join(root, 'vms', vm.id, 'cli-home/.kin')
+      fs.mkdirSync(kinDir, { recursive: true })
+      fs.cpSync(oldPkg, path.join(kinDir, 'crag-v2'), { recursive: true })
+    }
+
+    // Advance local host package to 6.0.6 / 2.1.337 (cleanly replacing 6.0.5 factory) and pin it in deploy/payload.json.
+    fs.rmSync(oldPkg, { recursive: true, force: true })
+    const newPkg = seedEncryptedPackage(root, {
+      authority,
+      arch: 'amd64',
+      revision: '6.0.6',
+      softwareVersion: '6.0.6',
+      claudeVersion: '2.1.337',
+    })
+    const manifest606 = JSON.parse(fs.readFileSync(path.join(newPkg, 'manifest.json'), 'utf8'))
+    const manifest606Sha = crypto
+      .createHash('sha256')
+      .update(fs.readFileSync(path.join(newPkg, 'manifest.json')))
+      .digest('hex')
+    const pinnedTag = 'payload-2026.12.07-crag-6.0.6'
+    fs.mkdirSync(path.join(root, 'deploy'), { recursive: true })
+    fs.writeFileSync(
+      path.join(root, 'deploy/payload.json'),
+      JSON.stringify({
+        crag_release: pinnedTag,
+        crag_authorization: {
+          issuer_public_key_id: manifest606.authorization.public_key_id,
+          payload_key_id: manifest606.payload.key_id,
+        },
+        files: [{ path: 'share/crag/kernels/v2/amd64/manifest.json', sha256: manifest606Sha }],
+      }),
+    )
+
+    let pullCalls = 0
+    let jobItems
+    const api = async (endpoint, body) => {
+      if (endpoint === '/api/panel/kernels/crag-update') {
+        jobItems = body.targets.map(({ id, payload_tag }) => {
+          assert.equal(payload_tag, pinnedTag)
+          if (id === 'vm-busy') {
+            return { id, ok: false, status: 'running', code: 'crag_slot_not_idle' }
+          }
+          const dest = path.join(root, 'vms', id, 'cli-home/.kin/crag-v2')
+          fs.rmSync(dest, { recursive: true, force: true })
+          fs.cpSync(newPkg, dest, { recursive: true })
+          return { id, ok: true, status: 'stopped', payload_tag }
+        })
+        return { job_id: 'busy-partial-job' }
+      }
+      return { state: 'completed', report: { ok: false, items: jobItems } }
+    }
+
+    const res = await updateCrag(root, {
+      api,
+      pull: async () => {
+        pullCalls += 1
+        assert.fail('network pull must be skipped when local package matches deploy/payload.json')
+      },
+      coreHashes: async () => [manifest606.payload.plaintext_sha256],
+      health: async () => ({
+        status: 200,
+        ok: true,
+        internalTokenAuthenticated: true,
+        healthy: true,
+        license_valid: true,
+        runtime_variant: 'crag-v2',
+        active_requests: 0,
+        continuations: 0,
+        queued: 0,
+      }),
+    })
+
+    assert.equal(pullCalls, 0)
+    assert.equal(res.ok, true)
+    assert.equal(res.cached, true)
+    assert.equal(res.partial, true)
+    assert.deepEqual(res.deferred, ['vm-busy'])
+    assert.equal(res.shared_store_synced, true)
+
+    // vm-busy deferred safely; vm-idle and vm-cache upgraded to 2.1.337; store/ flipped to 2.1.337.
+    const busyItem = res.items.find((row) => row.id === 'vm-busy')
+    assert.equal(busyItem.deferred, true)
+    assert.equal(busyItem.code, 'crag_slot_not_idle')
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(root, 'vms/vm-idle/cli-home/.kin/crag-v2/manifest.json'), 'utf8'))
+        .officialClaude.version,
+      '2.1.337',
+    )
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(root, 'vms/vm-cache/cli-home/.kin/crag-v2/manifest.json'), 'utf8'))
+        .officialClaude.version,
+      '2.1.337',
+    )
+    assert.equal(fs.readlinkSync(path.join(root, 'store/claude/current')), 'versions/2.1.337/claude')
+    assert.equal(fs.readlinkSync(path.join(root, 'store/claude/previous')), 'versions/2.1.321/claude')
+    assert.equal(fs.readlinkSync(path.join(root, 'store/crag/current')), 'versions/6.0.6')
+    assert.equal(fs.readlinkSync(path.join(root, 'store/crag/previous')), 'versions/6.0.5')
+  },
+)

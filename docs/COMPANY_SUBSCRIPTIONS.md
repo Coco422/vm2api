@@ -177,14 +177,19 @@ Claude 复用原重置模块的持久化幂等、账号/组织锁与不确定结
 
 ## 本地验收
 
+候选 2.0 使用 PostgreSQL 18，先在本机启动独立测试 PG / Redis，再设置以下回环测试连接；
+生产仍以 [当前部署状态](PRODUCTION_STATUS.md) 为准。
+
 ```bash
+export VM2API_TEST_PG_URL=postgresql://vm2api:testpass@127.0.0.1:15432/vm2api
+export VM2API_TEST_REDIS_URL=redis://127.0.0.1:16379/0
 node scripts/company-local.mjs build
 node scripts/company-local.mjs serve
 # http://127.0.0.1:8791/cc#/employee
 # 合成 Key：sk-vm-local-demo-alice 或 sk-vm-local-demo-bob
 ```
 
-沙箱只监听 `127.0.0.1:8791`。它使用真实 SQLite、ApiKeyStore、员工路由、原管理台用户/Key/归属接口和前端构建，所有订阅、用量和上游操作是合成数据；不会启动原生产 server，也不会访问 Docker、SSH、Cloudflare 或真实订阅。管理接口仅开放本轮验收需要的功能，其余容器操作、授权、集群和部署请求均拒绝。真实上游探测/兑换接入复用了既有实现，本地以注入模拟和既有模块单测验证，尚未对真实订阅做端到端验证。
+沙箱只监听 `127.0.0.1:8791`。它使用独立 schema 的真实 PostgreSQL 18、ApiKeyStore、员工路由、原管理台用户/Key/归属接口和前端构建，所有订阅、用量和上游操作是合成数据；不会启动原生产 server，也不会访问 Docker、SSH、Cloudflare 或真实订阅。管理接口仅开放本轮验收需要的功能，其余容器操作、授权、集群和部署请求均拒绝。真实上游探测/兑换接入复用了既有实现，本地以注入模拟和既有模块单测验证，尚未对真实订阅做端到端验证。
 
 ### 本地管理员测试
 
@@ -196,7 +201,7 @@ node scripts/company-local.mjs serve
 - 密钥管理：`/cc#/keys`。「生成」时先选「所属员工 / 用户」，分类选 OAuth 槽位、分组选 anthropic，再勾选已分配 VM；设置 Key 并发、请求额度、USD 额度。额度 `0` 表示不限。已有 Key 可通过「编辑」调整。
 - 将新生成 Key 输入 `/cc#/employee`，应仅显示该员工且属于该 Key 范围的 VM；管理员页面与员工页面使用同一套本地数据。
 
-Key 并发与 VM 并发属于不同限制；实际网关需同时满足两者。本沙箱仅验证配置保存、归属、鉴权和页面联动，不运行推理 worker，不能用它验证真实并发吞吐或真实订阅。重启保留管理员测试修改；`node scripts/company-local.mjs cleanup` 一次性清理所有本轮本地用户、会话、Key、VM、数据库、构建、截图和日志。不要在此输入生产凭证。
+Key 并发与 VM 并发属于不同限制；实际网关需同时满足两者。本沙箱仅验证配置保存、归属、鉴权和页面联动，不运行推理 worker，不能用它验证真实并发吞吐或真实订阅。schema 归属记录在受管 `data/pg-fixture.json`，重启保留管理员测试修改；`node scripts/company-local.mjs cleanup` 一次性清理所有本轮本地用户、会话、Key、VM、数据库、构建、截图和日志。清理会连接原回环测试服务并只删除该受管 schema，数据库不可达时保留文件以便继续清理。不要在此输入生产凭证。
 
 建议人工验收：Alice 只看到研发 VM；Bob 只看到设计 VM；查询券后才能消费；模拟重置后额度恢复而Key 额度不变；统计范围切换有效；退出和刷新后需要重新输入 Key；使用无效 Key 有明确错误。不要在合成沙箱输入生产 Key。
 

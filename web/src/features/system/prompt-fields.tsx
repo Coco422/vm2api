@@ -30,6 +30,7 @@ import {
   promptDisplayText,
   promptSourceText,
 } from './prompt-presentation'
+import { ZeroInjectNotice } from './zero-inject-warning'
 
 type Compat = Record<string, unknown>
 
@@ -125,6 +126,7 @@ export function PromptFields({
   blocks,
   compat,
   server,
+  previewVars,
   onBlocksChange,
   onCompatChange,
 }: {
@@ -132,16 +134,17 @@ export function PromptFields({
   blocks: RawBlock[]
   compat: Compat
   server: Compat | undefined
+  previewVars?: Record<string, string>
   onBlocksChange: (blocks: RawBlock[]) => void
   onCompatChange: (next: Compat) => void
 }) {
   const envOn = isPresetEnvEnabled(compat, preset)
+  const isFull4x = previewVars?.prompt_shape === 'full'
   const fields = (environment: boolean) =>
     blocks.flatMap((block, index) => {
       const id = String(block.id ?? '')
       if (isEnvironmentBlock(id) !== environment) return []
-      if (id === 'dynamic_boundary' || (id === 'billing' && preset !== 'zero'))
-        return []
+      if (id === 'dynamic_boundary' || id === 'billing') return []
       const flag = environment
         ? ENV_FLAGS[id]
         : id === 'guidance'
@@ -162,8 +165,32 @@ export function PromptFields({
             ? isPresetGuidanceEnabled(compat, preset)
             : selected &&
               (!flag || presetFlagEnabled(compat, flag, preset) || !!literal)
+      // 2.1.321 removed the legacy 2.1.303 long environment instructions block; hide the dead toggle unless explicitly enabled or customized.
+      if (
+        id === 'env_instructions' &&
+        previewVars !== undefined &&
+        !String(previewVars.env_instructions_303 || '').trim() &&
+        !literal &&
+        !on
+      ) {
+        return []
+      }
       const enabled = on && (!environment || envOn)
       const effectId = `prompt-effect-${preset}-${index}`
+      const effectText =
+        id === 'guidance' && isFull4x
+          ? enabled
+            ? '4.x 模型已内置于核心提示词整段，此开关仅对 5.5 / 5.x 模型生效'
+            : '不发送「行为指引」段（4.x 模型已内置于核心提示词整段）'
+          : id === 'harness' && isFull4x
+            ? enabled
+              ? '4.x 模型发送完整官方提示词（关闭将移除）'
+              : '不发送「核心提示词」段'
+            : controlled
+              ? `${enabled ? '关闭将移除' : '不发送'}「${label}」段`
+              : !enabled
+                ? `已移除「${label}」段`
+                : literal || description
       return [
         <li
           key={`${id}-${index}`}
@@ -199,11 +226,7 @@ export function PromptFields({
                 !controlled && 'line-clamp-2'
               )}
             >
-              {controlled
-                ? `${enabled ? '关闭将移除' : '不发送'}「${label}」段`
-                : !enabled
-                  ? `已移除「${label}」段`
-                  : literal || description}
+              {effectText}
             </p>
           </div>
           <div className='flex shrink-0 items-center gap-1 pt-0.5'>
@@ -259,21 +282,26 @@ export function PromptFields({
       ]
     })
 
+  const systemFields = fields(false)
   const environment = fields(true)
   return (
     <div className='space-y-4'>
-      <section aria-label='system'>
-        <div className='flex items-center gap-2 pb-1.5'>
-          <FileText className='size-3.5 text-muted-foreground' aria-hidden />
-          <h4 className='text-xs font-semibold tracking-wide text-muted-foreground'>
-            系统提示词
-          </h4>
-          <span className='ml-auto rounded bg-muted/70 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground'>
-            system
-          </span>
-        </div>
-        <ul className='divide-y divide-border/50'>{fields(false)}</ul>
-      </section>
+      {preset === 'zero' ? <ZeroInjectNotice /> : null}
+
+      {systemFields.length ? (
+        <section aria-label='system'>
+          <div className='flex items-center gap-2 pb-1.5'>
+            <FileText className='size-3.5 text-muted-foreground' aria-hidden />
+            <h4 className='text-xs font-semibold tracking-wide text-muted-foreground'>
+              系统提示词
+            </h4>
+            <span className='ml-auto rounded bg-muted/70 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground'>
+              system
+            </span>
+          </div>
+          <ul className='divide-y divide-border/50'>{systemFields}</ul>
+        </section>
+      ) : null}
 
       {environment.length ? (
         <section

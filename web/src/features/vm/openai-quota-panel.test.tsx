@@ -221,7 +221,9 @@ describe('OpenaiQuotaPanel and OpenaiQuotaActions', () => {
         firstHeaders.get('Idempotency-Key')
       )
       await reset.onSuccess?.({ outcome: 'unknown' })
-      expect(toast.warning).toHaveBeenCalledWith('重置结果待管理员核实，请勿重复消费')
+      expect(toast.warning).toHaveBeenCalledWith(
+        '重置结果待管理员核实，请勿重复消费'
+      )
     }
   })
 

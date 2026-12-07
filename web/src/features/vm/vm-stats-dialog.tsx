@@ -36,7 +36,7 @@ import {
 import { fmtResetClock, resetCountdown } from '@/lib/fable-status'
 import { fmtMs, fmtNum, fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
-import { slotDisplayTitle, slotRawEmail } from '@/lib/vm-kind'
+import { slotCodeOf, slotDisplayTitle, slotRawEmail } from '@/lib/vm-kind'
 import { accountStatus, vmRunning } from '@/lib/vm-status'
 import {
   fmtHitPct,
@@ -56,6 +56,7 @@ import {
 import { Skeleton } from '@/components/ui/skeleton'
 import { SlotIdentity } from '@/components/platform-chip'
 import { StatusMark } from '@/components/status-mark'
+import { CredentialLifecyclePanel } from '@/features/vm/credential-lifecycle-panel'
 import { VmCostByModel } from '@/features/vm/detail-cost-by-model'
 import { vmStatsDetailQueryOptions } from '@/features/vm/queries'
 import { riskFg, UsageMeter } from '@/features/vm/usage-meter'
@@ -395,7 +396,7 @@ export function DistributionChart({
           </PieChart>
         </ResponsiveContainer>
       </div>
-      <div className='min-w-0 overflow-x-auto'>
+      <div className='min-w-0 overflow-x-auto overscroll-y-auto'>
         <table className='w-full text-xs'>
           <thead>
             <tr className='text-muted-foreground'>
@@ -729,17 +730,24 @@ function StatsBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
 
   return (
     <div className='space-y-3 pb-1'>
-      <div className='flex items-center justify-between gap-3 rounded-xl border border-primary/25 bg-gradient-to-r from-primary/10 to-transparent p-3'>
+      <div className='flex flex-wrap items-center justify-between gap-3 rounded-xl border border-primary/25 bg-gradient-to-r from-primary/10 to-transparent p-3'>
         <div className='flex min-w-0 items-center gap-3'>
           <span className='grid size-10 shrink-0 place-items-center rounded-lg bg-primary text-primary-foreground'>
             <BarChart3 className='size-5' />
           </span>
           <div className='min-w-0'>
-            <div
-              className='truncate font-semibold'
-              title={slotRawEmail(vm) || undefined}
-            >
-              {slotDisplayTitle(vm)}
+            <div className='flex min-w-0 items-center gap-1.5'>
+              {slotCodeOf(vm) ? (
+                <span className='shrink-0 rounded border border-border/70 bg-background/70 px-1.5 py-0.5 font-mono text-[11px] leading-none font-medium text-muted-foreground tabular-nums'>
+                  {slotCodeOf(vm)}
+                </span>
+              ) : null}
+              <div
+                className='truncate font-semibold'
+                title={slotRawEmail(vm) || undefined}
+              >
+                {slotDisplayTitle(vm)}
+              </div>
             </div>
             <div className='text-xs text-muted-foreground'>
               近 {usage?.days ?? 30} 天用量 · 官方价
@@ -765,6 +773,12 @@ function StatsBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
         accounts={accounts}
         billing={billing}
         loading={detail.isLoading}
+      />
+
+      <CredentialLifecyclePanel
+        lifecycle={detail.data?.credential_lifecycle ?? vm.credential_lifecycle}
+        aggregate={detail.data?.credential_aggregate ?? vm.credential_aggregate}
+        history={detail.data?.credential_history ?? vm.credential_history}
       />
 
       {detail.isLoading ? (
@@ -911,11 +925,11 @@ export function VmStatsDialog({
 }) {
   return (
     <Dialog open={vm != null} onOpenChange={onOpenChange}>
-      <DialogContent className='flex max-h-[92vh] flex-col gap-3 sm:max-w-4xl'>
+      <DialogContent className='flex max-h-[90dvh] flex-col gap-3 p-4 sm:max-h-[92vh] sm:max-w-4xl sm:p-6'>
         <DialogHeader>
           <DialogTitle className='flex items-center gap-2 text-base'>
             查看统计
-            {vm ? <SlotIdentity vm={vm} compact /> : null}
+            {vm ? <SlotIdentity vm={vm} compact showSlotCode /> : null}
           </DialogTitle>
           <DialogDescription className='sr-only'>
             近 30 天用量、费用与分布

@@ -3,15 +3,15 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
 import { employeeUsage, employeeDayRequests } from '../../src/company/employee-usage.mjs'
 
-test('employee billing isolates historical owner and key; keeps cache categories and missing prices', (t) => {
+test('employee billing isolates historical owner and key; keeps cache categories and missing prices', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'company-billing-'))
-  const db = createDatabase({ dataDir: dir })
-  t.after(() => {
-    db.close()
+  const { db, close } = await openTestDatabase({ prefix: 'company_usage' })
+  t.after(async () => {
+    await close()
     fs.rmSync(dir, { recursive: true, force: true })
   })
   const logs = new UsageLogsRepo(db)
@@ -56,9 +56,9 @@ test('employee billing isolates historical owner and key; keeps cache categories
   assert.throws(() => employeeUsage(db, { keyId: 'key-a', userId: '' }))
 })
 
-test('single-day requests use Shanghai boundaries, strict historical ownership and stable pagination order', (t) => {
-  const db = createDatabase({ dbPath: ':memory:' })
-  t.after(() => db.close())
+test('single-day requests use Shanghai boundaries, strict historical ownership and stable pagination order', async (t) => {
+  const { db, close } = await openTestDatabase({ prefix: 'company_usage' })
+  t.after(close)
   const logs = new UsageLogsRepo(db)
   const insert = (id, fields = {}) =>
     logs.insertSummary({
@@ -108,9 +108,9 @@ test('single-day requests use Shanghai boundaries, strict historical ownership a
   assert.equal(employeeDayRequests(db, { ...args, keyId: "key-a' OR 1=1 --" }).total, 0)
 })
 
-test('single-day request parameters reject impossible dates, invalid page sizes and forged future snapshots', (t) => {
-  const db = createDatabase({ dbPath: ':memory:' })
-  t.after(() => db.close())
+test('single-day request parameters reject impossible dates, invalid page sizes and forged future snapshots', async (t) => {
+  const { db, close } = await openTestDatabase({ prefix: 'company_usage' })
+  t.after(close)
   const args = { keyId: 'key-a', userId: 'alice', day: '2024-02-29' }
   for (const patch of [
     { day: '2024-02-30' },

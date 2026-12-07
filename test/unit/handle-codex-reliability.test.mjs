@@ -1,14 +1,15 @@
 import test, { beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
+import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { ownsCodexKernelInFlight } from '../../src/lib/transport/codex-kernel-client.mjs'
 import { handleCodexProtocol } from '../../src/lib/protocol/handle-codex.mjs'
-import { resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
 import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
-
-beforeEach(() => resetOpenAIAccountRuntime())
 
 const rejectedToolSchema = {
   ok: false,
@@ -204,9 +205,11 @@ function fixture(t, { body = {}, headers = {}, protocol = 'openai.responses', ho
     end() {},
   }
   let leaseSeq = 0
+  const acquired = []
   const slotIds = ['gpt-a', 'gpt-b']
   const mockSchedulerRuntime = {
     async acquireNode(params) {
+      acquired.push(params)
       const excluded = new Set(params.excludeNodes || [])
       const picked = slotIds.find((id) => !excluded.has(`codex_vm:${id}`) && !excluded.has(id))
       if (!picked) {
@@ -260,7 +263,41 @@ function fixture(t, { body = {}, headers = {}, protocol = 'openai.responses', ho
         }),
     },
   }
-  return { args, res, chunks }
+  return { args, res, chunks, acquired }
+}
+
+for (const [name, toggle, previous, protocol = 'openai.responses'] of [
+  ['default without routing', undefined, null],
+  ['explicitly disabled', false, null],
+  ['enabled without previous response', true, null],
+  ['body previous response', true, 'body'],
+  ['inboundSession previous response only', true, 'inboundSession'],
+  ['non-boolean toggle', 'true', null],
+  ['Chat compatibility', true, null, 'openai.chat'],
+  ['Completions compatibility', true, null, 'openai.completions'],
+]) {
+  test(`Codex SessionGate: ${name}`, async (t) => {
+    const fx = fixture(t, {
+      protocol,
+      headers: { 'x-session-id': 'gate-session' },
+      body: {
+        ...(protocol === 'openai.chat' && { messages: [{ role: 'user', content: 'hi' }] }),
+        ...(protocol === 'openai.completions' && { prompt: 'hi' }),
+        ...(previous === 'inboundSession' && { previous_response_id: 'resp_previous' }),
+      },
+    })
+    if (toggle === undefined) delete fx.args.routing
+    else fx.args.routing = { codex: { skip_session_gate: toggle } }
+    if (previous === 'body') fx.args.body = { previous_response_id: 'resp_previous' }
+    await handleCodexProtocol(fx.args)
+    assert.equal(fx.res.statusCode, 200)
+    assert.equal(fx.acquired.length, 1)
+    const params = fx.acquired[0]
+    const shouldSkip = toggle === true && !previous
+    assert.equal(Object.hasOwn(params, 'skipSessionGate'), shouldSkip)
+    assert.equal(params.skipSessionGate, shouldSkip ? true : undefined)
+    assert.equal(params.sessionId, 'gate-session')
+  })
 }
 
 for (const [name, body, headers, streamed] of [
@@ -405,6 +442,103 @@ for (const [code, status, committed, expectedHops] of [
   })
 }
 
+// Drive a real client disconnect through the handler; only the scheduler and kernel are simulated.
+function leaseHandoff(t, { beforeSwitch, onSwitch = ({ grant }) => grant() } = {}) {
+  const hops = []
+  const releases = []
+  const live = new Set(['codex-lease-1', 'unrelated'])
+  const fx = fixture(t, {
+    hop: async ({ exec }) => {
+      hops.push(exec.vmId)
+      if (hops.length > 1) return { ok: true, status: 200, body: response }
+      beforeSwitch?.(abort)
+      return { ok: false, status: 503, body: { error: { code: 'no_capacity', message: 'credential busy' } } }
+    },
+  })
+  fx.args.req = Object.assign(new EventEmitter(), fx.args.req)
+  const abort = () => fx.args.req.emit('aborted')
+  const rt = fx.args.schedulerRuntime
+  const switchNode = t.mock.method(rt, 'switchNode', async ({ release_lease_id, next_attempt }) => {
+    const consume = () => assert.ok(live.delete(release_lease_id))
+    const grant = async () => {
+      consume()
+      const next = await rt.acquireNode(next_attempt)
+      live.add(next.lease_id)
+      return next
+    }
+    return onSwitch({ abort, consume, grant })
+  })
+  rt.releaseLease = async (id, { outcome }) => {
+    const released = live.delete(id)
+    releases.push([id, outcome, released])
+    return { ok: true, released }
+  }
+  return { ...fx, run: () => handleCodexProtocol(fx.args), hops, releases, live, switchNode }
+}
+
+test('lease handoff: cancellation before switch skips the RPC and releases the original lease', async (t) => {
+  const fx = leaseHandoff(t, { beforeSwitch: (abort) => abort() })
+  await fx.run()
+  assert.equal(fx.switchNode.mock.callCount(), 0)
+  assert.deepEqual(fx.hops, ['gpt-a'])
+  assert.deepEqual(fx.releases, [['codex-lease-1', 'aborted', true]])
+  assert.equal(fx.args.logBag.final_state, 'cancelled')
+})
+
+for (const consumed of [false, true]) {
+  test(`lease handoff: cancellation during switch, old lease consumed=${consumed}`, async (t) => {
+    const fx = leaseHandoff(t, {
+      onSwitch({ abort, consume }) {
+        if (consumed) consume()
+        abort()
+        throw new DOMException('client disconnected', 'AbortError')
+      },
+    })
+    await fx.run()
+    assert.deepEqual(fx.hops, ['gpt-a'])
+    assert.deepEqual(fx.releases, [['codex-lease-1', 'aborted', !consumed]])
+    assert.deepEqual([...fx.live], ['unrelated'])
+    assert.equal(fx.args.logBag.final_state, 'cancelled')
+  })
+}
+
+test('lease handoff: cancellation as switch acknowledges releases the replacement without dispatch', async (t) => {
+  const fx = leaseHandoff(t, {
+    async onSwitch({ abort, grant }) {
+      const next = await grant()
+      abort()
+      return next
+    },
+  })
+  await fx.run()
+  assert.deepEqual(fx.hops, ['gpt-a'])
+  assert.deepEqual(fx.releases, [['codex-lease-2', 'aborted', true]])
+  assert.deepEqual([...fx.live], ['unrelated'])
+  assert.equal(fx.args.logBag.final_state, 'cancelled')
+})
+
+test('lease handoff: successful switch uses the replacement and releases it after the hop', async (t) => {
+  const fx = leaseHandoff(t, { onSwitch: ({ grant }) => grant() })
+  await fx.run()
+  assert.deepEqual(fx.hops, ['gpt-a', 'gpt-b'])
+  assert.deepEqual(fx.releases, [['codex-lease-2', 'ok', true]])
+  assert.equal(fx.res.statusCode, 200)
+})
+
+test('lease handoff: ordinary switch rejection after consumption keeps the original failure', async (t) => {
+  const fx = leaseHandoff(t, {
+    onSwitch({ consume }) {
+      consume()
+      throw new SchedulerApiError({ status: 503, code: 'pool_exhausted', message: 'no replacement' })
+    },
+  })
+  await fx.run()
+  assert.deepEqual(fx.hops, ['gpt-a'])
+  assert.deepEqual(fx.releases, [])
+  assert.deepEqual([...fx.live], ['unrelated'])
+  assert.equal(fx.res.body.error.code, 'no_capacity')
+})
+
 test('busy failover respects the attempt budget and preserves the last error', async (t) => {
   let hops = 0
   const fx = fixture(t, {
@@ -482,6 +616,42 @@ test('upstream_sent=unknown halts both same-account retry and cross-slot failove
   assert.equal(fx.args.logBag.hop_meta?.codex_vm_timing?.attempts?.length, 1)
   assert.equal(fx.args.logBag.hop_meta.codex_vm_timing.attempts[0].upstream_sent, 'unknown')
 })
+
+for (const [scenario, status, errorCode, abort] of [
+  ['client disconnect', 499, 'upstream_closed', true],
+  ['kernel-reported client cancellation', 499, 'client_cancelled', false],
+  ['upstream failure', 502, 'upstream_stream_error', false],
+]) {
+  test(`Codex committed stream releases its lease: ${scenario}`, async (t) => {
+    const fx = fixture(t, {
+      body: { stream: true },
+      hop: async ({ onEvent }) => {
+        await onEvent(
+          'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"partial"}\n\n',
+        )
+        if (abort) fx.args.req.emit('aborted')
+        return { ok: false, committed: true, status, body: { error: { code: errorCode } } }
+      },
+    })
+    fx.args.req = Object.assign(new EventEmitter(), fx.args.req)
+    const release = t.mock.method(fx.args.schedulerRuntime, 'releaseLease')
+    const switchNode = t.mock.method(fx.args.schedulerRuntime, 'switchNode')
+    await handleCodexProtocol(fx.args)
+    assert.equal(fx.args.logBag.attempt_count, 1)
+    assert.equal(switchNode.mock.callCount(), 0)
+    assert.equal(release.mock.callCount(), 1)
+    const [lease, payload] = release.mock.calls[0].arguments
+    assert.equal(lease, 'codex-lease-1')
+    if (status === 499) {
+      assert.deepEqual(payload, { outcome: 'aborted' })
+    } else {
+      assert.equal(payload.outcome, 'error')
+      assert.equal(payload.http_status, 502)
+      assert.equal(payload.error_class, 'unknown')
+      assert.equal(payload.error_signature, errorCode)
+    }
+  })
+}
 
 test('handleCodexProtocol forwards ws_replay, workerStatus, onInterruptReady, and records codex_vm_timing attempts', async (t) => {
   let captured = null
@@ -605,6 +775,32 @@ test('Codex 401 revoked does not rotate or retry', async (t) => {
   assert.equal(refreshCalls, 0)
 })
 
+test('Codex 401 invalid_grant rotation race refreshes and retries without parking', async (t) => {
+  let hops = 0
+  let refreshes = 0
+  const fx = fixture(t, {
+    hop: async ({ onEvent }) => {
+      hops++
+      if (hops === 1) return { ok: false, status: 401, body: { error: { code: 'invalid_grant' } } }
+      await onEvent(`data: ${JSON.stringify({ type: 'response.completed', response })}\n\n`)
+      return { ok: true, status: 200, body: response, usage: response.usage, terminalState: 'verified' }
+    },
+    refresh: async () => {
+      refreshes++
+      return { ok: true, access_token: 'at-race', refresh_token: 'rt-race' }
+    },
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 200)
+  assert.equal(hops, 2)
+  assert.equal(refreshes, 1)
+  assert.equal(fx.args.logBag.codex_access_rotated, true)
+  assert.equal(fx.args.logBag.vm_id, 'gpt-a')
+  const vm = JSON.parse(fs.readFileSync(path.join(fx.args.projectRoot, 'vms', 'gpt-a.json'), 'utf8'))
+  assert.equal(vm.schedulable, true)
+  assert.equal(vm.unschedulable, undefined)
+})
+
 test('Codex 401 token-expired passes through when the rotation fails', async (t) => {
   let hops = 0
   const fx = fixture(t, {
@@ -698,4 +894,528 @@ test('Codex 401 token-expired with a revoked refresh token parks the slot and as
     const parked = JSON.parse(fs.readFileSync(path.join(fx.args.projectRoot, 'vms', `${id}.json`), 'utf8'))
     assert.equal(parked.unschedulable?.reason, 'oauth_revoked', `${id} must be parked`)
   }
+})
+
+for (const closeMode of ['terminal_hangup', 'post_end_close_before_finish']) {
+  test(`Codex /v1/responses stream bills api_keys and persists one 200 verified usage_logs row (${closeMode}, #2370)`, async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-close-log-'))
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+    fs.mkdirSync(path.join(root, 'vms', 'gpt-a'), { recursive: true })
+    fs.writeFileSync(
+      path.join(root, 'vms', 'gpt-a.json'),
+      JSON.stringify({
+        id: 'gpt-a',
+        platform: 'openai',
+        family: 'codex',
+        schedulable: true,
+        status: 'running',
+        has_token: true,
+      }),
+    )
+    fs.writeFileSync(
+      path.join(root, 'vms', 'gpt-a', 'codex-credentials.json'),
+      JSON.stringify({
+        accounts: [{ id: 'gpt-a', access_token: 'test-only', refresh_token: 'test-only', chatgpt_account_id: 'gpt-a' }],
+      }),
+    )
+    const routingFile = path.join(root, 'routing.json')
+    fs.writeFileSync(routingFile, JSON.stringify({}))
+
+    const store = new RequestLogStore({ dataDir: root, mode: 'normal' })
+    t.after(() => store.close())
+    let abortCalls = 0
+    const origAbort = store.abort.bind(store)
+    store.abort = (ctx) => {
+      abortCalls++
+      return origAbort(ctx)
+    }
+
+    const billed = []
+    const codexResponse = {
+      id: 'resp_codex_close',
+      object: 'response',
+      model: 'gpt-5.5',
+      status: 'completed',
+      output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'done' }] }],
+      usage: { input_tokens: 120, output_tokens: 30, total_tokens: 150 },
+    }
+    const inbound = { model: 'gpt-5.5', input: 'hi', stream: true }
+    const handler = createHandleProtocol({
+      json: (res, status, payload) => {
+        if (!res.headersSent) res.writeHead(status, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(payload))
+      },
+      writeSSEHeaders: (res) =>
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' }),
+      readBody: async () => inbound,
+      requireAuth: () => true,
+      cfg: {
+        rewrite: { enabled: false },
+        intercept: { rules: [] },
+        distill: { enabled: false },
+        limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 5000 },
+        paths: { data: root, project: root },
+      },
+      requestLog: store,
+      stickyRouter: {},
+      accountQuota: {},
+      apiKeyStore: {
+        acquire: () => ({ ok: true }),
+        release() {},
+        recordUsage: (key, cost, usage) => billed.push({ id: key.id, cost, usage }),
+      },
+      schedulerRuntime: {
+        async acquireNode() {
+          return {
+            lease_id: 'codex-close-lease-1',
+            lease_ttl_ms: 30_000,
+            resolved_pool_id: '__default_codex__',
+            selected_node: { node_type: 'codex_vm', node_id: 'gpt-a', node_key: 'codex_vm:gpt-a' },
+          }
+        },
+        async commitLease() {},
+        async releaseLease() {},
+      },
+      refusalGuards: { get: () => undefined, remember() {} },
+      settings: { get: (_key, fallback) => fallback },
+      stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
+      routingConfigPath: routingFile,
+      routingConfig: { failover: {} },
+      groupsRepo: { rateMultiplier: () => 1 },
+      codexOps: {
+        writeCodexKernelConfig() {},
+        ensureCodexKernel: async () => ({ ok: true }),
+        streamCodexKernel: async ({ onEvent }) => {
+          await onEvent(`data: ${JSON.stringify({ type: 'response.completed', response: codexResponse })}\n\n`)
+          if (closeMode === 'terminal_hangup') {
+            await new Promise((r) => setTimeout(r, 120))
+          }
+          return {
+            ok: true,
+            status: 200,
+            body: codexResponse,
+            usage: codexResponse.usage,
+            terminalState: 'verified',
+          }
+        },
+      },
+    })
+
+    const thrown = []
+    let handlerDone = null
+    const handlerFinished = new Promise((resolve) => {
+      handlerDone = resolve
+    })
+    const server = http.createServer(async (req, res) => {
+      req.apiKeyKind = 'managed'
+      req.apiKeyRecord = { id: 'key-codex-1', group_id: 1, group_type: 'all' }
+      let holdClose = null
+      if (closeMode === 'post_end_close_before_finish') {
+        res.end = () => {
+          Object.defineProperty(res, 'writableEnded', { value: true, configurable: true })
+          Object.defineProperty(res, 'writableFinished', { value: false, configurable: true })
+          holdClose = () => {
+            res.socket?.destroy()
+          }
+          return res
+        }
+      }
+      try {
+        await handler.handleProtocol(req, res, 'openai.responses', '/v1/responses')
+      } catch (error) {
+        thrown.push(String(error?.message || error))
+      } finally {
+        if (holdClose) holdClose()
+        handlerDone()
+      }
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    t.after(() => {
+      server.closeAllConnections?.()
+      return new Promise((resolve) => server.close(resolve))
+    })
+
+    await new Promise((resolve) => {
+      let seen = ''
+      const creq = http.request(
+        {
+          host: '127.0.0.1',
+          port: server.address().port,
+          agent: false,
+          method: 'POST',
+          path: '/v1/responses',
+          headers: { 'content-type': 'application/json', connection: 'close' },
+        },
+        (cres) => {
+          cres.on('data', (chunk) => {
+            seen += chunk
+            if (closeMode === 'terminal_hangup' && seen.includes('response.completed')) {
+              creq.destroy()
+              resolve()
+            }
+          })
+          cres.on('end', resolve)
+          cres.on('close', resolve)
+          cres.on('error', () => resolve())
+        },
+      )
+      creq.on('error', () => resolve())
+      creq.end(JSON.stringify(inbound))
+    })
+    await handlerFinished
+    await new Promise((resolve) => setTimeout(resolve, 100))
+
+    assert.deepEqual(thrown, [])
+    assert.equal(billed.length, 1, 'managed key must be billed exactly once')
+    assert.equal(billed[0].id, 'key-codex-1')
+    if (closeMode === 'post_end_close_before_finish') {
+      assert.equal(abortCalls, 0, 'bindLifecycle abort must not wipe live state before close fallback persists')
+    }
+    const rows = store.db
+      .prepare(
+        'SELECT status, final_state, input_tokens, output_tokens, api_key_id FROM usage_logs ORDER BY created_at',
+      )
+      .all()
+    assert.deepEqual(
+      rows.map((r) => ({ ...r })),
+      [{ status: 200, final_state: 'verified', input_tokens: 120, output_tokens: 30, api_key_id: 'key-codex-1' }],
+    )
+  })
+}
+
+test('Responses history: disabled by default; opt-in filters gateway-marked Gemini reasoning items including summary-only replays', async (t) => {
+  const { codexViewOfResponsesHistory, geminiResponsesReasoningId } = await import(
+    '../../src/lib/protocol/responses-replay.mjs'
+  )
+  const flag = 'KIN_GEMINI_MARKED_REASONING_REPLAY'
+  const prior = process.env[flag]
+  t.after(() => {
+    if (prior === undefined) delete process.env[flag]
+    else process.env[flag] = prior
+  })
+  delete process.env[flag]
+  const suffix = 'a'.repeat(24)
+  const suffix20 = 'b'.repeat(20)
+  const markedOpaque = {
+    type: 'reasoning',
+    id: 'rs_gemini_' + suffix,
+    status: 'completed',
+    summary: [],
+    encrypted_content: 'fixture',
+  }
+  const markedSummaryOnly = {
+    type: 'reasoning',
+    id: 'rs_gemini_' + suffix20,
+    summary: [{ type: 'summary_text', text: 'Gemini ACP thought summary without encrypted_content' }],
+  }
+  const markedWithContent = {
+    type: 'reasoning',
+    id: 'rs_gemini_' + suffix,
+    status: 'completed',
+    content: [{ type: 'reasoning_text', text: 'thought content' }],
+  }
+  const pure = {
+    input: [
+      { role: 'user', content: 'hi' },
+      { type: 'agent_message', content: 'agent report' },
+      { role: 'user', content: 'continue' },
+      { ...markedOpaque, id: 'rs_' + suffix },
+      { ...markedOpaque, id: 'rs_unknown_format' },
+      { type: 'function_call_output', call_id: 'c', output: 'fixture' },
+    ],
+  }
+  const keptUnknownOrInProgress = [
+    { ...markedOpaque, future_field: 'keep' },
+    { ...markedOpaque, status: 'in_progress' },
+  ]
+  const mixed = {
+    input: [...pure.input, markedOpaque, markedSummaryOnly, markedWithContent, ...keptUnknownOrInProgress],
+  }
+  const bytes = JSON.stringify(pure)
+  assert.equal(geminiResponsesReasoningId(suffix), 'rs_' + suffix)
+  assert.equal(codexViewOfResponsesHistory(mixed), mixed)
+  process.env[flag] = '1'
+  assert.equal(geminiResponsesReasoningId(suffix), markedOpaque.id)
+  assert.equal(codexViewOfResponsesHistory(pure), pure)
+  assert.equal(JSON.stringify(codexViewOfResponsesHistory(pure)), bytes)
+  const fx = fixture(t, {
+    body: { input: mixed.input },
+    hop: async ({ body }) => {
+      assert.deepEqual(body.input, [...pure.input, ...keptUnknownOrInProgress])
+      return { ok: true, status: 200, body: response }
+    },
+  })
+  await handleCodexProtocol(fx.args)
+  assert.equal(fx.res.statusCode, 200)
+  assert.equal(mixed.input[pure.input.length], markedOpaque)
+})
+
+test('ABI 2 shared inference: computer-profile identity, multi-turn session consistency, 409 gen retry, unknown no-retry/no-failover, and 401 reauth_required single-writer boundary', async (t) => {
+  const zlib = await import('node:zlib')
+  const { StickyRouter } = await import('../../src/lib/pool/sticky-router.mjs')
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-abi2-inf-'))
+  const sockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'k-ci2-'))
+  const socketPath = path.join(sockDir, 'shared.sock')
+  const tokenPath = path.join(sockDir, 'shared.token')
+  const token = 'tok-abi2-inf'
+  fs.writeFileSync(tokenPath, `${token}\n`, { mode: 0o600 })
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true })
+    fs.rmSync(sockDir, { recursive: true, force: true })
+  })
+
+  const writeSlot = (id, installationId) => {
+    fs.mkdirSync(path.join(root, 'vms', id), { recursive: true })
+    fs.writeFileSync(
+      path.join(root, 'vms', `${id}.json`),
+      JSON.stringify({
+        id,
+        name: id,
+        platform: 'openai',
+        family: 'codex',
+        status: 'running',
+        schedulable: true,
+        runtime: { type: 'host' },
+        codex: { has_access: true, has_refresh: true, chatgpt_account_id: `acct-${id}` },
+      }),
+    )
+    fs.writeFileSync(
+      path.join(root, 'vms', id, 'codex-credentials.json'),
+      JSON.stringify({
+        accounts: [{ id: `${id}-acc`, access_token: 'at-1', refresh_token: 'rt-1', chatgpt_account_id: `acct-${id}` }],
+      }),
+    )
+    const compDir = path.join(root, 'data', 'computers', id)
+    fs.mkdirSync(compDir, { recursive: true })
+    fs.writeFileSync(
+      path.join(compDir, 'computer-profile.json'),
+      JSON.stringify({
+        schema_version: 1,
+        provider: 'codex',
+        platform: 'linux',
+        device: {
+          installation_id: installationId,
+          os_release: { id: 'debian', version_id: '13' },
+          machine: 'x86_64',
+          term: 'xterm-256color',
+        },
+      }),
+    )
+  }
+  const installA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+  const installB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+  writeSlot('gpt-sh-a', installA)
+  writeSlot('gpt-sh-b', installB)
+  const credAPath = path.join(root, 'vms', 'gpt-sh-a', 'codex-credentials.json')
+  const credABefore = fs.readFileSync(credAPath, 'utf8')
+
+  const seenEnvelopes = []
+  let scenario = 'ok'
+  const server = http.createServer((req, res) => {
+    const bufs = []
+    req.on('data', (c) => bufs.push(c))
+    req.on('end', () => {
+      assert.equal(req.headers['x-kin-internal-token'] || req.headers['x-internal-token'], token)
+      let rawBuf = Buffer.concat(bufs)
+      if (req.headers['content-encoding'] === 'gzip') rawBuf = zlib.gunzipSync(rawBuf)
+      const envelope = JSON.parse(rawBuf.toString('utf8'))
+      seenEnvelopes.push({ url: req.url, headers: req.headers, envelope })
+      if (scenario === 'gen_mismatch_once' && envelope.account?.env_generation === 1) {
+        res.writeHead(409, { 'content-type': 'application/json', 'x-kin-upstream-sent': '0' })
+        res.end(JSON.stringify({ error: { code: 'account_generation_mismatch', message: 'stale gen' } }))
+        return
+      }
+      if (scenario === 'unknown_502') {
+        res.writeHead(502, { 'content-type': 'application/json', 'x-kin-upstream-sent': 'unknown' })
+        res.end(JSON.stringify({ error: { code: 'upstream_transport', message: 'connection dropped after write' } }))
+        return
+      }
+      if (scenario === 'reauth_failover' && envelope.account?.ref === 'gpt-sh-a') {
+        res.writeHead(401, { 'content-type': 'application/json', 'x-kin-upstream-sent': '1' })
+        res.end(JSON.stringify({ error: { code: 'reauth_required', message: 'refresh revoked' } }))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'x-kin-upstream-sent': '1' })
+      res.end(
+        `data: ${JSON.stringify({
+          type: 'response.completed',
+          response: {
+            id: `resp_${seenEnvelopes.length}`,
+            object: 'response',
+            status: 'completed',
+            model: 'gpt-5.4',
+            output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] }],
+            usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
+          },
+        })}\n\n`,
+      )
+    })
+  })
+  await new Promise((resolve) => server.listen(socketPath, resolve))
+  t.after(() => {
+    server.closeAllConnections?.()
+    return new Promise((resolve) => server.close(resolve))
+  })
+
+  const gens = new Map([
+    ['gpt-sh-a', 1],
+    ['gpt-sh-b', 1],
+  ])
+  const telemetry = []
+  const makeScheduler = () => {
+    let seq = 0
+    return {
+      enqueueTelemetry(items) {
+        telemetry.push(...items)
+      },
+      async acquireNode(params) {
+        const excluded = new Set(params.excludeNodes || [])
+        const vmId = !excluded.has('codex_vm:gpt-sh-a')
+          ? 'gpt-sh-a'
+          : !excluded.has('codex_vm:gpt-sh-b')
+            ? 'gpt-sh-b'
+            : null
+        if (!vmId) throw new SchedulerApiError({ status: 503, code: 'pool_exhausted', message: 'none' })
+        return {
+          lease_id: `l-${++seq}`,
+          lease_ttl_ms: 30_000,
+          resolved_pool_id: '__default_codex__',
+          selected_node: { node_type: 'codex_vm', node_id: vmId, node_key: `codex_vm:${vmId}` },
+        }
+      },
+      async switchNode(body) {
+        return this.acquireNode(body.next_attempt || {})
+      },
+      async commitLease() {},
+      async releaseLease() {},
+    }
+  }
+  const stickyRouter = new StickyRouter({ dataDir: path.join(root, 'data') })
+
+  const runTurn = async ({ sessionId = 'inbound-sess-shared', body = {}, extraOps = {} } = {}) => {
+    const res = Object.assign(new EventEmitter(), {
+      statusCode: 0,
+      body: null,
+      headersSent: false,
+      setHeader() {},
+      write() {},
+      end() {},
+    })
+    const logBag = {}
+    const stats = { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 }
+    await handleCodexProtocol({
+      req: Object.assign(new EventEmitter(), {
+        headers: { 'x-session-id': sessionId, 'user-agent': 'codex_cli_rs/0.114.0' },
+        apiKeyKind: 'managed',
+      }),
+      res,
+      protocol: 'openai.responses',
+      ctx: {
+        body: {
+          model: 'gpt-5.4',
+          input: [{ role: 'user', content: 'hello' }],
+          conversation_id: 'client-conv-leak',
+          session_id: 'client-sess-leak',
+          ...body,
+        },
+        stream: false,
+      },
+      inbound: {},
+      logBag,
+      stats,
+      json: (_r, s, b) => ((res.statusCode = s), (res.body = b)),
+      writeSSEHeaders: () => {
+        res.headersSent = true
+      },
+      routing: { codex: { outbound_session_mode: 'rebuild' } },
+      projectRoot: root,
+      stickyRouter,
+      schedulerRuntime: makeScheduler(),
+      ops: {
+        // Production shape: uses REAL streamCodexKernel over UDS; only points ensureCodexKernel at local UDS server.
+        writeCodexKernelConfig() {},
+        ensureCodexKernel: async (exec) => ({
+          ok: true,
+          mode: 'shared',
+          socketPath,
+          tokenPath,
+          token,
+          accountRef: exec.vmId,
+          envGeneration: gens.get(exec.vmId) || 1,
+          health: { ok: true, abi: 2, uds_packed_v1: false },
+        }),
+        upsertSharedCodexAccount: async (vm) => {
+          const next = (gens.get(vm.id) || 1) + 1
+          gens.set(vm.id, next)
+          return { ok: true, envGeneration: next }
+        },
+        refreshCodexAccessToken: async () =>
+          assert.fail('ABI 2 shared mode must NEVER call Node refreshCodexAccessToken'),
+        ...extraOps,
+      },
+    })
+    return { res, logBag }
+  }
+
+  // 1. 3 consecutive turns on the same session: verify physical computer profile + identical outbound session_id & prompt_cache_key
+  for (let i = 0; i < 3; i++) {
+    const out = await runTurn({ sessionId: 'multi-turn-sess-1' })
+    assert.equal(out.res.statusCode, 200)
+  }
+  assert.equal(seenEnvelopes.length, 3)
+  const firstEnv = seenEnvelopes[0].envelope
+  assert.deepEqual(firstEnv.account, { ref: 'gpt-sh-a', env_generation: 1 })
+  assert.equal(firstEnv.options.installation_id, installA)
+  assert.deepEqual(firstEnv.options.client_environment, {
+    os_release: { id: 'debian', version_id: '13' },
+    machine: 'x86_64',
+    term: 'xterm-256color',
+  })
+  assert.deepEqual(firstEnv.options.telemetry_runtime, {
+    runtime_os: 'linux',
+    runtime_os_version: '13',
+    runtime_arch: 'x86_64',
+  })
+  const outboundSessions = seenEnvelopes.map((e) => e.envelope.session.session_id)
+  const cacheKeys = seenEnvelopes.map((e) => e.envelope.body.prompt_cache_key)
+  assert.equal(new Set(outboundSessions).size, 1, 'all 3 turns must share identical outbound session_id')
+  assert.deepEqual(cacheKeys, outboundSessions, 'prompt_cache_key must match outbound session_id')
+  assert.notEqual(outboundSessions[0], 'multi-turn-sess-1', 'rebuild mode must not leak inbound session id')
+  assert.equal(firstEnv.body.conversation_id, undefined)
+  assert.equal(firstEnv.body.session_id, undefined)
+
+  // 2. 409 account_generation_mismatch with x-kin-upstream-sent=0 refreshes env_generation and retries once
+  seenEnvelopes.length = 0
+  scenario = 'gen_mismatch_once'
+  const genRetry = await runTurn({ sessionId: 'gen-retry-sess' })
+  assert.equal(genRetry.res.statusCode, 200)
+  assert.equal(seenEnvelopes.length, 2)
+  assert.equal(seenEnvelopes[0].envelope.account.env_generation, 1)
+  assert.equal(seenEnvelopes[1].envelope.account.env_generation, 2)
+
+  // 3. x-kin-upstream-sent=unknown on 502 must NOT retry same slot and must NOT fail over to gpt-sh-b
+  seenEnvelopes.length = 0
+  scenario = 'unknown_502'
+  const unk = await runTurn({ sessionId: 'unknown-sent-sess' })
+  assert.equal(unk.res.statusCode, 502)
+  assert.equal(seenEnvelopes.length, 1, 'upstream-sent=unknown must never retry or failover')
+  assert.equal(seenEnvelopes[0].envelope.account.ref, 'gpt-sh-a')
+
+  // 4. 401 reauth_required marks gpt-sh-a grantDead + telemetry + fails over to gpt-sh-b WITHOUT calling Node refresh or writing credentials
+  seenEnvelopes.length = 0
+  telemetry.length = 0
+  scenario = 'reauth_failover'
+  const reauth = await runTurn({ sessionId: 'reauth-failover-sess' })
+  assert.equal(reauth.res.statusCode, 200)
+  assert.deepEqual(
+    seenEnvelopes.map((e) => e.envelope.account.ref),
+    ['gpt-sh-a', 'gpt-sh-b'],
+  )
+  assert.equal(seenEnvelopes[1].envelope.options.installation_id, installB)
+  const vmA = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'gpt-sh-a.json'), 'utf8'))
+  assert.equal(vmA.unschedulable?.reason, 'oauth_revoked')
+  assert.ok(
+    telemetry.some((row) => row.node_key === 'codex_vm:gpt-sh-a' && row.unschedulable_reason === 'oauth_revoked'),
+  )
+  assert.equal(fs.readFileSync(credAPath, 'utf8'), credABefore, 'single-writer: credentials file untouched in ABI 2')
 })

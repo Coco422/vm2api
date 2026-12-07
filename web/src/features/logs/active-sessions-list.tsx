@@ -1,3 +1,4 @@
+import type { CSSProperties } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { ActiveSession } from '@/types/panel-usage-logs'
 import {
@@ -12,6 +13,7 @@ import {
 } from 'lucide-react'
 import { formatCurrency, formatTokenAmount } from '@/lib/usage-format'
 import { cn } from '@/lib/utils'
+import { providerDotClass, slotCodeFromLog } from './log-display'
 import { activeSessionsQueryOptions } from './queries'
 
 /** 会话时长：首末次请求完成的间隔（hub 的 `Xm Ys` 口径）。 */
@@ -37,6 +39,17 @@ export function sessionInflightState(session: ActiveSession): {
   return { inProgress, inflightCount }
 }
 
+/**
+ * 一次性会话排到真实会话之后，两组内部保持后端顺序（进行中优先、再按最近时间）。
+ * 后端只按时间排，统计页实时面板直接用那个顺序；降级只在这个列表里做。
+ */
+export function conversationsFirst(sessions: ActiveSession[]): ActiveSession[] {
+  return [
+    ...sessions.filter((s) => !s.oneOff),
+    ...sessions.filter((s) => s.oneOff),
+  ]
+}
+
 function SessionListItem({
   session,
   onSelect,
@@ -45,93 +58,127 @@ function SessionListItem({
   onSelect: (sessionId: string) => void
 }) {
   const { inProgress, inflightCount } = sessionInflightState(session)
-  const failed = !inProgress && session.lastStatus != null && session.lastStatus >= 400
+  const failed =
+    !inProgress && session.lastStatus != null && session.lastStatus >= 400
   const StatusIcon = inProgress ? Loader2 : failed ? XCircle : CheckCircle
-  const provider = session.vmName || session.providerName
+  const slotCode =
+    session.vmCode || session.vmName || session.vmId || session.providerName
+      ? slotCodeFromLog({
+          vmCode: session.vmCode,
+          vmId: session.vmId,
+          vmName: session.vmName,
+          providerName: session.providerName,
+        })
+      : null
+  const dot = providerDotClass(slotCode)
   return (
     <button
       type='button'
-      onClick={() => onSelect(session.sessionId)}
+      onClick={() => onSelect(session.filterId ?? session.sessionId)}
       title={`Session ${session.sessionId}\n点击按此 Session 筛选日志`}
       className='group block w-full rounded-md px-3 py-2 text-left transition-colors hover:bg-muted/50'
     >
-      <div className='flex items-center gap-2 text-sm'>
-        <StatusIcon
-          className={cn(
-            'h-3.5 w-3.5 flex-shrink-0',
-            inProgress
-              ? 'animate-spin text-sky-500'
-              : failed
-                ? 'text-red-500'
-                : 'text-green-500'
-          )}
-        />
-        <div className='flex min-w-0 items-center gap-1.5'>
-          <User className='h-3 w-3 flex-shrink-0 text-muted-foreground' />
-          <span
-            className='max-w-[100px] truncate font-medium'
-            title={session.userName ?? undefined}
-          >
-            {session.userName || '未知'}
-          </span>
-        </div>
-        <div className='flex min-w-0 items-center gap-1'>
-          <Key className='h-3 w-3 flex-shrink-0 text-muted-foreground' />
-          <span
-            className='max-w-[80px] truncate font-mono text-xs text-muted-foreground'
-            title={session.keyName ?? undefined}
-          >
-            {session.keyName || '-'}
-          </span>
-        </div>
-        <div className='flex min-w-0 items-center gap-1'>
-          <Cpu className='h-3 w-3 flex-shrink-0 text-muted-foreground' />
-          <span
-            className='max-w-[120px] truncate font-mono text-xs'
-            title={`${session.model ?? '-'} @ ${provider ?? '-'}`}
-          >
-            {session.model || '-'}
-            {provider ? (
-              <span className='text-muted-foreground'> @ {provider}</span>
-            ) : null}
-          </span>
-        </div>
-        {inProgress ? (
-          <span
-            data-slot='session-in-progress'
-            className='inline-flex flex-shrink-0 items-center gap-1 rounded-full border border-sky-300 bg-sky-100 px-1.5 py-0.5 text-[10px] leading-none font-medium text-sky-700 dark:border-sky-700 dark:bg-sky-900/30 dark:text-sky-300'
-          >
-            <span className='relative flex h-1.5 w-1.5'>
-              <span className='absolute inline-flex h-full w-full animate-ping rounded-full bg-sky-400 opacity-75' />
-              <span className='relative inline-flex h-1.5 w-1.5 rounded-full bg-sky-500' />
-            </span>
-            <span>
-              {inflightCount > 1 ? `进行中 ×${inflightCount}` : '进行中'}
-            </span>
-          </span>
-        ) : null}
-        <div className='ml-auto flex flex-shrink-0 items-center gap-1'>
-          <Clock className='h-3 w-3 text-muted-foreground' />
-          <span className='font-mono text-xs text-muted-foreground'>
-            {formatSpan(
-              Date.parse(session.lastAt) - Date.parse(session.firstAt)
+      <div className='flex flex-col gap-1 text-sm md:flex-row md:items-center md:gap-2'>
+        <div className='flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 md:contents'>
+          <StatusIcon
+            className={cn(
+              'h-3.5 w-3.5 flex-shrink-0',
+              inProgress
+                ? 'animate-spin text-sky-500'
+                : failed
+                  ? 'text-red-500'
+                  : 'text-green-500'
             )}
-          </span>
+          />
+          <div className='flex min-w-0 items-center gap-1.5'>
+            <User className='h-3 w-3 flex-shrink-0 text-muted-foreground' />
+            <span
+              className='max-w-[120px] truncate font-medium md:max-w-[100px]'
+              title={session.userName ?? undefined}
+            >
+              {session.userName || '未知'}
+            </span>
+          </div>
+          <div className='flex min-w-0 items-center gap-1'>
+            <Key className='h-3 w-3 flex-shrink-0 text-muted-foreground' />
+            <span
+              className='max-w-[90px] truncate font-mono text-xs text-muted-foreground md:max-w-[80px]'
+              title={session.keyName ?? undefined}
+            >
+              {session.keyName || '-'}
+            </span>
+          </div>
+          <div className='flex max-w-full min-w-0 items-center gap-1.5'>
+            <Cpu className='h-3 w-3 flex-shrink-0 text-muted-foreground' />
+            <span
+              className='max-w-[180px] truncate font-mono text-xs md:max-w-[140px]'
+              title={session.model ?? undefined}
+            >
+              {session.model || '-'}
+            </span>
+            {slotCode ? (
+              <span
+                className='inline-flex shrink-0 items-center gap-1 rounded border border-border/70 bg-muted/60 px-1.5 py-px font-mono text-[10.5px] leading-[1.4] text-muted-foreground tabular-nums'
+                title={
+                  [
+                    slotCode,
+                    session.vmEmail || session.providerName,
+                    session.vmId,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ') || undefined
+                }
+              >
+                {dot ? (
+                  <span
+                    aria-hidden='true'
+                    className={cn('h-1.5 w-1.5 shrink-0 rounded-full', dot)}
+                  />
+                ) : null}
+                {slotCode}
+              </span>
+            ) : null}
+          </div>
+          {inProgress ? (
+            <span
+              data-slot='session-in-progress'
+              className='inline-flex flex-shrink-0 items-center gap-1 rounded-full border border-sky-300 bg-sky-100 px-1.5 py-0.5 text-[10px] leading-none font-medium text-sky-700 dark:border-sky-700 dark:bg-sky-900/30 dark:text-sky-300'
+            >
+              <span className='relative flex h-1.5 w-1.5'>
+                <span className='absolute inline-flex h-full w-full animate-ping rounded-full bg-sky-400 opacity-75' />
+                <span className='relative inline-flex h-1.5 w-1.5 rounded-full bg-sky-500' />
+              </span>
+              <span>
+                {inflightCount > 1 ? `进行中 ×${inflightCount}` : '进行中'}
+              </span>
+            </span>
+          ) : null}
         </div>
-        <div className='flex flex-shrink-0 items-center gap-2 font-mono text-xs'>
-          <span className='text-muted-foreground'>
-            {session.requests} 次 · {formatTokenAmount(session.totalTokens ?? 0)}
-          </span>
-          {session.oneOff ? (
-            <span className='rounded bg-muted px-1 text-[10px] text-muted-foreground'>
-              一次性
+        <div className='flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5 pl-5.5 md:contents'>
+          <div className='flex flex-shrink-0 items-center gap-1 md:ml-auto'>
+            <Clock className='h-3 w-3 text-muted-foreground' />
+            <span className='font-mono text-xs text-muted-foreground'>
+              {formatSpan(
+                Date.parse(session.lastAt) - Date.parse(session.firstAt)
+              )}
             </span>
-          ) : null}
-          {(session.totalCost ?? 0) > 0 ? (
-            <span className='font-medium'>
-              {formatCurrency(session.totalCost, 4)}
+          </div>
+          <div className='flex flex-shrink-0 items-center gap-2 font-mono text-xs'>
+            <span className='text-muted-foreground'>
+              {session.requests} 次 ·{' '}
+              {formatTokenAmount(session.totalTokens ?? 0)}
             </span>
-          ) : null}
+            {session.oneOff ? (
+              <span className='rounded bg-muted px-1 text-[10px] text-muted-foreground'>
+                一次性
+              </span>
+            ) : null}
+            {(session.totalCost ?? 0) > 0 ? (
+              <span className='font-medium'>
+                {formatCurrency(session.totalCost, 4)}
+              </span>
+            ) : null}
+          </div>
         </div>
       </div>
     </button>
@@ -154,16 +201,16 @@ export function ActiveSessionsList({
   const { data, isLoading } = useQuery(
     activeSessionsQueryOptions(autoRefreshEnabled)
   )
-  const sessions = data?.sessions ?? []
+  const sessions = conversationsFirst(data?.sessions ?? [])
   const inProgressCount = sessions.reduce(
     (sum, s) => sum + (sessionInflightState(s).inProgress ? 1 : 0),
     0
   )
   return (
     <div className='rounded-lg border bg-card'>
-      <div className='flex items-center justify-between border-b px-4 py-3'>
-        <div className='flex items-center gap-2'>
-          <Activity className='h-4 w-4 text-primary' />
+      <div className='flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2.5 sm:px-4 sm:py-3'>
+        <div className='flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1'>
+          <Activity className='h-4 w-4 shrink-0 text-primary' />
           <h3 className='text-sm font-semibold'>活跃 Session</h3>
           <span className='text-xs text-muted-foreground'>
             {(data?.total ?? 0) - (data?.oneOffTotal ?? 0)} 个 Session
@@ -178,19 +225,19 @@ export function ActiveSessionsList({
           ) : null}
         </div>
       </div>
-      <div style={{ maxHeight }} className='overflow-y-auto'>
+      <div style={{ maxHeight }} className='overflow-y-auto overscroll-y-auto'>
         {isLoading && !sessions.length ? (
           <div
-            className='flex items-center justify-center text-sm text-muted-foreground'
-            style={{ height: maxHeight }}
+            className='flex min-h-[88px] items-center justify-center text-sm text-muted-foreground sm:h-[var(--sessions-max-h)]'
+            style={{ '--sessions-max-h': maxHeight } as CSSProperties}
           >
             <Loader2 className='mr-2 h-4 w-4 animate-spin' />
             加载中...
           </div>
         ) : !sessions.length ? (
           <div
-            className='flex items-center justify-center text-sm text-muted-foreground'
-            style={{ height: maxHeight }}
+            className='flex min-h-[88px] items-center justify-center text-sm text-muted-foreground sm:h-[var(--sessions-max-h)]'
+            style={{ '--sessions-max-h': maxHeight } as CSSProperties}
           >
             暂无活跃 Session
           </div>

@@ -4,14 +4,16 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
 
-function fixture(t) {
+async function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-tenant-keys-'))
   fs.mkdirSync(path.join(root, 'vms'))
-  const store = new ApiKeyStore({ dataDir: path.join(root, 'data') })
+  const { db, close } = await openTestDatabase({ prefix: 'tenant_keys', global: true })
+  const store = new ApiKeyStore({ db, dataDir: path.join(root, 'data') })
   for (const id of ['alice', 'bob']) {
     store.users.insert({ id, username: id, password_hash: 'fixture-only', role: 'user', enabled: true, concurrency: 2 })
     fs.writeFileSync(
@@ -20,8 +22,8 @@ function fixture(t) {
     )
   }
   const logs = new UsageLogsRepo(store.db)
-  t.after(() => {
-    store.db.close()
+  t.after(async () => {
+    await close()
     fs.rmSync(root, { recursive: true, force: true })
   })
   async function call(method, route, body = {}, { user = 'alice', headers = {}, read } = {}) {
@@ -52,7 +54,7 @@ function fixture(t) {
 }
 
 test('tenant creates and manages owned client keys without changing VM grants or limits', async (t) => {
-  const { store, call } = fixture(t)
+  const { store, call } = await fixture(t)
   const created = await call('POST', '/api/panel/api-keys', { name: 'editor' })
   assert.equal(created.status, 201, JSON.stringify(created))
   const { id } = created.item
@@ -81,7 +83,7 @@ test('tenant creates and manages owned client keys without changing VM grants or
 })
 
 test('a multi-VM tenant grant controls new keys and cumulative admission across clients', async (t) => {
-  const { store, call, root } = fixture(t)
+  const { store, call, root } = await fixture(t)
   store.users.update({ ...store.users.getById('alice'), concurrency: 24 })
   fs.writeFileSync(
     path.join(root, 'vms/alice-second.json'),
@@ -115,7 +117,7 @@ test('a multi-VM tenant grant controls new keys and cumulative admission across 
 })
 
 test('an unlimited user falls back to the configured new-key default', async (t) => {
-  const { store, call } = fixture(t)
+  const { store, call } = await fixture(t)
   store.users.update({ ...store.users.getById('alice'), concurrency: 0 })
   const out = await call('POST', '/api/panel/api-keys', { name: 'fallback' })
   assert.equal(out.status, 201)
@@ -123,7 +125,7 @@ test('an unlimited user falls back to the configured new-key default', async (t)
 })
 
 test('tenant cannot forge policy or manage another tenant key, including during body upload', async (t) => {
-  const { store, call } = fixture(t)
+  const { store, call } = await fixture(t)
   const key = store.create({ user_id: 'bob' })
   for (const [method, suffix] of [
     ['PATCH', ''],
@@ -170,7 +172,7 @@ test('tenant cannot forge policy or manage another tenant key, including during 
 })
 
 test('existing VM bills group by key; rotation and deletion never erase the original rows', async (t) => {
-  const { store, logs, call } = fixture(t)
+  const { store, logs, call } = await fixture(t)
   const a = store.create({ user_id: 'alice' })
   const b = store.create({ user_id: 'alice' })
   for (const [id, key, cost, owner] of [
@@ -228,7 +230,7 @@ test('existing VM bills group by key; rotation and deletion never erase the orig
 })
 
 test('deleting an in-use key cannot free its user concurrency before those requests finish', async (t) => {
-  const { store, call } = fixture(t)
+  const { store, call } = await fixture(t)
   const a = store.create({ user_id: 'alice' })
   assert.equal(store.acquire(a).ok, true)
   assert.equal(store.acquire(a).ok, true)

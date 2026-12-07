@@ -1,12 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { redeemEmployeeOpenai, reviewEmployeeOpenaiReset } from '../../src/company/employee-reset.mjs'
 import { redeemCompanyOpenaiReset, reviewCompanyOpenaiReset } from '../../src/company/quota-reset-receipt.mjs'
 
 test('OpenAI employee coupon receipt survives handler recreation and blocks ambiguous retries', async (t) => {
-  const db = createDatabase({ dbPath: ':memory:' })
-  t.after(() => db.close())
+  const { db, close } = await openTestDatabase({ prefix: 'reset_receipt' })
+  t.after(close)
   let calls = 0
   const run = async () => {
     calls++

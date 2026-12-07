@@ -51,7 +51,7 @@ export const SESSION_QUEUE_MAX_LIMIT = 128
 export const SESSION_QUEUE_TIMEOUT_MIN_MS = 1000
 export const SESSION_QUEUE_TIMEOUT_MAX_MS = 300000
 export const POOL_QUEUE_WAIT_MIN_MS = 0
-export const POOL_QUEUE_WAIT_MAX_MS = 60000
+export const POOL_QUEUE_WAIT_MAX_MS = 600000
 export const POOL_QUEUE_MAX_MIN = 1
 export const POOL_QUEUE_MAX_LIMIT = 999
 export const SESSION_BUSY_WAIT_MAX_MS = 30000
@@ -86,7 +86,7 @@ export const POOL_ROLE_LABELS: Record<PoolRole, string> = {
 
 export const SYSTEM_PROMPT_MODE_LABELS: Record<SystemPromptMode, string> = {
   official: '官方提示词',
-  zero_inject: '0 注入',
+  zero_inject: '0注入',
   override: '自定义覆写',
   append: '尾部追加',
   passthrough: '原样透传',
@@ -122,10 +122,23 @@ export const CLIENT_SYSTEM_POLICY_LABELS: Record<ClientSystemPolicy, string> = {
 }
 
 export const INTRA_TIER_STRATEGY_LABELS: Record<IntraTierStrategy, string> = {
-  least_inflight_swrr: '最低并发 + SWRR（默认）',
-  balanced: '负载均衡（balanced）',
-  fill: '集中填满（fill）',
+  balanced: '平衡（balanced · 同级按权重平滑分配）',
+  fill: '填充（fill · 同级按高权重优先填满）',
+  cache_first: '缓存优先（cache_first · 同级复用热缓存）',
   ordered: '固定顺序（ordered）',
+  least_inflight_swrr: '平衡（旧 least_inflight_swrr 别名）',
+}
+
+export function normalizeIntraTierStrategy(raw: unknown): IntraTierStrategy {
+  const s = String(raw || '')
+    .trim()
+    .toLowerCase()
+  if (s === 'fill') return 'fill'
+  if (s === 'cache_first') return 'cache_first'
+  if (s === 'ordered') return 'ordered'
+  if (s === 'balanced' || s === 'round_robin') return 'balanced'
+  if (s === 'least_inflight_swrr') return 'least_inflight_swrr'
+  return POOL_LOCKED_DEFAULTS.intra_tier_strategy
 }
 
 export const SESSION_OVERFLOW_POLICY_LABELS: Record<
@@ -788,6 +801,9 @@ const EXCLUDED_REASON_LABELS: Record<string, string> = {
   tenant_mismatch: '租户隔离不匹配',
   member_disabled: '池成员已停用',
   capacity_full: '并发/席位已满',
+  new_session_blocked: '暂停接新会话（每日上限 / 保护区）',
+  new_sessions_blocked: '暂停接新会话（每日上限 / 保护区）',
+  daily_session_limit: '今日新会话上限',
 }
 
 export function formatAffinityWhy(why: string | null | undefined): {
@@ -852,27 +868,18 @@ export function formatExplainSummary(
     gateTone = depth >= max ? 'warn' : 'caution'
   }
 
-  const jevAction = resp.jev_decision?.action
-  let jevLabel = resp.jev_profile
+  const jevLabel = resp.jev_profile
     ? JEV_PROFILE_LABELS[resp.jev_profile as JevProfile] || resp.jev_profile
     : '继承全局'
-  let jevTone: 'ok' | 'caution' | 'bad' | 'neutral' = 'neutral'
-  if (jevAction === 'allow') {
-    jevLabel = `放行 (${jevLabel})`
-    jevTone = 'ok'
-  } else if (jevAction === 'downgrade') {
-    jevLabel = `触发降级 → ${resp.jev_decision?.downgrade_pool_id || '降级池'}`
-    jevTone = 'caution'
-  } else if (jevAction === 'block') {
-    jevLabel = `前置拦截：${resp.jev_decision?.reason || '高风险'}`
-    jevTone = 'bad'
-  }
+  const jevTone: 'ok' | 'caution' | 'bad' | 'neutral' = 'neutral'
 
   let promptLabel = '原样透传（无注入）'
   if (resp.prompt_policy?.mode) {
+    const mode = resp.prompt_policy.mode
     const m =
-      SYSTEM_PROMPT_MODE_LABELS[resp.prompt_policy.mode] ||
-      resp.prompt_policy.mode
+      mode === 'custom'
+        ? '自定义模板（全局）'
+        : SYSTEM_PROMPT_MODE_LABELS[mode] || mode
     promptLabel =
       resp.prompt_policy.applies === false
         ? `${m}（当前节点非 Anthropic，恒透传）`
@@ -917,9 +924,23 @@ export function poolSummaryMetrics(pool: SchedulerPool) {
     pool.healthy_members ??
     (pool.members
       ? pool.members.filter(
-          (item) => item.enabled !== false && item.healthy !== false
+          (item) =>
+            item.availability_state === 'available' ||
+            (item.availability_state == null &&
+              item.enabled !== false &&
+              item.healthy !== false)
         ).length
       : totalMembers)
+  const restrictedMembers = pool.members
+    ? pool.members.filter(
+        (item) =>
+          item.availability_state !== 'unavailable' &&
+          item.enabled !== false &&
+          item.healthy !== false &&
+          Boolean(item.restricted || (item.restrict_reasons?.length ?? 0) > 0)
+      ).length
+    : 0
+  const unavailableMembers = Math.max(0, totalMembers - healthyMembers)
   const inflight =
     m.inflight ??
     pool.inflight ??
@@ -946,6 +967,8 @@ export function poolSummaryMetrics(pool: SchedulerPool) {
   return {
     totalMembers,
     healthyMembers,
+    restrictedMembers,
+    unavailableMembers,
     inflight,
     maxConcurrency,
     concurrencyPct:

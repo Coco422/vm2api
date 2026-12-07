@@ -5,7 +5,7 @@ import { toast } from 'sonner'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/lib/api'
 import type { CragHostStatus } from '@/features/vm/queries'
-import { WrapSamplePage } from './index'
+import { formatCragReleaseLabel, WrapSamplePage } from './index'
 import {
   installKernelTargets,
   pullKernelRelease,
@@ -31,6 +31,8 @@ const state = vi.hoisted(() => ({
   hostEnabled: false,
   hostInterval: undefined as number | false | undefined,
   cragPin: undefined as { tag: string; label?: string } | null | undefined,
+  versions: undefined as
+    { 'cli-node': string[]; crag: string[]; craggemini?: string[] } | undefined,
   values: [] as unknown[],
   cursor: 0,
   buttons: [] as ButtonProps[],
@@ -90,6 +92,15 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
         isLoading: false,
         isPending: false,
         isError: false,
+      }
+    }
+    if (queryKey.includes('kernel-releases')) {
+      return {
+        data: state.versions,
+        isFetching: false,
+        isError: false,
+        isSuccess: state.versions !== undefined,
+        refetch: vi.fn(),
       }
     }
     return {
@@ -173,6 +184,7 @@ beforeEach(() => {
   state.hostEnabled = false
   state.hostInterval = undefined
   state.cragPin = { tag: 'payload-2026.11.21-crag-3.1.12' }
+  state.versions = undefined
   state.values = []
   state.cursor = 0
   state.buttons = []
@@ -746,9 +758,174 @@ describe('one-click CRAG upgrade to the pinned payload', () => {
     expect(toast.error).toHaveBeenCalledWith('没有正在运行 CRAG 的槽位')
   })
 
-  it('renders CRAGGemini inside the available kernels section', () => {
+  it('renders CRAGGemini inside the available kernels section and dual CRAG download channels', () => {
     const html = render(cragVm)
     expect(html).toContain('CRAGGemini')
     expect(html).toContain('宿主服务')
+    expect(html).toContain('CRAG 下载渠道')
+    expect(html).toContain('GitHub')
+    expect(html).toContain('CF R2')
+    expect(html).toContain('下载渠道（GitHub / CF R2）')
+  })
+
+  it('excludes darwin slots from bulk reinstall count/enabled state and keeps cli-node tags unmangled', () => {
+    state.versions = {
+      'cli-node': ['codex-kernel-0.4.10', 'v1.5.1'],
+      crag: ['payload-2026.12.01-crag-5.0.0'],
+    }
+    const darwinOnlyHtml = render({
+      id: 'vm-mac',
+      node_platform: 'darwin',
+      resolved_dataplane: 'wrap',
+    })
+    expect(darwinOnlyHtml).toContain('全部重装并重启')
+    expect(darwinOnlyHtml).not.toContain('全部重装并重启 · 1 台')
+    const bulkDarwinOnly = state.buttons.find((b) =>
+      Array.isArray(b.children)
+        ? b.children.join('').includes('全部重装并重启')
+        : String(b.children || '').includes('全部重装并重启')
+    )
+    expect(bulkDarwinOnly?.disabled).toBe(true)
+
+    const mixedHtml = render(
+      { id: 'vm-linux', node_platform: 'linux', resolved_dataplane: 'wrap' },
+      [{ id: 'vm-mac', node_platform: 'darwin', resolved_dataplane: 'wrap' }]
+    )
+    expect(mixedHtml).toContain('全部重装并重启 · 1 台')
+    expect(mixedHtml).not.toContain('全部重装并重启 · 2 台')
+    expect(formatCragReleaseLabel('codex-kernel-0.4.10')).toBe(
+      'codex-kernel-0.4.10'
+    )
+    expect(formatCragReleaseLabel('payload-2026.12.01-crag-5.0.0')).toBe(
+      '5.0.0'
+    )
+    expect(formatCragReleaseLabel('payload-2026.11.15-crag-3.0.5-legacy')).toBe(
+      '3.0.5-legacy'
+    )
+  })
+})
+
+describe('one-click kernel update to latest release', () => {
+  const cragVm = {
+    id: 'slot-a',
+    resolved_dataplane: 'crag',
+    resolved_crag_kernel_version: 'v2',
+    status: 'running',
+  } as const
+
+  const latestButton = (label: 'CRAG' | 'cli-node') =>
+    state.buttons.find(
+      (entry) => entry['aria-label'] === `一键把 ${label} 槽位更新到最新版本`
+    )
+
+  it('pulls the latest CRAG release and upgrades only slots not already on that tag', async () => {
+    const latestTag = 'payload-2026.12.06-crag-5.2.0'
+    vi.mocked(pullKernelRelease).mockResolvedValueOnce({
+      kernel: {
+        id: 'crag',
+        name: 'CRAG',
+        paid: true,
+        ready: true,
+        version: '5.2.0',
+        payload_tag: latestTag,
+        updated_at: null,
+      },
+      release: {
+        tag: latestTag,
+        version: '5.2.0',
+        asset: 'crag-v2-licensed-amd64.tar.gz',
+        payload_tag: latestTag,
+      },
+    })
+    state.installations = {
+      'slot-b': {
+        kernel: 'crag',
+        version: '5.2.0',
+        installed_at: 'x',
+        payload_tag: latestTag,
+      },
+    }
+    const others = [
+      { ...cragVm, id: 'slot-b' },
+      { ...cragVm, id: 'slot-c' },
+    ] as Vm[]
+    render(cragVm, others)
+    const button = latestButton('CRAG')
+    expect(button?.disabled).toBe(false)
+    button?.onClick?.({} as Parameters<NonNullable<ButtonProps['onClick']>>[0])
+    render(cragVm, others)
+    expect(state.confirm?.open).toBe(true)
+    expect(state.confirm?.confirmText).toBe('一键更新并重启')
+    state.confirm?.handleConfirm?.()
+    await vi.waitFor(() =>
+      expect(installKernelTargets).toHaveBeenCalledTimes(2)
+    )
+    expect(pullKernelRelease).toHaveBeenCalledExactlyOnceWith({
+      kernel: 'crag',
+      latest: true,
+    })
+    expect(vi.mocked(installKernelTargets).mock.calls.flat(2)).toEqual([
+      { id: 'slot-a', kernel: 'crag', payload_tag: latestTag },
+      { id: 'slot-c', kernel: 'crag', payload_tag: latestTag },
+    ])
+    expect(toast.success).toHaveBeenCalledWith(
+      '2 个 CRAG 槽位已一键更新到最新版本并重启'
+    )
+  })
+
+  it('leaves every slot untouched when pulling the latest release fails', async () => {
+    vi.mocked(pullKernelRelease).mockRejectedValueOnce(new Error('拉取超时'))
+    render(cragVm)
+    latestButton('CRAG')?.onClick?.(
+      {} as Parameters<NonNullable<ButtonProps['onClick']>>[0]
+    )
+    render(cragVm)
+    state.confirm?.handleConfirm?.()
+    await vi.waitFor(() => expect(toast.error).toHaveBeenCalled())
+    expect(installKernelTargets).not.toHaveBeenCalled()
+    expect(toast.error).toHaveBeenCalledWith('拉取超时', {
+      description: '槽位未改动，请确认发布源后重试。',
+    })
+  })
+
+  it('pulls the latest cli-node release and upgrades eligible cli-node slots', async () => {
+    const cliTag = 'v1.5.9'
+    vi.mocked(pullKernelRelease).mockResolvedValueOnce({
+      kernel: {
+        id: 'cli-node',
+        name: 'cli-node',
+        paid: false,
+        ready: true,
+        version: cliTag,
+        release_tag: cliTag,
+        updated_at: null,
+      },
+      release: {
+        tag: cliTag,
+        version: cliTag,
+        asset: 'cli-node-linux-amd64.tar.gz',
+      },
+    })
+    const cliVm = { id: 'slot-cli', resolved_dataplane: 'wrap' } as const
+    render(cliVm, [cragVm])
+    const button = latestButton('cli-node')
+    expect(button?.disabled).toBe(false)
+    button?.onClick?.({} as Parameters<NonNullable<ButtonProps['onClick']>>[0])
+    render(cliVm, [cragVm])
+    expect(state.confirm?.open).toBe(true)
+    expect(String(state.confirm?.title)).toContain('1 个 cli-node 槽位')
+    state.confirm?.handleConfirm?.()
+    await vi.waitFor(() =>
+      expect(installKernelTargets).toHaveBeenCalledExactlyOnceWith([
+        { id: 'slot-cli', kernel: 'cli-node', expected_tag: cliTag },
+      ])
+    )
+    expect(pullKernelRelease).toHaveBeenCalledExactlyOnceWith({
+      kernel: 'cli-node',
+      latest: true,
+    })
+    expect(toast.success).toHaveBeenCalledWith(
+      '1 个 cli-node 槽位已一键更新到最新版本并重启'
+    )
   })
 })

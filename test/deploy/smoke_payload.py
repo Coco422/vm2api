@@ -14,6 +14,7 @@ import http.server
 import json
 import gzip
 import os
+import re
 from pathlib import Path
 import shutil
 import signal
@@ -218,7 +219,7 @@ def claude(payload, template, work):
     config = {'vm_id': 'offline-claude', 'socket_path': str(sock), 'credential_path': str(credential),
               'internal_token': TOKEN, 'provider': 'local_cli', 'dataplane': 'wrap',
               'claude_bin': str(cli), 'slots_per_worker': 20,
-              'system_layout': 'zero', 'persona_preset': 'zero', 'cli_version': '2.1.303',
+              'system_layout': 'zero', 'persona_preset': 'zero',
               'default_cache_ttl': '5m', 'cc_entrypoint': 'cli', 'test_endpoints': True,
               'anthropic_base_url': fixture.base, 'max_request_bytes': 134217728,
               'first_byte_timeout_seconds': 60, 'idle_timeout_seconds': 60}
@@ -247,6 +248,10 @@ def claude(payload, template, work):
     try:
         version = subprocess.check_output([str(cli), '--version'],
                                           env=kernel.env, text=True, timeout=60).strip()
+        version_match = re.search(r'\b(\d+\.\d+\.\d+)\b', version)
+        require(version_match is not None, 'CLI did not report a valid version')
+        config['cli_version'] = version_match.group(1)
+        write_json(work / 'kernel.json', config)
         kernel.start()
         initial = wait_health(kernel, sock, ready)
         status, _ = request(sock, '/internal/health', token='wrong-fixture-token')

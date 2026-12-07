@@ -22,6 +22,7 @@ import {
   headerHardBlocked,
   headerWindow,
   headerWindowOrEmpty,
+  isLiftedNoResetReject,
   isOfficialWindowLimited,
   leftoverClearHeaderWindows,
   listQuotaFromHeaders,
@@ -34,7 +35,6 @@ import { HISTORY_WINDOW_MS, rollWindowHistory } from './window-history.mjs'
 import { accountTierKey, isNearLimit, normalizeTiers, resolveTierPolicy } from './quota-tiers.mjs'
 import { resolvePolicyModelId } from '../protocol/model-policy.mjs'
 import { isFableCreditsRequiredMessage, isOrganizationDisabledUsageResult } from './upstream-error-policy.mjs'
-import { SessionLimitRegistry } from './session-limit.mjs'
 import { applyVmQuotaConfig, applyVmQuotaPolicy } from './vm-quota-override.mjs'
 import {
   FABLE_PROBE_MODEL,
@@ -49,6 +49,7 @@ import { isTestProbeSource } from './schedule-eligibility.mjs'
 import {
   estimateRequestRisk,
   guardLargeColdEnabled,
+  isRequestTooLargeInBand,
   largeColdThresholdOf,
   resolveRequestRisk,
 } from './quota-request-risk.mjs'
@@ -181,7 +182,6 @@ export class AccountQuota {
     this.staleSettled = new Map()
     this.observedUtil = new Map()
     this.reservationBand = new Map() // accountId → Map<reservation, boolean> (in-band at acquire)
-    this.sessions = config?.sessions instanceof SessionLimitRegistry ? config.sessions : new SessionLimitRegistry()
     // vm_id → normalized `vm.policy.quota`; vm.json is the source of truth, this is the hot-path copy.
     this.vmQuota = new Map()
     this._resetGenCache = new Map() // accountId -> { gens, at }
@@ -1827,7 +1827,7 @@ export class AccountQuota {
       }
     }
 
-    if (quotaConfig.block_on_5h && headerHardBlocked(acc.unified, '5h', now)) {
+    if (quotaConfig.block_on_5h !== false && headerHardBlocked(acc.unified, '5h', now)) {
       const h5 = headerWindow(acc.unified, '5h')
       acc.last_blocked = { at: new Date().toISOString(), window: '5h', status: h5.status, source: 'headers' }
       if (account === undefined) this._persistBlockedState(acc)
@@ -1841,7 +1841,7 @@ export class AccountQuota {
         },
       }
     }
-    if (quotaConfig.block_on_7d && headerHardBlocked(acc.unified, '7d', now)) {
+    if (quotaConfig.block_on_7d !== false && headerHardBlocked(acc.unified, '7d', now)) {
       const h7 = headerWindow(acc.unified, '7d')
       acc.last_blocked = { at: new Date().toISOString(), window: '7d', status: h7.status, source: 'headers' }
       if (account === undefined) this._persistBlockedState(acc)
@@ -1860,8 +1860,8 @@ export class AccountQuota {
     const w7 = headerWindowOrEmpty(acc.unified, '7d', { now })
     const u5 = asUtilRatio(w5.utilization)
     const u7 = asUtilRatio(w7.utilization)
-    const z5 = quotaConfig.block_on_5h ? gateZone(u5, ratio, gate5) : GATE_OPEN
-    const z7 = quotaConfig.block_on_7d ? gateZone(u7, weeklyRatio, gate7) : GATE_OPEN
+    const z5 = quotaConfig.block_on_5h !== false ? gateZone(u5, ratio, gate5) : GATE_OPEN
+    const z7 = quotaConfig.block_on_7d !== false ? gateZone(u7, weeklyRatio, gate7) : GATE_OPEN
 
     if (z5 === GATE_GATED) {
       acc.last_blocked = { at: new Date().toISOString(), window: '5h', utilization: u5, status: w5.status }
@@ -2007,7 +2007,7 @@ export class AccountQuota {
     return Number.isFinite(ms) ? ms : null
   }
 
-  /** Experimental 50/50 weekly split. Off unless quota.weekly_split.enabled (or the VM override). */
+  /** Experimental weekly split. Off unless quota.weekly_split.enabled (or the VM override). */
   weeklySplitOf(accountId, account = undefined) {
     const acc = account === undefined ? this.getAccountCached(accountId) : account
     const cfg = weeklySplitConfig(this.quotaConfigFor(acc))
@@ -2082,8 +2082,8 @@ export class AccountQuota {
     )
     const u5 = asUtilRatio(headerWindowOrEmpty(acc.unified, '5h').utilization)
     const u7 = asUtilRatio(headerWindowOrEmpty(acc.unified, '7d').utilization)
-    const z5 = quotaConfig.block_on_5h ? gateZone(u5, ratio, gate5) : GATE_OPEN
-    const z7 = quotaConfig.block_on_7d ? gateZone(u7, weeklyRatio, gate7) : GATE_OPEN
+    const z5 = quotaConfig.block_on_5h !== false ? gateZone(u5, ratio, gate5) : GATE_OPEN
+    const z7 = quotaConfig.block_on_7d !== false ? gateZone(u7, weeklyRatio, gate7) : GATE_OPEN
     return worstGateZone(z5, z7)
   }
 
@@ -2093,14 +2093,7 @@ export class AccountQuota {
 
   /** Called only for a draining account: a large cold (or stale-reading large) call is not taken here. */
   _requestTooLargeInBand({ quotaConfig, risk, stale }) {
-    if (!guardLargeColdEnabled(quotaConfig) || !risk) return false
-    const threshold = largeColdThresholdOf(quotaConfig)
-    const uncached = Number(risk.uncachedTokens) || 0
-    const large = risk.largeCold === true || uncached >= threshold
-    if (!large) return false
-    const coldLarge = risk.largeCold === true || (risk.cold !== false && uncached >= threshold)
-    const staleLarge = stale > 0 && large
-    return coldLarge || staleLarge
+    return isRequestTooLargeInBand({ quotaConfig, risk, stale })
   }
 
   _observeUtil(accountId, { u5 = null, u7 = null, source = 'headers' } = {}) {
@@ -3021,7 +3014,7 @@ function checkResetWindowWrite(
 function writeHeaderWindow(acc, key, incoming = {}, { now = Date.now(), replace = false } = {}) {
   acc.unified.headers = acc.unified.headers || {}
   const stored = replace ? {} : acc.unified.headers[key] || {}
-  const cur = replace || parseResetMs(stored.reset) <= now ? {} : stored
+  const cur = replace || parseResetMs(stored.reset) <= now || isLiftedNoResetReject(stored) ? {} : stored
   const next = {
     utilization: incoming.utilization != null ? incoming.utilization : (cur.utilization ?? null),
     reset: incoming.reset || incoming.resets_at || cur.reset || null,
@@ -3722,11 +3715,6 @@ export function applyOfficialWindow(incoming = {}) {
     status: statusFromProbeWindow(raw, incoming.status) || 'allowed',
     ...(incoming.stale ? { stale: true, stale_reason: incoming.stale_reason || null } : {}),
   }
-}
-
-/** @deprecated official /usage is authoritative; kept for older tests. */
-export function applyProbeWindow(existing = {}, incoming = {}) {
-  return applyOfficialWindow(incoming) || existing || { utilization: 0, reset: null, status: 'active' }
 }
 
 function epochToIso(v) {

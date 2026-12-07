@@ -1,4 +1,4 @@
-import type { InfiniteData } from '@tanstack/react-query'
+import { QueryClient, type InfiniteData } from '@tanstack/react-query'
 import type {
   ActiveSession,
   ActiveSessionsData,
@@ -8,11 +8,21 @@ import type {
 } from '@/types/panel-usage-logs'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { ActiveSessionsList, sessionInflightState } from './active-sessions-list'
+import * as apiModule from '@/lib/api'
+import {
+  ActiveSessionsList,
+  conversationsFirst,
+  sessionInflightState,
+} from './active-sessions-list'
 import { SummaryTab } from './log-detail/summary-tab'
 import {
+  USAGE_LOGS_BATCH_QUERY_KEY,
+  USAGE_LOGS_QUERY_KEY,
   activeSessionsQueryOptions,
+  logStatsQueryOptions,
   mergeFirstUsageLogsPage,
+  refreshUsageLogsQueries,
+  requestLogQueryOptions,
   usageLogsBatchQueryOptions,
   usageLogsSummaryQueryOptions,
 } from './queries'
@@ -22,6 +32,8 @@ import {
 } from './virtualized-logs-table'
 
 const mockState = vi.hoisted(() => ({
+  isMobile: false,
+  capturedRowHeight: null as number | null,
   infiniteResult: null as null | Record<string, unknown>,
   activeSessionsResult: {
     data: undefined as ActiveSessionsData | undefined,
@@ -103,21 +115,28 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
   }
 })
 
+vi.mock('@/hooks/use-mobile', () => ({
+  useIsMobile: () => mockState.isMobile,
+}))
+
 vi.mock('@/hooks/use-virtualized-infinite-list', () => ({
   useVirtualizedInfiniteList: (opts: {
     itemCount: number
+    estimateSize: (index: number) => number
     getItemKey?: (index: number) => string | number
   }) => {
+    const size = opts.estimateSize(0)
+    mockState.capturedRowHeight = size
     const keys: Array<string | number> = []
     const virtualItems = Array.from({ length: opts.itemCount }, (_, index) => {
       const key = opts.getItemKey ? opts.getItemKey(index) : index
       keys.push(key)
-      return { index, key, start: index * 52, size: 52 }
+      return { index, key, start: index * size, size }
     })
     mockState.capturedItemKeys = keys
     return {
       parentRef: { current: null },
-      rowVirtualizer: { getTotalSize: () => opts.itemCount * 52 },
+      rowVirtualizer: { getTotalSize: () => opts.itemCount * size },
       virtualItems,
       showScrollToTop: false,
       handleScroll: () => {},
@@ -219,6 +238,8 @@ function makeSession(overrides: Partial<ActiveSession> = {}): ActiveSession {
 }
 
 beforeEach(() => {
+  mockState.isMobile = false
+  mockState.capturedRowHeight = null
   mockState.infiniteResult = null
   mockState.activeSessionsResult = { data: undefined, isLoading: false }
   mockState.lastUseQueryOptions = null
@@ -766,15 +787,54 @@ describe('ActiveSessionsList auto-refresh control and in_progress rendering', ()
     expect(mockState.lastUseQueryOptions?.refetchInterval).toBe(false)
   })
 
+  it('lists one-offs after conversations itself, keeping the newest-first feed order within each group', () => {
+    // The API is newest first and no longer demotes one-offs (the statistics
+    // panel reads the same feed); this list does the demotion.
+    const feed = [
+      makeSession({ sessionId: 'side-new', oneOff: true, requests: 1 }),
+      makeSession({ sessionId: 'conv-a' }),
+      makeSession({ sessionId: 'side-old', oneOff: true, requests: 1 }),
+      makeSession({ sessionId: 'conv-b' }),
+    ]
+    expect(conversationsFirst(feed).map((s) => s.sessionId)).toEqual([
+      'conv-a',
+      'conv-b',
+      'side-new',
+      'side-old',
+    ])
+    expect(feed.map((s) => s.sessionId)).toEqual([
+      'side-new',
+      'conv-a',
+      'side-old',
+      'conv-b',
+    ])
+
+    mockState.activeSessionsResult = {
+      data: { minutes: 5, total: 4, oneOffTotal: 2, sessions: feed },
+      isLoading: false,
+    }
+    const html = renderToStaticMarkup(
+      <ActiveSessionsList autoRefreshEnabled onSelectSession={() => {}} />
+    )
+    const at = (id: string) => html.indexOf(`title="Session ${id}`)
+    expect(at('conv-a')).toBeGreaterThan(-1)
+    expect(at('conv-a')).toBeLessThan(at('conv-b'))
+    expect(at('conv-b')).toBeLessThan(at('side-new'))
+    expect(at('side-new')).toBeLessThan(at('side-old'))
+    expect(html).toContain('2 个 Session')
+    expect(html).toContain(' + 2 个一次性')
+  })
+
   it('renders in_progress badge with inflight_count and distinguishes completed sessions', () => {
     expect(
       sessionInflightState(
         makeSession({ in_progress: true, inflight_count: 3 })
       )
     ).toEqual({ inProgress: true, inflightCount: 3 })
-    expect(
-      sessionInflightState(makeSession({ inflight_count: 1 }))
-    ).toEqual({ inProgress: true, inflightCount: 1 })
+    expect(sessionInflightState(makeSession({ inflight_count: 1 }))).toEqual({
+      inProgress: true,
+      inflightCount: 1,
+    })
     expect(
       sessionInflightState(
         makeSession({ in_progress: false, inflight_count: 0 })
@@ -825,5 +885,260 @@ describe('ActiveSessionsList auto-refresh control and in_progress rendering', ()
     expect(html).toContain('bob')
     expect(html).toContain('carol')
     expect(html).toContain('dave')
+  })
+})
+
+describe('request log detail parallel fetch, log stats key, and batch-only reset refresh', () => {
+  it('fetches request-log item and attempts in parallel and tolerates attempts failure', async () => {
+    let resolveItem!: (value: unknown) => void
+    let resolveAttempts!: (value: unknown) => void
+    const calls: string[] = []
+    const apiSpy = vi.spyOn(apiModule, 'api').mockImplementation((path) => {
+      calls.push(path)
+      if (path.endsWith('/attempts')) {
+        return new Promise((resolve) => {
+          resolveAttempts = resolve
+        })
+      }
+      return new Promise((resolve) => {
+        resolveItem = resolve
+      })
+    })
+    try {
+      const opts = requestLogQueryOptions('req/1')
+      const pending = (opts.queryFn as () => Promise<unknown>)()
+      // Both requests must be dispatched before either settles.
+      expect(calls).toEqual([
+        '/api/panel/request-logs/req%2F1',
+        '/api/panel/request-logs/req%2F1/attempts',
+      ])
+      resolveItem({ item: { id: 'req/1' } })
+      resolveAttempts({ attempts: [{ attempt: 1 }] })
+      await expect(pending).resolves.toEqual({
+        item: { id: 'req/1' },
+        attempts: [{ attempt: 1 }],
+      })
+
+      apiSpy.mockImplementation((path) =>
+        path.endsWith('/attempts')
+          ? Promise.reject(new Error('attempts failed'))
+          : Promise.resolve({ item: { id: 'req_2' } })
+      )
+      await expect(
+        (requestLogQueryOptions('req_2').queryFn as () => Promise<unknown>)()
+      ).resolves.toEqual({
+        item: { id: 'req_2' },
+        attempts: [],
+      })
+    } finally {
+      apiSpy.mockRestore()
+    }
+  })
+
+  it('omits unused bucket parameter in logStatsQueryOptions while keeping bucket=hour endpoint', async () => {
+    const apiSpy = vi.spyOn(apiModule, 'api').mockResolvedValue({})
+    try {
+      const opts = logStatsQueryOptions('2026-12-01T00:00:00.000Z')
+      expect(opts.queryKey).toEqual([
+        'panel',
+        'request-logs-stats',
+        '2026-12-01T00:00:00.000Z',
+      ])
+      await (opts.queryFn as () => Promise<unknown>)()
+      expect(apiSpy).toHaveBeenCalledWith(
+        '/api/panel/request-logs/stats?bucket=hour&since=2026-12-01T00%3A00%3A00.000Z'
+      )
+    } finally {
+      apiSpy.mockRestore()
+    }
+  })
+
+  it('resets only batch infinite queries and invalidates non-batch usage-logs subkeys', async () => {
+    const qc = new QueryClient()
+    const resetSpy = vi.spyOn(qc, 'resetQueries').mockResolvedValue()
+    const invalidateSpy = vi.spyOn(qc, 'invalidateQueries').mockResolvedValue()
+
+    await refreshUsageLogsQueries(qc)
+
+    expect(resetSpy).toHaveBeenCalledTimes(1)
+    expect(resetSpy).toHaveBeenCalledWith({
+      queryKey: USAGE_LOGS_BATCH_QUERY_KEY,
+    })
+    expect(invalidateSpy).toHaveBeenCalledTimes(1)
+    const arg = invalidateSpy.mock.calls[0]?.[0] as {
+      queryKey: readonly unknown[]
+      predicate: (query: { queryKey: readonly unknown[] }) => boolean
+    }
+    expect(arg.queryKey).toEqual(USAGE_LOGS_QUERY_KEY)
+    expect(
+      arg.predicate({ queryKey: ['panel', 'usage-logs', 'batch', {}] })
+    ).toBe(false)
+    expect(
+      arg.predicate({ queryKey: ['panel', 'usage-logs', 'summary', {}] })
+    ).toBe(true)
+    expect(
+      arg.predicate({ queryKey: ['panel', 'usage-logs', 'active-sessions'] })
+    ).toBe(true)
+    expect(
+      arg.predicate({ queryKey: ['panel', 'usage-logs', 'overview', 'UTC'] })
+    ).toBe(true)
+  })
+
+  it('renders 0 instead of dash for completed Codex/Gemini rows with null cacheCreationInputTokens, while keeping reported values and in-flight dash', () => {
+    const codexRow = makeLogRow({
+      id: 'log_codex_null_cw',
+      requestId: 'req_codex_null_cw',
+      model: 'gpt-5.4',
+      endpoint: '/v1/responses',
+      protocol: 'openai.responses',
+      inputTokens: 823,
+      outputTokens: 58,
+      cacheCreationInputTokens: null,
+      cacheReadInputTokens: 240128,
+    })
+    const geminiWriteRow = makeLogRow({
+      id: 'log_gem_cw',
+      requestId: 'req_gem_cw',
+      model: 'gemini-4-neon',
+      endpoint: '/v1beta/models/gemini-4-neon:generateContent',
+      protocol: 'google.gemini',
+      inputTokens: 300,
+      outputTokens: 60,
+      cacheCreationInputTokens: 1500,
+      cacheReadInputTokens: 700,
+    })
+    const inFlightRow = makeLogRow({
+      id: '0',
+      requestId: 'req_inflight_cw',
+      statusCode: null,
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheCreationInputTokens: null,
+      cacheReadInputTokens: 0,
+      in_flight: true,
+      _live: { phase: 'streaming', started_at: Date.now() - 1000 },
+    })
+    mockState.infiniteResult = {
+      data: {
+        pages: [
+          {
+            logs: [codexRow, geminiWriteRow, inFlightRow],
+            nextCursor: null,
+            hasMore: false,
+          },
+        ],
+      },
+      error: null,
+      isLoading: false,
+      hasNextPage: false,
+      isFetchingNextPage: false,
+      fetchNextPage: () => {},
+    }
+
+    const html = renderToStaticMarkup(
+      <VirtualizedLogsTable
+        filters={{}}
+        autoRefreshEnabled={false}
+        onOpenDetail={() => {}}
+      />
+    )
+
+    // The cell reads "写<value>"; the label sits in its own span.
+    expect(html).toContain('写</span>0</span>')
+    expect(html).toContain('写</span>1.5K</span>')
+    expect(html).not.toContain('写</span>-</span>')
+    // Tokens column displays actual total loaded input tokens (uncached + cache write + cache read).
+    expect(html).toContain('↑</span>240.95K</span>')
+    expect(html).toContain('↑</span>2.5K</span>')
+  })
+
+  it('displays actualInputTokens in Tokens column when persona prompt tokens are hidden from billed inputTokens', () => {
+    const hiddenPromptRow = makeLogRow({
+      id: 'log_hidden_prompt',
+      requestId: 'req_hidden_prompt',
+      model: 'claude-sonnet-5-5',
+      inputTokens: 13,
+      actualInputTokens: 12413,
+      outputTokens: 25,
+      cacheCreationInputTokens: 0,
+      cacheReadInputTokens: 0,
+    })
+    mockState.infiniteResult = {
+      data: {
+        pages: [{ logs: [hiddenPromptRow], nextCursor: null, hasMore: false }],
+      },
+      error: null,
+      isLoading: false,
+      hasNextPage: false,
+      isFetchingNextPage: false,
+      fetchNextPage: () => {},
+    }
+
+    const html = renderToStaticMarkup(
+      <VirtualizedLogsTable
+        filters={{}}
+        autoRefreshEnabled={false}
+        onOpenDetail={() => {}}
+      />
+    )
+    expect(html).toContain('↑</span>12.41K</span>')
+    expect(html).toContain('注入提示词(不计费): 12.4K')
+  })
+
+  it('renders compact mobile card rows without min-w-[900px] table header when useIsMobile is true', () => {
+    mockState.isMobile = true
+    const errRow = makeLogRow({
+      id: 'log_mobile_1',
+      requestId: 'req_mobile_1',
+      statusCode: 429,
+      errorLabel: '限流',
+      model: 'claude-opus-4-6',
+      originalModel: 'claude-opus-4-6',
+      vmName: 'slot-m1',
+      durationMs: 1850,
+      ttftMs: 320,
+      inputTokens: 2000,
+      outputTokens: 500,
+      costUsd: 0.025,
+      actualCostUsd: 0.025,
+    })
+    mockState.infiniteResult = {
+      data: { pages: [{ logs: [errRow], nextCursor: null, hasMore: false }] },
+      error: null,
+      isLoading: false,
+      hasNextPage: false,
+      isFetchingNextPage: false,
+      fetchNextPage: () => {},
+    }
+
+    const html = renderToStaticMarkup(
+      <VirtualizedLogsTable
+        filters={{}}
+        autoRefreshEnabled={false}
+        onOpenDetail={() => {}}
+      />
+    )
+    expect(mockState.capturedRowHeight).toBe(88)
+    expect(html).toContain('data-layout="mobile-cards"')
+    expect(html).toContain('data-slot="mobile-log-row"')
+    expect(html).not.toContain('min-w-[900px]')
+    expect(html).toContain('429')
+    expect(html).toContain('限流')
+    expect(html).toContain('claude-opus-4-6')
+    expect(html).toContain('slot-m1')
+    expect(html).toContain('1.85s')
+    expect(html).toContain('TTFT 320ms')
+    expect(html).toContain('↑2K ↓500')
+    expect(html).toContain('$0.025')
+
+    const hiddenVmHtml = renderToStaticMarkup(
+      <VirtualizedLogsTable
+        filters={{}}
+        autoRefreshEnabled={false}
+        hiddenColumns={['provider']}
+        onOpenDetail={() => {}}
+      />
+    )
+    expect(hiddenVmHtml).not.toContain('slot-m1')
   })
 })

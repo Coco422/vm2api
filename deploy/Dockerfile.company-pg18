@@ -1,0 +1,48 @@
+# Sealed assembly context: reviewed source, locked dependencies, native helpers,
+# complete upstream payload and the separately verified company CLI overlay.
+ARG RUNTIME_IMAGE
+FROM ${RUNTIME_IMAGE}
+ARG SOURCE_SNAPSHOT_SHA256
+ARG RUNTIME_MANIFEST_SHA256
+LABEL org.opencontainers.image.version="2.0.31-company-pg18-candidate" \
+      org.opencontainers.image.revision="unpublished-source-snapshot" \
+      vm2api.source.snapshot.sha256="${SOURCE_SNAPSHOT_SHA256}" \
+      vm2api.upstream.commit="f59df2e7749737e84ffe51e6edce706e925e8f73" \
+      vm2api.runtime.sha256="${RUNTIME_MANIFEST_SHA256}" \
+      vm2api.production="false"
+RUN rm -rf /opt/vm2api && mkdir -p /opt/vm2api
+WORKDIR /opt/vm2api
+COPY app/ ./
+COPY node_modules/ ./node_modules/
+COPY payload/bin/ ./image-bin/
+COPY native-bin/ ./image-bin/
+COPY payload/share/wrap-cli/ ./image-wrap-cli/
+COPY cli-memory/cli-node ./image-wrap-cli/cli-node
+COPY payload/share/crag/ ./image-crag/
+COPY pg18-client/ ./pg18-client/
+COPY pg18-wrappers/ /usr/local/bin/
+COPY web-dist/ ./web/dist/
+COPY runtime-manifest.json ./deploy/company-runtime.json
+COPY app/scripts/docker-entrypoint.sh /usr/local/bin/vm2api-entrypoint
+RUN chmod 755 /usr/local/bin/vm2api-entrypoint /opt/vm2api/image-bin/* \
+    && node -e 'const fs=require("fs");for(const f of JSON.parse(fs.readFileSync("deploy/payload.json")).files){const p=f.path.replace(/^bin\//,"image-bin/").replace(/^share\/wrap-cli\//,"image-wrap-cli/").replace(/^share\/crag\//,"image-crag/");if(p!==f.path&&fs.existsSync(p))fs.chmodSync(p,f.mode??0o755)}' \
+    && cp -a /opt/vm2api/src/config /opt/vm2api/image-config \
+    && mkdir -p /opt/vm2api/vms /opt/vm2api/data /opt/vm2api/bin /opt/vm2api/share \
+    && pg_dump --version && pg_restore --version && node --version
+ENV NODE_ENV=production HOST=0.0.0.0 PORT=8787 \
+    VM2API_DB_DRIVER=postgres KIN_CODEX_KERNEL_MODE=per-slot KIN_GATEWAY_ENABLED=0 \
+    KIN_RUST_DATAPLANE_MODE=off KIN_RUST_DATAPLANE_PLATFORMS=off \
+    KIN_PROJECT_ROOT=/opt/vm2api KIN_DATA_DIR=/opt/vm2api/data \
+    KIN_KERNEL_BIN=/opt/vm2api/bin/kin-kernel \
+    KIN_EGRESS_BIN=/opt/vm2api/bin/kin-egress \
+    KIN_WORKER_BIN=/opt/vm2api/bin/kin-worker \
+    KIN_CODEX_KERNEL_BIN=/opt/vm2api/bin/kin-codex-kernel \
+    KIN_OAUTH_AUTH_BIN=/opt/vm2api/bin/kin-oauth-auth \
+    KIN_COMPUTER_BIN=/opt/vm2api/bin/kin-computer \
+    KIN_API_KERNEL_BIN=/opt/vm2api/bin/kin-api-kernel \
+    KIN_REDACT_BIN=/opt/vm2api/bin/kin-redact \
+    KIN_SCHEDULER_BIN=/opt/vm2api/bin/kin-scheduler \
+    KIN_GATEWAY_BIN=/opt/vm2api/bin/kin-gateway
+EXPOSE 8787
+ENTRYPOINT ["/usr/local/bin/vm2api-entrypoint"]
+CMD ["run"]

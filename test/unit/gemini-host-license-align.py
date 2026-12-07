@@ -19,8 +19,8 @@ KEY_A = "a" * 64
 KEY_B = "b" * 64
 
 
-def make_permit(payload_key_id):
-    body = json.dumps({"version": 1, "product": "craggemini", "payload_key_id": payload_key_id}).encode("utf-8")
+def make_permit(payload_key_id, version=1):
+    body = json.dumps({"version": version, "product": "craggemini", "payload_key_id": payload_key_id}).encode("utf-8")
     encoded = base64.urlsafe_b64encode(body).decode("ascii").rstrip("=")
     return f"CRAGS1.{encoded}.{'A' * 86}"
 
@@ -29,6 +29,12 @@ def make_permit(payload_key_id):
 assert impl.classify_craggemini_license_cli_error(
     json.dumps({"code": "license_payload_key_mismatch"}), ""
 ) == (403, "license_payload_key_mismatch")
+assert impl.classify_craggemini_license_cli_error(
+    json.dumps({"code": "license_format_superseded"}), ""
+) == (403, "license_format_superseded")
+assert impl.classify_craggemini_license_cli_error(
+    "", "craggemini: license format superseded"
+) == (403, "license_format_superseded")
 assert impl.classify_craggemini_license_cli_error(
     json.dumps({"code": "license_invalid"}), "", sync_pending=True
 ) == (503, "gemini_subscription_sync_pending")
@@ -90,8 +96,9 @@ with patch.object(impl, "_apparmor_sandbox_evidence", return_value=False):
         "", "bwrap: failed to setup new user namespace: Operation not permitted"
     ) == (503, "gemini_sandbox_unavailable")
 
-# 2. Permit payload_key_id extraction & status reconciliation (including v0.4.10 compatibility).
-assert impl.extract_permit_payload_key_id(make_permit(KEY_A)) == KEY_A
+# 2. Permit payload_key_id extraction & status reconciliation (including v0.4.10 and v0.6.0 v2 permit compatibility).
+assert impl.extract_permit_payload_key_id(make_permit(KEY_A, version=1)) == KEY_A
+assert impl.extract_permit_payload_key_id(make_permit(KEY_B, version=2)) == KEY_B
 assert impl.extract_permit_payload_key_id("invalid-token") is None
 
 reconciled_sync = impl.reconcile_craggemini_license_status(
@@ -177,7 +184,35 @@ with tempfile.TemporaryDirectory(prefix="gemini-license-align-") as tmp:
 # 4. Native worker error mapping preserves new codes with aligned HTTP statuses.
 err_key = native_impl._map_worker_error(403, {"code": "license_payload_key_mismatch", "error": "mismatch"})
 assert (err_key.code, err_key.status) == ("license_payload_key_mismatch", 403)
+err_sup = native_impl._map_worker_error(403, {"code": "license_format_superseded", "error": "superseded"})
+assert (err_sup.code, err_sup.status) == ("license_format_superseded", 403)
 err_sync = native_impl._map_worker_error(503, {"code": "gemini_subscription_sync_pending", "error": "syncing"})
 assert (err_sync.code, err_sync.status) == ("gemini_subscription_sync_pending", 503)
+
+err_ctx_code = native_impl._map_worker_error(
+    502,
+    {"code": "context_length_exceeded", "error": "context window full", "retryable": True, "failoverable": True},
+)
+assert (err_ctx_code.code, err_ctx_code.status, err_ctx_code.retryable, err_ctx_code.failoverable, err_ctx_code.upstream_status) == (
+    "gemini_invalid_request",
+    400,
+    False,
+    False,
+    400,
+)
+err_ctx_traj = native_impl._map_worker_error(
+    502,
+    {
+        "code": "acp_executor_error",
+        "error": "agent executor error: generating and executing: serializing trajectory: no messages fit in token budget",
+    },
+)
+assert (err_ctx_traj.code, err_ctx_traj.status, err_ctx_traj.retryable, err_ctx_traj.failoverable, err_ctx_traj.upstream_status) == (
+    "gemini_invalid_request",
+    400,
+    False,
+    False,
+    400,
+)
 
 print("gemini-host-license-align: ok")

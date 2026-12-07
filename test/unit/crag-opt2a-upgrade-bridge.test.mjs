@@ -46,7 +46,11 @@ import { clearRustHealthCache, rememberRustHealth } from '../../src/lib/transpor
 import { verifyCragTelemetryPolicy } from '../../src/lib/transport/rust-kernel-client.mjs'
 import { readSlotProcessStatus } from '../../src/lib/vm/slot-process-status.mjs'
 import { applyNativeTelemetry } from '../../src/lib/vm/fleet-update.mjs'
-import { CRS_COMPACT_IDENTITY, CRS_OFFICIAL_CLI_SYSTEM } from '../../src/lib/identity/crs-persona.mjs'
+import {
+  CRS_COMPACT_IDENTITY,
+  CRS_OFFICIAL_AGENT_PROMPT,
+  CRS_OFFICIAL_CLI_SYSTEM,
+} from '../../src/lib/identity/crs-persona.mjs'
 import { computeClaudeCodeFingerprintUtf16 } from '../../src/lib/identity/official-cc-verifier.mjs'
 import { DEFAULT_PERSONA_TEMPLATES } from '../../src/lib/identity/persona-template.mjs'
 import { applyClaudeSSELineToMessage, createClaudeMessageAssembler } from '../../src/lib/protocol/convert.mjs'
@@ -1491,7 +1495,11 @@ test('Phase B-R: default crag_strict_passthrough=false + officialPassthrough=tru
       stream: false,
       system: nativeSystem,
       messages: nativeMessages,
-      tools: [{ name: 'Bash', description: 'Run shell', input_schema: { type: 'object', properties: {} } }],
+      tools: [
+        { name: 'Bash', description: 'Run shell', input_schema: { type: 'object', properties: {} } },
+        { name: 'Read', description: 'Read file', input_schema: { type: 'object', properties: {} } },
+        { name: 'Edit', description: 'Edit file', input_schema: { type: 'object', properties: {} } },
+      ],
       metadata: {
         user_id: JSON.stringify({
           device_id: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
@@ -1534,9 +1542,10 @@ test('Phase B-R: default crag_strict_passthrough=false + officialPassthrough=tru
   assert.equal(nativeRun.payload.headers['x-claude-code-session-id'], '11111111-1111-4111-8111-111111111111')
   assert.equal(nativeRun.payload.headers['user-agent'], 'claude-cli/2.1.321 (external, cli)')
 
-  // Third-party zero (0注入) preset on headless_claude_bridge_v1:
-  // preserves caller system[] verbatim (NOT relocated into messages[0]!), >64KiB & citations OK,
-  // sets crag_persona_preset="zero" + crag_prompt_version, NO crag_prompt!
+  // Third-party zero (0注入) preset on headless_claude_bridge_v1: a third-party agent prompt in
+  // system[] draws the subscription 400 ("Third-party apps now draw from your extra usage") even
+  // with prompt_version, so it is relocated to the head of messages[0] (>64KiB OK, cache_control
+  // kept) and system[] is left empty; crag_persona_preset="zero" + crag_prompt_version, NO crag_prompt.
   const hugePrompt = `You are a bespoke third-party reviewer. ${'x'.repeat(70 * 1024)}`
   const zeroSystem = [
     {
@@ -1568,14 +1577,177 @@ test('Phase B-R: default crag_strict_passthrough=false + officialPassthrough=tru
       },
     },
   )
+  // The relocation above must not leak into the zero paths that own caller system themselves:
+  // a custom zero template keeps its own {{caller_system}} placement, and the legacy TUI worker
+  // never relocates into messages[0].
+  {
+    const callerSystem = [
+      {
+        type: 'text',
+        text: 'You are a bespoke third-party reviewer.',
+        cache_control: { type: 'ephemeral', ttl: '1h' },
+      },
+    ]
+    const zeroCompat = { ...routing.compatibility, crag_persona_preset: 'zero' }
+    const userOnly = [{ type: 'text', text: 'Review my patch.' }]
+    const thirdPartyRequest = () => ({
+      model: 'claude-sonnet-5-5',
+      max_tokens: 1024,
+      stream: false,
+      system: callerSystem,
+      messages: [{ role: 'user', content: 'Review my patch.' }],
+    })
+    const thirdPartyHeaders = { authorization: 'Bearer sk-vm-3p', 'user-agent': 'OpenCode/2.0.0' }
+    // Prefix stability: appending later turns must not change the relocated first message.
+    const firstTurn = await runRequest(thirdPartyRequest(), thirdPartyHeaders, {
+      ...routing,
+      compatibility: zeroCompat,
+    })
+    const laterTurn = await runRequest(
+      {
+        ...thirdPartyRequest(),
+        messages: [
+          { role: 'user', content: 'Review my patch.' },
+          { role: 'assistant', content: 'Looks fine.' },
+          { role: 'user', content: 'And the tests?' },
+        ],
+      },
+      thirdPartyHeaders,
+      { ...routing, compatibility: zeroCompat },
+    )
+    assert.deepEqual(firstTurn.payload.gated.messages[0].content[0], {
+      type: 'text',
+      text: callerSystem[0].text,
+      cache_control: callerSystem[0].cache_control,
+    })
+    assert.equal(
+      JSON.stringify(laterTurn.payload.gated.messages[0]),
+      JSON.stringify(firstTurn.payload.gated.messages[0]),
+      'relocated first message is byte-stable when later turns are appended',
+    )
+    const templateRun = await runRequest(thirdPartyRequest(), thirdPartyHeaders, {
+      ...routing,
+      compatibility: { ...zeroCompat, persona_templates: { zero: [{ type: 'text', text: '{{caller_system}}' }] } },
+    })
+    assert.deepEqual(templateRun.payload.gated.messages[0].content, userOnly, 'custom zero template: not relocated')
+    assert.deepEqual(templateRun.payload.gated.crag_prompt, { mode: 'replace', blocks: callerSystem })
+    health.capabilities = ['generation_controls_v3', 'linux_tui_native_queue']
+    rememberRustHealth(exec, { ok: true, health })
+    try {
+      const tuiRun = await runRequest(thirdPartyRequest(), thirdPartyHeaders, { ...routing, compatibility: zeroCompat })
+      assert.deepEqual(tuiRun.payload.gated.messages[0].content, userOnly, 'legacy TUI zero: not relocated')
+      assert.equal('system' in tuiRun.payload.gated, false)
+    } finally {
+      health.capabilities = HEADLESS_CAPS
+      rememberRustHealth(exec, { ok: true, health })
+    }
+  }
+  // Official CC with an appended system block (Agent SDK append / --append-system-prompt) on a zero
+  // slot with official_cc_passthrough off is not relocated: the onlyForeign relocation keeps only the
+  // CLI identity line in system and zero strips that line too, which would drop the official agent
+  // prompt. It is forwarded verbatim, as before the third-party zero relocation.
+  {
+    const appended = 'Always reply in French and sign every answer as Hermes.'
+    const officialMessages = [{ role: 'user', content: [{ type: 'text', text: 'Inspect the repo.' }] }]
+    const officialFp = computeClaudeCodeFingerprintUtf16(officialMessages, '2.1.321')
+    const officialSystem = [
+      { type: 'text', text: `x-anthropic-billing-header: cc_version=2.1.321.${officialFp}; cc_entrypoint=cli;` },
+      { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
+      { type: 'text', text: CRS_OFFICIAL_AGENT_PROMPT, cache_control: { type: 'ephemeral', ttl: '1h' } },
+      { type: 'text', text: appended },
+    ]
+    const appendRun = await runRequest(
+      {
+        model: 'claude-sonnet-5-5',
+        max_tokens: 1024,
+        stream: false,
+        system: officialSystem,
+        messages: officialMessages,
+        tools: [
+          { name: 'Bash', description: 'Run shell', input_schema: { type: 'object', properties: {} } },
+          { name: 'Read', description: 'Read file', input_schema: { type: 'object', properties: {} } },
+          { name: 'Edit', description: 'Edit file', input_schema: { type: 'object', properties: {} } },
+        ],
+        metadata: {
+          user_id: JSON.stringify({
+            device_id: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
+            account_uuid: '',
+            session_id: '11111111-1111-4111-8111-111111111111',
+          }),
+        },
+      },
+      {
+        authorization: 'Bearer sk-vm-test',
+        'user-agent': 'claude-cli/2.1.321 (external, cli)',
+        'anthropic-version': '2023-06-01',
+        'anthropic-dangerous-direct-browser-access': 'true',
+        'anthropic-beta': 'claude-code-20250219,oauth-2025-04-20',
+        'x-app': 'cli',
+        'x-stainless-lang': 'js',
+        'x-stainless-os': 'Linux',
+        'x-stainless-arch': 'x64',
+        'x-stainless-runtime': 'node',
+        'x-stainless-runtime-version': 'v24.3.0',
+        'x-stainless-package-version': '0.128.0',
+        'x-stainless-retry-count': '0',
+        'x-stainless-timeout': '600',
+        'x-claude-code-session-id': '11111111-1111-4111-8111-111111111111',
+      },
+      {
+        ...routing,
+        compatibility: { ...routing.compatibility, official_cc_passthrough: false, crag_persona_preset: 'zero' },
+      },
+    )
+    assert.equal(appendRun.meta.officialTraffic, true)
+    assert.equal(appendRun.meta.officialPassthrough, false)
+    assert.equal(appendRun.payload.gated.crag_persona_preset, 'zero')
+    assert.deepEqual(
+      appendRun.payload.gated.system,
+      [
+        { type: 'text', text: CRS_OFFICIAL_AGENT_PROMPT, cache_control: { type: 'ephemeral', ttl: '1h' } },
+        { type: 'text', text: appended },
+      ],
+      'official agent prompt and appended block stay in system',
+    )
+    assert.deepEqual(
+      appendRun.payload.gated.messages[0].content,
+      officialMessages[0].content,
+      'official CC: not relocated',
+    )
+
+    // A spoofed claude-cli UA carrying a third-party agent prompt (what the zero relocation targets)
+    // fails the official check and is still relocated.
+    const hermes = 'You are Hermes, a personal agent. Follow the Hermes workflow rules below.'
+    const spoofRun = await runRequest(
+      {
+        model: 'claude-sonnet-5-5',
+        max_tokens: 1024,
+        stream: false,
+        system: [{ type: 'text', text: hermes }],
+        messages: [{ role: 'user', content: 'Review my patch.' }],
+      },
+      { authorization: 'Bearer sk-vm-3p', 'user-agent': 'claude-cli/2.1.321 (external, cli)', 'x-app': 'cli' },
+      {
+        ...routing,
+        compatibility: { ...routing.compatibility, official_cc_passthrough: false, crag_persona_preset: 'zero' },
+      },
+    )
+    assert.equal(spoofRun.meta.officialTraffic, false)
+    assert.equal('system' in spoofRun.payload.gated, false)
+    assert.deepEqual(spoofRun.payload.gated.messages[0].content, [
+      { type: 'text', text: hermes },
+      { type: 'text', text: 'Review my patch.' },
+    ])
+  }
   assert.equal('crag_prompt' in zeroRun.payload.gated, false)
   assert.equal(zeroRun.payload.gated.crag_persona_preset, 'zero')
   assert.equal(zeroRun.payload.gated.crag_prompt_version, CRS_OFFICIAL_CLI_SYSTEM)
-  assert.equal(zeroRun.payload.gated.system.length, 1, '0 extra system blocks injected')
-  assert.equal(zeroRun.payload.gated.system[0].text, hugePrompt)
-  assert.deepEqual(zeroRun.payload.gated.system[0].citations, zeroSystem[0].citations)
+  assert.equal('system' in zeroRun.payload.gated, false, '0 system blocks injected; caller prompt relocated')
   assert.equal(zeroRun.payload.gated.messages.length, 1)
-  assert.deepEqual(zeroRun.payload.gated.messages[0].content, [{ type: 'text', text: 'Review my patch.' }])
+  assert.deepEqual(zeroRun.payload.gated.messages[0].content, [
+    { type: 'text', text: hugePrompt, cache_control: { type: 'ephemeral', ttl: '1h' } },
+    { type: 'text', text: 'Review my patch.' },
+  ])
   assert.equal(zeroRun.payload.headers, undefined, 'third-party UA is not forwarded')
 
   // Third-party official_full on headless_claude_bridge_v1: no crag_prompt, no citations/64KiB throw
@@ -2373,6 +2545,11 @@ test('Phase B-R3 Item 3: persona_env/timezone/locale_presets control crag_env ge
       system: [
         { type: 'text', text: `x-anthropic-billing-header: cc_version=2.1.321.${nativeEnvFp3}; cc_entrypoint=cli;` },
         { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
+      ],
+      tools: [
+        { name: 'Bash', input_schema: { type: 'object' } },
+        { name: 'Read', input_schema: { type: 'object' } },
+        { name: 'Edit', input_schema: { type: 'object' } },
       ],
       messages: nativeEnvMessages,
       metadata: {

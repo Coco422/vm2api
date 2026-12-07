@@ -24,6 +24,7 @@ export const DEFAULT_TIMEOUTS = Object.freeze({
   commit: 200,
   release: 300,
   explain: 500,
+  live: 2_000,
   drainPersistence: 500,
   sticky: 500,
   unrestNode: 500,
@@ -226,13 +227,13 @@ export function computeAcquireTimeoutMs(opts = {}) {
   if (opts.timeoutMs != null) {
     return Math.max(50, nonNegativeMs(opts.timeoutMs, DEFAULT_TIMEOUTS.acquireHeadroomMs))
   }
-  if (opts.no_queue || opts.noQueue) {
-    return DEFAULT_TIMEOUTS.acquireHeadroomMs
-  }
   const sessionQueueMs = nonNegativeMs(
     opts.sessionQueueTimeoutMs ?? opts.session_queue_timeout_ms,
     DEFAULT_TIMEOUTS.sessionQueueTimeoutMs,
   )
+  if (opts.no_queue || opts.noQueue) {
+    return sessionQueueMs + DEFAULT_TIMEOUTS.acquireHeadroomMs
+  }
   const sessionBusyMs = nonNegativeMs(opts.sessionBusyWaitMs ?? opts.session_busy_wait_ms, 0)
   const queueWaitMs = nonNegativeMs(opts.queueWaitMs ?? opts.queue_wait_ms, DEFAULT_TIMEOUTS.queueWaitMs)
   const waitBudget = sessionQueueMs + Math.max(sessionBusyMs, queueWaitMs)
@@ -407,6 +408,7 @@ export class SchedulerClient {
   #recoveryPromise = null
   #respawnTimer = null
   #crashTimestamps = []
+  #consecutiveTransportFailures = 0
   #exitHook = null
 
   #activeLeases = new Set()
@@ -520,6 +522,15 @@ export class SchedulerClient {
 
   get stopped() {
     return this.#stopping
+  }
+
+  isCompletelyUnavailable() {
+    if (this.#stopping) return true
+    if (this.#manageProcess) {
+      if (!this.#child || this.#child.exitCode !== null || this.#child.signalCode !== null) return true
+      return !this.#bootstrapped
+    }
+    return this.#consecutiveTransportFailures > 0
   }
 
   #nextEpoch() {
@@ -658,6 +669,7 @@ export class SchedulerClient {
         res.on('end', () => {
           const text = Buffer.concat(chunks).toString('utf8')
           const status = res.statusCode || 0
+          this.#consecutiveTransportFailures = 0
           if (status >= 200 && status < 300) {
             if (!text) return done(resolve, { ok: true })
             try {
@@ -893,6 +905,7 @@ export class SchedulerClient {
         config_snapshot: payload.config_snapshot,
         ...(payload.active_sticky_bindings ? { active_sticky_bindings: payload.active_sticky_bindings } : {}),
         ...(payload.active_penalties ? { active_penalties: payload.active_penalties } : {}),
+        ...(payload.sticky_reset_watermarks ? { sticky_reset_watermarks: payload.sticky_reset_watermarks } : {}),
         ...(payload.initial_telemetry ? { initial_telemetry: payload.initial_telemetry } : {}),
       }
       const res = await this.#rawRequest('POST', '/internal/v1/bootstrap', body, {
@@ -900,6 +913,7 @@ export class SchedulerClient {
       })
       this.#bootstrapped = true
       this.#everBootstrapped = true
+      if (typeof payload.onCommitted === 'function') payload.onCommitted(res)
       return res
     }
     this.#bootstrapped = true
@@ -1074,6 +1088,7 @@ export class SchedulerClient {
         isTransportError(err) || (err instanceof SchedulerUnavailableError && err.reason === 'endpoint_unresolved')
 
       if (!allowRetry || (!transportFailure && !unbootstrappedRecoverable)) {
+        if (transportFailure) this.#consecutiveTransportFailures += 1
         if (err instanceof SchedulerApiError || err instanceof SchedulerUnavailableError) throw err
         throw new SchedulerUnavailableError(`scheduler unavailable: ${err.message}`, {
           reason: 'transport_error',
@@ -1111,6 +1126,7 @@ export class SchedulerClient {
         }
       } catch (recErr) {
         if (isAbortError(recErr, signal)) throw makeAbortError(signal)
+        if (transportFailure) this.#consecutiveTransportFailures += 1
         if (recErr instanceof SchedulerUnavailableError) throw recErr
         throw new SchedulerUnavailableError(`scheduler unavailable: ${recErr.message}`, {
           reason: 'reconnect_failed',
@@ -1157,6 +1173,7 @@ export class SchedulerClient {
           }
           throw retryErr
         }
+        if (isTransportError(retryErr)) this.#consecutiveTransportFailures += 1
         if (retryErr instanceof SchedulerUnavailableError) throw retryErr
         throw new SchedulerUnavailableError(`scheduler unavailable: ${retryErr.message}`, {
           reason: 'reconnect_failed',
@@ -1393,7 +1410,12 @@ export class SchedulerClient {
   }
 
   async deleteSticky(filter = {}, { timeoutMs = DEFAULT_TIMEOUTS.sticky, signal } = {}) {
-    return this.#requestWithReconnect('DELETE', '/internal/v1/sticky', filter || {}, {
+    const payload = filter && typeof filter === 'object' ? { ...filter } : {}
+    if (payload.record_reset === undefined && payload.recordReset !== undefined) {
+      payload.record_reset = Boolean(payload.recordReset)
+    }
+    delete payload.recordReset
+    return this.#requestWithReconnect('DELETE', '/internal/v1/sticky', payload, {
       timeoutMs,
       signal,
       allowRetry: true,
@@ -1403,6 +1425,14 @@ export class SchedulerClient {
   async unrestNode(nodeKeyOrPayload, { timeoutMs = DEFAULT_TIMEOUTS.unrestNode, signal } = {}) {
     const body = typeof nodeKeyOrPayload === 'string' ? { node_key: nodeKeyOrPayload } : nodeKeyOrPayload
     return this.#requestWithReconnect('POST', '/internal/v1/admin/unrest', body, {
+      timeoutMs,
+      signal,
+      allowRetry: true,
+    })
+  }
+
+  async liveSnapshot({ timeoutMs = DEFAULT_TIMEOUTS.live, signal } = {}) {
+    return this.#requestWithReconnect('GET', '/internal/v1/live', null, {
       timeoutMs,
       signal,
       allowRetry: true,

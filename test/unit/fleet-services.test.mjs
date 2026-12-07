@@ -6,7 +6,7 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
-import { closeDatabase, openDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { AccountRuntimeRepo } from '../../src/lib/db/repos/account-runtime-repo.mjs'
 import { VmsRepo } from '../../src/lib/db/repos/vms-repo.mjs'
 import { UnitCircuit } from '../../src/lib/pool/unit-circuit.mjs'
@@ -505,6 +505,23 @@ test('reconcileFleet verifies requested tags against the cache before skipping o
     assert.equal(current.items[0].reason, 'up_to_date')
     assert.deepEqual(installs, [])
   }
+
+  const seenPullOpts = []
+  const pullOps = {
+    ...ops,
+    pullKernelRelease: async (_root, pullOpts) => {
+      seenPullOpts.push(pullOpts)
+      return { ok: true, release: {} }
+    },
+  }
+  await reconcileFleet(root, { components: ['crag'], pullCrag: true, ops: pullOps })
+  await reconcileFleet(root, { components: ['crag'], pullCrag: true, latest: true, ops: pullOps })
+  await reconcileFleet(root, { components: ['crag'], cragTag: oldRelease, pullCrag: true, latest: true, ops: pullOps })
+  assert.deepEqual(seenPullOpts, [
+    { kernel: 'crag', tag: '', latest: false },
+    { kernel: 'crag', tag: '', latest: true },
+    { kernel: 'crag', tag: oldRelease, latest: false },
+  ])
 })
 
 function runScript(scriptPath, args = [], env = {}) {
@@ -861,9 +878,10 @@ test('maintainFleet reconciles DB inventory drift and clears stale circuits and 
   fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
   fs.mkdirSync(dataDir, { recursive: true })
 
-  const db = openDatabase({ dataDir })
-  t.after(() => {
-    closeDatabase()
+  const testDb = await openTestDatabase({ global: true, prefix: 'vm_maintain_db_circuit' })
+  const { db } = testDb
+  t.after(async () => {
+    await testDb.close()
     fs.rmSync(root, { recursive: true, force: true })
   })
 
@@ -930,7 +948,7 @@ test('maintainFleet reconciles DB inventory drift and clears stale circuits and 
   assert.deepEqual(resetApiCalls, ['vm-10'])
   assert.ok(new VmsRepo(db).get('vm-10'))
   const rtAfter = rtRepo.get('acc-10')
-  assert.equal(rtAfter.model_states.__circuit.state, 'closed')
+  assert.equal(rtAfter.model_states.__circuit, undefined)
   assert.equal(rtAfter.cooldown_until, null)
   assert.equal(rtAfter.cooldown_reason, null)
 })
@@ -1406,4 +1424,68 @@ test('a helper that cannot start permits restart only if no earlier resize needs
   fs.writeFileSync(`${stateImg}.resize-pending`, 'earlier incomplete resize')
   assert.equal(resizeSlotStateExt4(opts).restartSafe, false)
   assert.equal(fs.statSync(stateImg).size, 1024)
+})
+
+test('maintainFleet skips container drift checks for host runtime VMs while keeping docker container_missing', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'maintain-host-runtime-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+
+  fs.writeFileSync(
+    path.join(root, 'vms', 'vm-host-01.json'),
+    JSON.stringify({
+      id: 'vm-host-01',
+      status: 'running',
+      kernel: 'codex-rust',
+      runtime: { type: 'host' },
+      proxy_cli_enabled: false,
+    }),
+  )
+  fs.writeFileSync(
+    path.join(root, 'vms', 'vm-docker-02.json'),
+    JSON.stringify({
+      id: 'vm-docker-02',
+      status: 'running',
+      kernel: 'ubuntu-24.04',
+      dataplane: 'wrap',
+      runtime: { type: 'docker' },
+      proxy_cli_enabled: false,
+    }),
+  )
+
+  const inspected = []
+  const ops = {
+    inspectContainerOutcome: (name) => {
+      inspected.push(name)
+      return { status: 'missing' }
+    },
+  }
+
+  const dry = await maintainFleet(root, {
+    dryRun: true,
+    components: ['config', 'disk', 'runtime'],
+    ops,
+  })
+  assert.equal(dry.ok, true)
+  assert.deepEqual(inspected, ['kin-docker-02'])
+
+  const dryById = new Map(dry.items.map((item) => [item.id, item]))
+  assert.equal(dryById.get('vm-host-01').runtime, 'host')
+  assert.equal(dryById.get('vm-host-01').outcome, 'healthy')
+  assert.deepEqual(dryById.get('vm-host-01').findings, [])
+  assert.deepEqual(dryById.get('vm-host-01').planned_actions, [])
+  assert.ok(dryById.get('vm-docker-02').findings.some((f) => f.code === 'container_missing'))
+  assert.ok(dryById.get('vm-docker-02').planned_actions.includes('sync_stopped_status'))
+
+  const applied = await maintainFleet(root, {
+    dryRun: false,
+    components: ['config', 'disk', 'runtime'],
+    ops,
+  })
+  assert.equal(applied.ok, true)
+
+  const hostAfter = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-host-01.json'), 'utf8'))
+  const dockerAfter = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-docker-02.json'), 'utf8'))
+  assert.equal(hostAfter.status, 'running')
+  assert.equal(dockerAfter.status, 'stopped')
 })

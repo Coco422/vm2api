@@ -3,7 +3,23 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { closeDatabase, createDatabase, openDatabase } from '../../src/lib/db/database.mjs'
+import { beforeEach, afterEach } from 'node:test'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
+let pgFixture
+let freshHandles = []
+beforeEach(async () => {
+  pgFixture = await openTestDatabase({ prefix: 'statistics_repo', global: true })
+})
+afterEach(async () => {
+  for (const fixture of freshHandles) await fixture.close()
+  freshHandles = []
+  await pgFixture?.close()
+  pgFixture = null
+})
+const closeDatabase = () => {}
+const createDatabase = () => pgFixture.db
+const openDatabase = () => pgFixture.db
+
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
 import { StatisticsRepo, resolveWindow } from '../../src/lib/db/repos/statistics-repo.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
@@ -19,9 +35,12 @@ function seedUsers(db) {
   `)
 }
 
-function freshDb() {
+async function freshDb() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-stats-'))
-  const db = createDatabase({ dbPath: path.join(dir, 'stats.db') })
+  const fresh = await openTestDatabase({ prefix: 'fresh_statistics_repo' })
+  freshHandles.push(fresh)
+  const db = fresh.db
+
   seedUsers(db)
   return db
 }
@@ -43,7 +62,7 @@ function seed(db, rows) {
   }
 }
 
-test('day buckets follow local midnights across a DST change', () => {
+test('day buckets follow local midnights across a DST change', async () => {
   const tz = 'America/New_York'
   const now = Date.parse('2026-03-09T15:00:00Z') // 11:00 EDT, the day after spring-forward
   const { buckets, resolution } = resolveWindow('7days', tz, now)
@@ -53,7 +72,7 @@ test('day buckets follow local midnights across a DST change', () => {
   assert.equal(new Date(buckets[5]).toISOString(), '2026-03-08T05:00:00.000Z')
   assert.equal(new Date(buckets[6]).toISOString(), '2026-03-09T04:00:00.000Z')
 
-  const db = freshDb()
+  const db = await freshDb()
   seed(db, [
     { created_at: '2026-03-09T03:30:00.000Z', total_cost: 1 }, // 23:30 EDT on Mar 8
     { created_at: '2026-03-09T04:30:00.000Z', total_cost: 2 }, // 00:30 EDT on Mar 9
@@ -67,8 +86,8 @@ test('day buckets follow local midnights across a DST change', () => {
   assert.equal(data.since, '2026-03-03T05:00:00.000Z')
 })
 
-test('hourly buckets start at local midnight in half-hour zones; bad tz falls back to UTC', () => {
-  const db = freshDb()
+test('hourly buckets start at local midnight in half-hour zones; bad tz falls back to UTC', async () => {
+  const db = await freshDb()
   const now = Date.parse('2026-05-01T00:00:00Z') // 05:30 in Kolkata
   seed(db, [
     { created_at: '2026-04-30T18:29:59.000Z', total_cost: 100 }, // previous local day
@@ -88,8 +107,8 @@ test('hourly buckets start at local midnight in half-hour zones; bad tz falls ba
   assert.equal(utc.since, '2026-05-01T00:00:00.000Z')
 })
 
-test('series keep the top 8 by cost, fold the rest into __others__, and name empty values', () => {
-  const db = freshDb()
+test('series keep the top 8 by cost, fold the rest into __others__, and name empty values', async () => {
+  const db = await freshDb()
   const now = Date.parse('2026-05-01T12:00:00Z')
   const at = '2026-05-01T10:00:00.000Z'
   const rows = []
@@ -114,8 +133,8 @@ test('series keep the top 8 by cost, fold the rest into __others__, and name emp
   assert.equal(data.totals.requests, 11)
 })
 
-test('deltas compare with the previous equal-length window', () => {
-  const db = freshDb()
+test('deltas compare with the previous equal-length window', async () => {
+  const db = await freshDb()
   const now = Date.parse('2026-05-08T12:00:00Z')
   // 7days window = [2026-05-02, now); previous = same span ending 2026-05-02.
   seed(db, [
@@ -131,8 +150,8 @@ test('deltas compare with the previous equal-length window', () => {
   assert.equal(empty.deltas.requests, null)
 })
 
-test('leaderboard sorts by official cost, names entities, and caps the limit', () => {
-  const db = freshDb()
+test('leaderboard sorts by official cost, names entities, and caps the limit', async () => {
+  const db = await freshDb()
   const now = Date.parse('2026-05-01T12:00:00Z')
   const at = '2026-05-01T09:00:00.000Z'
   seed(db, [
@@ -170,7 +189,7 @@ test('leaderboard sorts by official cost, names entities, and caps the limit', (
   assert.equal(repo.leaderboard({ range: 'today', scope: 'key', limit: 500, tz: 'UTC', now }).entries.length, 3)
 })
 
-test('cache hit rate uses disjoint input plus cache buckets for every route', () => {
+test('cache hit rate uses disjoint input plus cache buckets for every route', async () => {
   const now = Date.parse('2026-05-01T12:00:00Z')
   const at = '2026-05-01T09:00:00.000Z'
   const disjoint = { input_tokens: 10, cache_read_tokens: 80, cache_creation_tokens: 10 }
@@ -197,7 +216,7 @@ test('cache hit rate uses disjoint input plus cache buckets for every route', ()
     { name: 'missing input counts', row: { input_tokens: null, output_tokens: 50 }, rate: 0 },
   ]
   for (const { name, row, rate, display } of cases) {
-    const db = freshDb()
+    const db = await freshDb()
     try {
       seed(db, [{ created_at: at, user_id: 'u1', ...row }])
       const repo = new StatisticsRepo(db)
@@ -212,10 +231,10 @@ test('cache hit rate uses disjoint input plus cache buckets for every route', ()
   }
 })
 
-test('Codex 100k input / 80k cached / 2k out stores 20k input and totals 102k tokens', () => {
+test('Codex 100k input / 80k cached / 2k out stores 20k input and totals 102k tokens', async () => {
   const now = Date.parse('2026-05-01T12:00:00Z')
   const at = '2026-05-01T09:00:00.000Z'
-  const db = freshDb()
+  const db = await freshDb()
   try {
     seed(db, [
       {
@@ -238,11 +257,11 @@ test('Codex 100k input / 80k cached / 2k out stores 20k input and totals 102k to
   }
 })
 
-test('API OpenAI replies converted to non-streaming Anthropic retain disjoint historical cache counts', () => {
+test('API OpenAI replies converted to non-streaming Anthropic retain disjoint historical cache counts', async () => {
   const now = Date.parse('2026-05-01T12:00:00Z')
   const at = '2026-05-01T09:00:00.000Z'
   for (const cacheWrite of [0, 10]) {
-    const db = freshDb()
+    const db = await freshDb()
     try {
       const upstream = {
         model: 'gpt-5.4',
@@ -315,8 +334,8 @@ test('API OpenAI replies converted to non-streaming Anthropic retain disjoint hi
   }
 })
 
-test('mixed-provider cache rates weight each row by prompt tokens for every scope and owner', () => {
-  const db = freshDb()
+test('mixed-provider cache rates weight each row by prompt tokens for every scope and owner', async () => {
+  const db = await freshDb()
   try {
     const now = Date.parse('2026-05-01T12:00:00Z')
     const at = '2026-05-01T09:00:00.000Z'
@@ -550,5 +569,43 @@ test('tenant vm scope lists each owned slot and hides pool slots', async () => {
     assert.equal(chart.totals.cacheCreation5mTokens, 1)
   } finally {
     closeDatabase()
+  }
+})
+
+test('VM-dimension statistics and leaderboard hydrate vm_code, email, and tenant-owned Gemini slots', async () => {
+  const db = await freshDb()
+  try {
+    const now = Date.parse('2026-05-01T12:00:00Z')
+    const at = '2026-05-01T09:00:00.000Z'
+    const gemRaw = 'gemini-aabbccddeeff001122334455'
+    const gemSlot = `gemini:${gemRaw}`
+    db.exec(`
+      UPDATE vms SET owner_user_id = 'u1' WHERE id = 'vm-a';
+      INSERT INTO gemini_environment_owners (env_id, owner_user_id, created_at) VALUES ('${gemRaw}', 'u1', '${at}');
+      INSERT INTO slot_identities (slot_id, raw_id, provider, slot_seq, slot_code, email, display_name, active, created_at, updated_at) VALUES
+        ('vm-a', 'vm-a', 'anthropic', 1, 'vm-a-01', 'claude@example.com', 'Slot A', 1, '${at}', '${at}'),
+        ('${gemSlot}', '${gemRaw}', 'gemini', 1, 'g-01', 'gem@gmail.com', 'Gem 1', 1, '${at}', '${at}');
+    `)
+    seed(db, [
+      { created_at: at, user_id: 'u1', api_key_id: 'k1', vm_id: gemSlot, total_cost: 5, input_tokens: 50 },
+      { created_at: at, user_id: 'u1', api_key_id: 'k1', vm_id: 'vm-a', total_cost: 2, input_tokens: 20 },
+    ])
+    const repo = new StatisticsRepo(db)
+    const chart = repo.statistics({ range: 'today', dimension: 'vm', tz: 'UTC', now })
+    const gemSeries = chart.series.find((s) => s.id === gemSlot)
+    assert.equal(gemSeries.name, 'g-01')
+    assert.equal(gemSeries.vm_code, 'g-01')
+    assert.equal(gemSeries.email, 'gem@gmail.com')
+
+    const board = repo.leaderboard({ range: 'today', scope: 'vm', tz: 'UTC', now, owner_user_id: 'u1' })
+    assert.deepEqual(
+      board.entries.map((e) => ({ id: e.id, name: e.name, vm_code: e.vm_code, email: e.email })),
+      [
+        { id: gemSlot, name: 'g-01', vm_code: 'g-01', email: 'gem@gmail.com' },
+        { id: 'vm-a', name: 'vm-a-01', vm_code: 'vm-a-01', email: 'claude@example.com' },
+      ],
+    )
+  } finally {
+    db.close()
   }
 })

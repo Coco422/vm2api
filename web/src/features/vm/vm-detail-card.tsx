@@ -2,7 +2,6 @@ import { useRef } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type { UsageAccountRow } from '@/types/panel-usage'
-import { useNow } from '@/hooks/use-now'
 import type { Vm } from '@/types/panel-vm'
 import {
   BarChart3,
@@ -20,8 +19,16 @@ import {
   credTypeOf,
 } from '@/lib/cred-type'
 import { fmtExpiresAt, fmtNum, fmtUsd } from '@/lib/format'
+import { resolveSubscriptionExpiry } from '@/lib/subscription-expiry'
 import { cn } from '@/lib/utils'
-import { isCodexVm, slotNameLabel, slotRawEmail } from '@/lib/vm-kind'
+import {
+  isAutoSlotName,
+  isCodexVm,
+  slotCodeOf,
+  slotCustomName,
+  slotNameLabel,
+  slotRawEmail,
+} from '@/lib/vm-kind'
 import {
   accountStatus,
   claudeTier,
@@ -34,6 +41,7 @@ import {
   vmRequestingCount,
 } from '@/lib/vm-status'
 import { fmtHitPct, vmTodayStats, vmWeekOutcome } from '@/lib/vm-usage'
+import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -52,7 +60,9 @@ import { meQueryOptions } from '@/features/auth/queries'
 import { ProxyChip } from '@/features/proxies/proxy-chip'
 import { usersQueryOptions } from '@/features/users/queries'
 import { ActiveVmBadge } from '@/features/vm/active-vm-badge'
+import { AutoStopBadge } from '@/features/vm/auto-stop-badge'
 import { restrictionTitle } from '@/features/vm/clear-restriction'
+import { CredentialLifecycleStrip } from '@/features/vm/credential-lifecycle-panel'
 import { Field } from '@/features/vm/detail-section-primitives'
 import { NodeChip } from '@/features/vm/node-chip'
 import { OpenaiPlanBadge } from '@/features/vm/openai-plan-badge'
@@ -92,9 +102,11 @@ function Section({
 
 function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
   const actions = useVmActions()
+  const now = useNow(60_000)
   const me = useQuery(meQueryOptions())
   const admin = me.data?.role === 'admin'
   const perms = useVmPerms()
+  const subExpiry = resolveSubscriptionExpiry(vm, now)
   const users = useQuery({
     ...usersQueryOptions(),
     enabled: admin,
@@ -144,8 +156,19 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
         </div>
       </div>
       <p className='text-xs text-muted-foreground'>
-        {overload ? `${overload.reason} ${overload.timing}` : restrictionCopy(vm)}
+        {overload
+          ? `${overload.reason} ${overload.timing}`
+          : restrictionCopy(vm)}
       </p>
+      {vm.auto_stop?.state === 'pending' ||
+      vm.auto_stop?.state === 'completed' ? (
+        <AutoStopBadge
+          vmId={vm.id}
+          isGemini={Boolean(vm.gemini)}
+          autoStop={vm.auto_stop}
+          canCancel={Boolean(perms.power || perms.admin)}
+        />
+      ) : null}
 
       <section className='min-w-0 rounded-lg border px-3 py-2.5'>
         <VmUsagePanel vm={vm} accounts={accounts} />
@@ -222,6 +245,40 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
                 {fmtExpiresAt(vm.expires_at)}
               </span>
             </Field>
+            <Field label='订阅到期' compact>
+              <span className='flex flex-wrap items-center gap-1.5 text-xs'>
+                <span
+                  className={cn(
+                    subExpiry?.tone === 'bad' &&
+                      'text-[color:var(--status-bad)]',
+                    subExpiry?.tone === 'warn' &&
+                      'text-[color:var(--status-warn)]',
+                    subExpiry?.tone === 'caution' &&
+                      'text-[color:var(--status-caution)]',
+                    !subExpiry && 'text-muted-foreground'
+                  )}
+                  title={subExpiry?.title}
+                >
+                  {subExpiry ? subExpiry.detailText : '—'}
+                </span>
+                {subExpiry ? (
+                  <span className='rounded bg-muted px-1 py-0.5 text-[10px] text-muted-foreground'>
+                    {subExpiry.source === 'manual' ? '手工' : '凭证'}
+                  </span>
+                ) : null}
+                {admin && actions.openSubscriptionExpiry ? (
+                  <Button
+                    type='button'
+                    size='sm'
+                    variant='ghost'
+                    className='h-5 px-1.5 text-[11px] text-primary'
+                    onClick={() => actions.openSubscriptionExpiry?.(vm)}
+                  >
+                    {subExpiry ? '修改' : '设置'}
+                  </Button>
+                ) : null}
+              </span>
+            </Field>
             <Field label='令牌' compact>
               <span className='text-xs'>
                 Access {vm.has_token ? '已写入' : '-'} · Refresh{' '}
@@ -229,11 +286,25 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
               </span>
             </Field>
           </div>
+          <CredentialLifecycleStrip
+            lifecycle={vm.credential_lifecycle}
+            className='mt-2'
+          />
         </Section>
-        <Section title='槽位'>
+        <Section title='实例'>
           <div className='divide-y'>
+            {slotCodeOf(vm) ? (
+              <Field label='编号' compact>
+                <span className='font-mono text-xs'>{slotCodeOf(vm)}</span>
+              </Field>
+            ) : null}
             <Field label='名称' compact>
-              <span className='text-xs'>{slotNameLabel(vm)}</span>
+              <span className='text-xs'>
+                {slotCustomName(vm) ||
+                  (slotRawEmail(vm) && isAutoSlotName(vm.name)
+                    ? '—'
+                    : slotNameLabel(vm))}
+              </span>
             </Field>
             <Field label='ID' compact>
               <span className='font-mono text-xs'>{vm.id}</span>
@@ -263,7 +334,7 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
             variant='outline'
             onClick={() => actions.openTest(vm)}
           >
-            <Play /> 测试链接
+            <Play /> 连通性测试
           </Button>
         ) : null}
         <Button
@@ -274,7 +345,11 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
           <BarChart3 /> 查看统计
         </Button>
         {perms.recovery ? (
-          <Button size='sm' variant='outline' onClick={() => actions.openRecovery(vm)}>
+          <Button
+            size='sm'
+            variant='outline'
+            onClick={() => actions.openRecovery(vm)}
+          >
             诊断与恢复
           </Button>
         ) : null}
@@ -339,7 +414,7 @@ function CardBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
   )
 }
 
-/** 点击槽位弹出的详情卡：身份、状态、用量窗口、账号信息与常用操作。 */
+/** 点击实例弹出的详情卡：身份、状态、用量窗口、账号信息与常用操作。 */
 export function VmDetailCard({
   vm,
   accounts,
@@ -364,11 +439,11 @@ export function VmDetailCard({
       >
         <DialogHeader>
           <DialogTitle className='flex min-w-0 items-center gap-1.5 text-base'>
-            {vm ? <SlotIdentity vm={vm} compact /> : '槽位详情'}
+            {vm ? <SlotIdentity vm={vm} compact showSlotCode /> : '实例详情'}
             {vm ? <RuntimeChip vm={vm} /> : null}
             {vm ? <NodeChip nodeId={vm.node_id} /> : null}
           </DialogTitle>
-          <DialogDescription className='sr-only'>槽位详情</DialogDescription>
+          <DialogDescription className='sr-only'>实例详情</DialogDescription>
         </DialogHeader>
         <div className='-me-3 min-h-0 flex-1 overflow-y-auto pe-3'>
           <div className='space-y-2.5 pb-1'>

@@ -10,8 +10,11 @@ import {
   applyHold,
   applyScheduleOff,
   applyUnschedulable,
+  mapRestrictReasonCode,
+  mapUnavailableReasonCode,
   migrateScheduleRecord,
   pickScheduleFields,
+  projectTwoStateStatus,
   resolveSlotState,
   stateOfReason,
 } from '../../src/lib/pool/schedule-state.mjs'
@@ -68,6 +71,9 @@ test('risk-audit and request-level codes never change the slot state', () => {
     'pre_reset_started_at',
     'pre_reset_probed_at',
     'missing_reset_timing',
+    'license_invalid',
+    'crag_prompt_replace_empty_unsupported',
+    'principal_identity_drift',
   ]
   for (const code of stateless) assert.equal(stateOfReason(code)?.state, 'on', code)
 })
@@ -112,6 +118,12 @@ test('deterministic failures are 不可调度, self-healing ones are 受限', ()
   )
   assert.equal(stateOfReason('seats_full').soft, false)
   assert.equal(stateOfReason('sessions_full').scope, 'new_session')
+  assert.deepEqual(stateOfReason('daily_session_limit'), {
+    state: 'restricted',
+    scope: 'new_session',
+    soft: false,
+    text: '今日新会话上限',
+  })
 })
 
 test('mutators keep the legacy trio in step', () => {
@@ -268,6 +280,47 @@ test('resolveSlotState: unschedulable > off > restricted > on', () => {
   assert.equal(sessions.restriction_reason, 'sessions_full')
   assert.equal(resolveSlotState({ vm: { schedulable: true }, sessions: { active: 3, max: 0 } }).schedule_state, 'on')
 
+  const resetMs = now + 12 * 3600_000
+  const daily = resolveSlotState({
+    vm: { schedulable: true },
+    dailySessions: { blocked: true, used: 20, limit: 20, reset_at_ms: resetMs },
+    now,
+  })
+  assert.equal(daily.schedule_state, 'restricted')
+  assert.equal(daily.restriction_reason, 'daily_session_limit')
+  assert.equal(daily.restriction_text, '今日新会话上限')
+  assert.equal(daily.restriction_scope, 'new_session')
+  assert.equal(daily.restriction_soft, false)
+  assert.equal(daily.restriction_until, resetMs)
+
+  // Higher-precedence states outrank dailySessions; unlimited/unblocked stays on
+  assert.equal(
+    resolveSlotState({
+      vm: { schedulable: true },
+      dailySessions: { blocked: false, used: 5, limit: 0, reset_at_ms: resetMs },
+      now,
+    }).schedule_state,
+    'on',
+  )
+  assert.equal(
+    resolveSlotState({
+      vm: { schedulable: true },
+      availability: { key: 'quota', reason: 'quota_5h_header', until: now + 60_000 },
+      dailySessions: { blocked: true, used: 20, limit: 20, reset_at_ms: resetMs },
+      now,
+    }).restriction_reason,
+    'quota_5h_header',
+  )
+  assert.equal(
+    resolveSlotState({
+      vm: { schedulable: true },
+      sessions: { active: 3, max: 3 },
+      dailySessions: { blocked: true, used: 20, limit: 20, reset_at_ms: resetMs },
+      now,
+    }).restriction_reason,
+    'sessions_full',
+  )
+
   const held = { schedulable: true }
   applyHold(held, 'maintenance', { tag: 'kernel_update' })
   assert.equal(resolveSlotState({ vm: held, availability: { key: 'off' } }).restriction_text, '维护中')
@@ -396,4 +449,104 @@ test('a proxy hold left by a proxy the slot no longer uses says so (#1395)', () 
   const maint = held('px-old', 'px-new')
   maint.schedule_hold.reason = 'maintenance'
   assert.equal(textOf(maint), '维护中')
+})
+
+test('applyScheduleOff(false) and applyClearUnschedulable clear pending auto_stop', () => {
+  const vm1 = {
+    id: 'vm-as-1',
+    status: 'paused',
+    unschedulable: { reason: 'oauth_revoked', at: '2026-12-06T00:00:00.000Z' },
+    auto_stop: {
+      state: 'pending',
+      reason: 'oauth_revoked',
+      detected_at: '2026-12-06T00:00:00.000Z',
+      due_at: '2026-12-06T01:00:00.000Z',
+    },
+  }
+  applyClearUnschedulable(vm1, { by: 'credential_import' })
+  assert.equal(vm1.unschedulable, undefined)
+  assert.equal(vm1.auto_stop, undefined)
+
+  const vm2 = {
+    id: 'vm-as-2',
+    status: 'paused',
+    schedule_off: true,
+    unschedulable: { reason: 'organization_disabled', at: '2026-12-06T00:00:00.000Z' },
+    auto_stop: {
+      state: 'pending',
+      reason: 'organization_disabled',
+      detected_at: '2026-12-06T00:00:00.000Z',
+      due_at: '2026-12-06T01:00:00.000Z',
+    },
+  }
+  applyScheduleOff(vm2, false)
+  assert.equal(vm2.auto_stop, undefined)
+
+  // Completed auto_stop audit metadata is preserved when clearing unschedulable
+  const vm3 = {
+    id: 'vm-as-3',
+    status: 'stopped',
+    unschedulable: { reason: 'oauth_revoked', at: '2026-12-06T00:00:00.000Z' },
+    auto_stop: {
+      state: 'completed',
+      reason: 'oauth_revoked',
+      detected_at: '2026-12-06T00:00:00.000Z',
+      due_at: '2026-12-06T01:00:00.000Z',
+      stopped_at: '2026-12-06T01:00:05.000Z',
+    },
+  }
+  applyClearUnschedulable(vm3, { by: 'operator' })
+  assert.equal(vm3.auto_stop?.state, 'completed')
+})
+
+test('projectTwoStateStatus projects canonical 2-state availability + restricted overlay and transitional schedule_state', () => {
+  // 1. Unrestricted available slot
+  const clean = projectTwoStateStatus({ triad: { schedule_state: 'on' }, liveNode: null })
+  assert.deepEqual(clean, {
+    availability_state: 'available',
+    restricted: false,
+    restrict_reasons: [],
+    unavailable_reasons: [],
+    schedule_state: 'on',
+  })
+
+  // 2. Restricted available slot (local daily_session_limit + Rust quota_gate_reached) keeps transitional schedule_state='on'
+  const restricted = projectTwoStateStatus({
+    triad: {
+      schedule_state: 'restricted',
+      restriction_reason: 'daily_session_limit',
+      restriction_scope: 'new_session',
+    },
+    liveNode: {
+      availability_state: 'available',
+      restricted: true,
+      restrict_reasons: ['quota_gate_reached'],
+      unavailable_reasons: [],
+    },
+  })
+  assert.equal(restricted.availability_state, 'available')
+  assert.equal(restricted.restricted, true)
+  assert.equal(restricted.schedule_state, 'on')
+  assert.deepEqual(restricted.restrict_reasons.sort(), ['new_sessions_blocked', 'quota_gate_reached'])
+  assert.deepEqual(restricted.unavailable_reasons, [])
+
+  // 3. Operator off & deterministic unschedulable map to availability_state='unavailable'
+  const off = projectTwoStateStatus({ triad: { schedule_state: 'off' } })
+  assert.equal(off.availability_state, 'unavailable')
+  assert.equal(off.restricted, false)
+  assert.equal(off.schedule_state, 'off')
+  assert.deepEqual(off.unavailable_reasons, ['disabled'])
+
+  const revoked = projectTwoStateStatus({
+    triad: { schedule_state: 'unschedulable', unschedulable_reason: 'oauth_revoked' },
+  })
+  assert.equal(revoked.availability_state, 'unavailable')
+  assert.equal(revoked.restricted, false)
+  assert.equal(revoked.schedule_state, 'unschedulable')
+  assert.deepEqual(revoked.unavailable_reasons, ['auth_dead'])
+
+  assert.equal(mapRestrictReasonCode('rest_period'), 'active_hours_rest')
+  assert.equal(mapRestrictReasonCode('quota_5h_header'), 'quota_gate_reached')
+  assert.equal(mapUnavailableReasonCode('organization_disabled'), 'permanent_ban')
+  assert.equal(mapUnavailableReasonCode('proxy_required'), 'proxy_not_ready')
 })

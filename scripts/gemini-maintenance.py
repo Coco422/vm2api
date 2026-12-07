@@ -104,6 +104,8 @@ CRAG_MEMBERS = (
 CRAG_ASSETS = tuple(name for name in CRAG_MEMBERS if name != "agy")
 SYSTEMD_UNIT = "vm2api-gemini.service"
 OAUTH_ENV_FILE = "/etc/vm2api/gemini-oauth.env"
+UNIT_LIMIT_NOFILE = "65535:524288"
+POSTGRES_ENV_FILE = "/etc/vm2api/gemini-postgres.env"
 APPARMOR_SERVICE = "apparmor.service"
 APPARMOR_PROFILE_CONTENT = apparmor_profile_bytes()
 SANDBOX_ERROR_CODES = frozenset(
@@ -126,7 +128,30 @@ IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 GEMINI_PAYLOAD_TAG = re.compile(
     r"\Apayload-\d{4}\.\d{2}\.\d{2}-gemini-(\d+\.\d+\.\d+(?:-rc\.\d+)?)\Z"
 )
+BUNDLE_DIR_VERSION = re.compile(
+    r"\Abundle-v?(\d{1,9}\.\d{1,9}\.\d{1,9}(?:-rc\.\d{1,9})?)(?:\.[A-Za-z0-9_-]+)?\Z"
+)
 MAX_MEMBER = 512 * 1024 * 1024
+DEFAULT_MIN_AGY_VERSION = "1.5.20"
+
+
+def _load_min_agy_version(bundle_dir=None):
+    candidates = []
+    if bundle_dir is not None:
+        candidates.append(Path(bundle_dir) / "src/config/agy-acp-spec.json")
+    candidates.append(Path(__file__).resolve().parents[1] / "src/config/agy-acp-spec.json")
+    for spec_path in candidates:
+        try:
+            data = json.loads(spec_path.read_text(encoding="utf-8"))
+            val = data.get("min_agy_version") if isinstance(data, dict) else None
+            if isinstance(val, str) and SAFE_VERSION.fullmatch(val.strip()):
+                return val.strip()
+        except (OSError, ValueError):
+            continue
+    return DEFAULT_MIN_AGY_VERSION
+
+
+MIN_AGY_VERSION = _load_min_agy_version()
 
 
 def fail(code, status=503):
@@ -376,7 +401,7 @@ def durable_rename(source, target):
         fsync_dir(source.parent)
 
 
-def command(argv, timeout, code, *, capture=False, success=(0,)):
+def command(argv, timeout, code, *, capture=False, success=(0,), purchase_required_exit=None):
     # Only fixed commands against root-owned paths reach here. Kill a fetcher's
     # verifier too if the outer timeout expires. Nothing in child output is logged.
     try:
@@ -399,6 +424,8 @@ def command(argv, timeout, code, *, capture=False, success=(0,)):
                     pass
                 child.wait()
                 raise fail(code + "_timeout") from None
+            if purchase_required_exit is not None and result == purchase_required_exit:
+                raise Failure(403, "gemini_purchase_required")
             if result not in success:
                 raise fail(code)
             if capture:
@@ -619,6 +646,15 @@ def version_order(value):
     return int(major), int(minor), int(patch), rc is None, int(rc or 0)
 
 
+def _normalize_release_version(value):
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if cleaned.startswith("v"):
+        cleaned = cleaned[1:]
+    return cleaned if version_order(cleaned) is not None else None
+
+
 def read_verifier(path):
     result = parse_json(read_root(path, 1024))
     if (
@@ -718,39 +754,54 @@ class Maintenance:
     def read_bundle(self):
         descriptor = parse_json(read_root(self.descriptor, 256 * 1024))
         catalog = parse_json(read_root(self.bundle / "catalog.json", 8192))
-        if (
-            not isinstance(descriptor, dict)
-            or not isinstance(catalog, list)
-            or len(catalog) != 1
-            or not isinstance(catalog[0], dict)
-            or set(catalog[0]) != {"id", "version", "cli_version"}
-        ):
-            raise ValueError("invalid release catalog")
-        release = catalog[0]
-        if (
-            not isinstance(release["id"], str)
-            or not IDENTIFIER.fullmatch(release["id"])
-            or not all(
-                isinstance(release[key], str) and SAFE_VERSION.fullmatch(release[key])
-                for key in ("version", "cli_version")
-            )
-        ):
+        if not isinstance(descriptor, dict) or not isinstance(catalog, list):
             raise ValueError("invalid release catalog")
         default = descriptor.get("geminiDefaultLinuxAmd64")
-        if (
-            not isinstance(default, dict)
-            or default.get("tag") != release["id"]
-            or not release["id"].endswith("-gemini-" + release["version"])
-        ):
-            raise ValueError("catalog does not refer to bundled Gemini tag")
-        pins = default.get("assets")
-        if (
-            not isinstance(pins, dict)
-            or set(pins) not in (set(ASSETS), set(CRAG_ASSETS))
-            or not all(map(valid_pin, pins.values()))
-        ):
-            raise ValueError("invalid Gemini asset pins")
-        self.crag_bundle = set(pins) == set(CRAG_ASSETS)
+        release, pins = None, {}
+        if default is None:
+            if catalog:
+                raise ValueError("local-only Gemini bundle must have an empty release catalog")
+            pub_pin_block = descriptor.get("geminiPublicKeyPin")
+            pub_pin = (
+                pub_pin_block.get("crag-license-public.pem")
+                if isinstance(pub_pin_block, dict)
+                else None
+            )
+            if valid_pin(pub_pin):
+                pins = {"crag-license-public.pem": pub_pin}
+        else:
+            if (
+                len(catalog) != 1
+                or not isinstance(catalog[0], dict)
+                or set(catalog[0]) != {"id", "version", "cli_version"}
+            ):
+                raise ValueError("invalid release catalog")
+            release = catalog[0]
+            if (
+                not isinstance(release["id"], str)
+                or not IDENTIFIER.fullmatch(release["id"])
+                or not all(
+                    isinstance(release[key], str) and SAFE_VERSION.fullmatch(release[key])
+                    for key in ("version", "cli_version")
+                )
+            ):
+                raise ValueError("invalid release catalog")
+            if (
+                not isinstance(default, dict)
+                or default.get("tag") != release["id"]
+                or not release["id"].endswith("-gemini-" + release["version"])
+            ):
+                raise ValueError("catalog does not refer to bundled Gemini tag")
+            pins = default.get("assets")
+            if (
+                not isinstance(pins, dict)
+                or set(pins) not in (set(ASSETS), set(CRAG_ASSETS))
+                or not all(map(valid_pin, pins.values()))
+            ):
+                raise ValueError("invalid Gemini asset pins")
+        self.crag_bundle = set(pins) == set(CRAG_ASSETS) or (
+            default is None and "crag-license-public.pem" in pins
+        )
         files = descriptor.get("files")
         if not isinstance(files, list):
             raise ValueError("missing egress pin")
@@ -790,7 +841,11 @@ class Maintenance:
             os.close(fd)
 
     def resolve_release(self, release_id):
-        if release_id is None or release_id == self.release["id"]:
+        if release_id is None:
+            if self.release is None:
+                raise fail("local_payload_source_required", 409)
+            return {**self.release, "pinned": True}
+        if self.release is not None and release_id == self.release["id"]:
             return {**self.release, "pinned": True}
         if self.crag_bundle:
             match = GEMINI_PAYLOAD_TAG.fullmatch(release_id)
@@ -798,9 +853,11 @@ class Maintenance:
                 return {
                     "id": release_id,
                     "version": match.group(1),
-                    "cli_version": self.release["cli_version"],
+                    "cli_version": self.release["cli_version"] if self.release else "1.5.20",
                     "pinned": False,
                 }
+        if self.release is None:
+            raise fail("local_payload_source_required", 409)
         raise fail("unknown_release", 400)
 
     def start_job(self, action, release_id):
@@ -933,6 +990,17 @@ class Maintenance:
             "fail" if pending else "pass",
             "gemini_maintenance_incomplete" if pending else None,
         )
+        host_bundle_ver = self.bundle_version()
+        control_ver = self.control_plane_version()
+        if host_bundle_ver is not None and control_ver is not None:
+            bundle_outdated = version_order(host_bundle_ver) < version_order(
+                control_ver
+            )
+            check(
+                "host_bundle",
+                "warning" if bundle_outdated else "pass",
+                "gemini_host_bundle_outdated" if bundle_outdated else None,
+            )
         payload = self.payload_status(pending)
         assessment = {
             "installed": "pass",
@@ -961,6 +1029,16 @@ class Maintenance:
                 else ("warning", "gemini_maintenance_agy_patch_unverified")
             )
         check("agy_patch", agy_patch[0], agy_patch[1])
+        min_agy = _load_min_agy_version(self.bundle)
+        cli_ver = payload.get("cli_version")
+        if not exists(self.current):
+            check("agy_version", "warning", "gemini_payload_not_installed")
+        elif not cli_ver or version_order(cli_ver) is None:
+            check("agy_version", "warning", "gemini_maintenance_agy_version_unknown")
+        elif version_order(cli_ver) < version_order(min_agy):
+            check("agy_version", "warning", "gemini_maintenance_agy_below_min")
+        else:
+            check("agy_version", "pass", None)
         check(
             "pinned_egress",
             "pass" if egress_ok else "warning" if egress_ok is None else "fail",
@@ -1028,34 +1106,42 @@ class Maintenance:
             "install_dir": str(self.install),
             "service": {"installed": installed, "active": active},
             "payload": payload,
-            "releases": [
-                {
-                    **self.release,
-                    "compatible": compatible,
-                    "installed": payload["state"]
-                    in {"installed", "awaiting_redemption"}
-                    and self.current_digest() == self.pins["manifest.json"]["sha256"],
-                }
-            ],
+            "releases": (
+                [
+                    {
+                        **self.release,
+                        "compatible": compatible,
+                        "installed": payload["state"]
+                        in {"installed", "awaiting_redemption"}
+                        and self.current_digest() == self.pins["manifest.json"]["sha256"],
+                    }
+                ]
+                if self.release is not None
+                else []
+            ),
             "rollback": rollback,
             "checks": checks,
             "job": job,
             **({"supports_remote_releases": True} if self.crag_bundle else {}),
+            **({"host_bundle_version": host_bundle_ver} if host_bundle_ver else {}),
+            **({"control_plane_version": control_ver} if control_ver else {}),
         }
 
     def can_update(self, version, cli_version, target_version=None, target_cli_version=None):
+        effective_target = target_version or (self.release["version"] if self.release else None)
+        if effective_target is None:
+            return False
         installed = version_order(version)
-        target = version_order(target_version or self.release["version"])
+        target = version_order(effective_target)
+        if installed is None or target is None or installed > target:
+            return False
+        if self.crag_bundle:
+            # CRAGGemini dynamically binds to any installed official agy CLI version,
+            # so a host-upgraded agy (e.g. 1.5.20 > 1.5.9) must never block craggemini updates.
+            return True
         cli = version_order(cli_version)
         target_cli = version_order(target_cli_version or self.release["cli_version"])
-        return (
-            installed is not None
-            and target is not None
-            and installed <= target
-            and cli is not None
-            and target_cli is not None
-            and cli <= target_cli
-        )
+        return cli is not None and target_cli is not None and cli <= target_cli
 
     def current_digest(self):
         try:
@@ -1064,6 +1150,43 @@ class Maintenance:
             ).hexdigest()
         except (OSError, ValueError):
             return None
+
+    def bundle_version(self):
+        try:
+            raw = read_optional(self.bundle / "VERSION", 128)
+            if raw is not None:
+                parsed = _normalize_release_version(raw.decode("utf-8"))
+                if parsed is not None:
+                    return parsed
+        except (OSError, ValueError, UnicodeDecodeError):
+            pass
+        match = BUNDLE_DIR_VERSION.fullmatch(self.bundle.name)
+        return _normalize_release_version(match[1]) if match else None
+
+    def control_plane_version(self):
+        dir_fd = -1
+        fd = -1
+        try:
+            dir_fd = os.open(
+                self.install, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            )
+            fd = os.open(
+                "VERSION", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd
+            )
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 128:
+                return None
+            raw = os.read(fd, 129)
+            if not 0 < len(raw) <= 128:
+                return None
+            return _normalize_release_version(raw.decode("utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            return None
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            if dir_fd >= 0:
+                os.close(dir_fd)
 
     def unit_bytes(self):
         return read_optional(self.unit, 65536)
@@ -1421,12 +1544,13 @@ class Maintenance:
             return static
         return ("warning", "gemini_maintenance_sandbox_unverified")
 
-    def attach_unit_oauth_env_file(self, data):
+    @staticmethod
+    def _attach_unit_env_file(data, env_file):
         try:
             text = data.decode("utf-8")
         except UnicodeDecodeError:
             raise fail("unsupported_service_config") from None
-        directive = f"EnvironmentFile=-{OAUTH_ENV_FILE}"
+        directive = f"EnvironmentFile=-{env_file}"
         lines = text.splitlines()
         section = ""
         has_service = False
@@ -1442,7 +1566,7 @@ class Maintenance:
                 continue
             if section == "[Service]" and trimmed.startswith("EnvironmentFile="):
                 target = trimmed.split("=", 1)[1].strip().lstrip("-")
-                if target == OAUTH_ENV_FILE:
+                if target == env_file:
                     has_env_file = True
         if not has_service or has_env_file:
             return data
@@ -1460,6 +1584,50 @@ class Maintenance:
             if section == "[Service]" and not inserted and trimmed == "[Service]":
                 out.append(directive)
                 inserted = True
+        if section == "[Service]" and not inserted:
+            out.append(directive)
+        suffix = "\n" if text.endswith("\n") else ""
+        return ("\n".join(out) + suffix).encode("utf-8")
+
+    def attach_unit_oauth_env_file(self, data):
+        updated = self._attach_unit_env_file(data, OAUTH_ENV_FILE)
+        return self._attach_unit_env_file(updated, POSTGRES_ENV_FILE)
+
+    def attach_unit_limit_nofile(self, data):
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise fail("unsupported_service_config") from None
+        directive = f"LimitNOFILE={UNIT_LIMIT_NOFILE}"
+        lines = text.splitlines()
+        section = ""
+        has_service = False
+        has_limit_nofile = False
+        for raw_line in lines:
+            trimmed = raw_line.strip()
+            if not trimmed or trimmed.startswith(("#", ";")):
+                continue
+            if trimmed.startswith("[") and trimmed.endswith("]"):
+                section = trimmed
+                if section == "[Service]":
+                    has_service = True
+                continue
+            # systemd ignores whitespace around "=", so `LimitNOFILE = 4096` is an admin value too.
+            if section == "[Service]" and trimmed.split("=", 1)[0].strip() == "LimitNOFILE":
+                has_limit_nofile = True
+        if not has_service or has_limit_nofile:
+            return data
+        out = []
+        section = ""
+        inserted = False
+        for raw_line in lines:
+            trimmed = raw_line.strip()
+            if trimmed.startswith("[") and trimmed.endswith("]"):
+                if section == "[Service]" and not inserted:
+                    out.append(directive)
+                    inserted = True
+                section = trimmed
+            out.append(raw_line)
         if section == "[Service]" and not inserted:
             out.append(directive)
         suffix = "\n" if text.endswith("\n") else ""
@@ -1488,6 +1656,7 @@ class Maintenance:
             self.runtime / "bin/kin-egress"
         ):
             updated = self.attach_unit_oauth_env_file(before)
+            updated = self.attach_unit_limit_nofile(updated)
             return self.attach_unit_apparmor(updated) if want_apparmor else updated
         options["--egress"] = str(self.runtime / "bin/kin-egress")
         if default is not None:
@@ -1528,6 +1697,7 @@ class Maintenance:
             rb"(?m)^[ \t]*ExecStart=[^\r\n]*", line.encode(), before, count=1
         )
         updated = self.attach_unit_oauth_env_file(updated)
+        updated = self.attach_unit_limit_nofile(updated)
         return self.attach_unit_apparmor(updated) if want_apparmor else updated
 
     def is_crag_manifest(self, raw):
@@ -1638,6 +1808,45 @@ class Maintenance:
             raise fail("payload_invalid")
         return match[1].decode("ascii")
 
+    def detect_installed_cli_version(self, payload):
+        agy_path = payload / "agy"
+        try:
+            info = require_root(agy_path, stat.S_ISREG)
+        except (Failure, OSError, ValueError):
+            return None
+        stat_key = (
+            info.st_dev,
+            info.st_ino,
+            info.st_size,
+            info.st_ctime_ns,
+            info.st_mtime_ns,
+        )
+        cache = getattr(self, "_cli_version_cache", None)
+        if cache is not None and cache[0] == stat_key:
+            return cache[1]
+        detected = None
+        if os.access(agy_path, os.X_OK):
+            try:
+                with agy_path.open("rb") as fh:
+                    is_elf = fh.read(4) == b"\x7fELF"
+                if is_elf:
+                    res = subprocess.run(
+                        [str(agy_path), "--version"],
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                        env={"PATH": "/usr/bin:/bin", "AGY_CLI_DISABLE_AUTO_UPDATE": "true"},
+                    )
+                    if res.returncode == 0:
+                        lines = (res.stdout or "").strip().splitlines()
+                        cand = lines[0].strip() if lines else ""
+                        if SAFE_VERSION.fullmatch(cand):
+                            detected = cand
+            except (OSError, subprocess.SubprocessError):
+                detected = None
+        self._cli_version_cache = (stat_key, detected)
+        return detected
+
     def verify_existing(self, payload, unit, runtime=None):
         runtime = runtime or self.runtime
         fingerprint, raw, digest, key, verifier = self.verification_key(
@@ -1672,18 +1881,24 @@ class Maintenance:
                 member["name"]: (member["size"], member["sha256"])
                 for member in manifest["files"]
             }
-        cli = (
-            self.release["cli_version"]
-            if digest == self.pins["manifest.json"]["sha256"]
-            else None
-        )
+        cli = self.detect_installed_cli_version(payload)
+        if (
+            cli is None
+            and self.release is not None
+            and digest == self.pins["manifest.json"]["sha256"]
+        ):
+            cli = self.release["cli_version"]
         # The schema-1 manifest has no CLI version field. For custom packages,
         # report a version only when the verified manifest uses the known pinned CLI.
         if cli is None:
             declared = manifest.get("cli_version")
             if isinstance(declared, str) and SAFE_VERSION.fullmatch(declared):
                 cli = declared
-            elif self.known_cli_digests and members["agy"][1] in self.known_cli_digests:
+            elif (
+                self.release is not None
+                and self.known_cli_digests
+                and members.get("agy", (None, None))[1] in self.known_cli_digests
+            ):
                 cli = self.release["cli_version"]
         result = {
             "version": version,
@@ -1740,8 +1955,8 @@ class Maintenance:
             return value if isinstance(value, str) and SAFE_VERSION.fullmatch(value) else None
 
         version = field("software_version")
-        cli = field("cli_version")
-        if version is not None and cli is None and self.known_cli_digests:
+        cli = self.detect_installed_cli_version(payload) or field("cli_version")
+        if version is not None and cli is None and self.release is not None and self.known_cli_digests:
             # A schema-1 or crag manifest carries no CLI version field. Order against
             # the pinned CLI only when the payload records the agy this release pins,
             # read from the same manifest map the verified crag path uses for members.
@@ -1927,7 +2142,20 @@ class Maintenance:
         except (OSError, ValueError):
             return False
 
+    def subscription_directory(self):
+        unit = self.unit_bytes()
+        if unit is not None:
+            configured = self.unit_args(unit).get("--crag-host-dir")
+            if configured:
+                return canonical(configured).parent
+        data = self.install / "data"
+        if not data.is_dir() and (self.install / "src/data").is_dir():
+            data = self.install / "src/data"
+        return data / "crag-gemini-subscription"
+
     def stage_pinned(self):
+        if self.release is None:
+            raise fail("local_payload_source_required", 409)
         if sys.platform != "linux" or platform.machine() not in {"x86_64", "amd64"}:
             raise fail("unsupported_host")
         self.phase("fetching")
@@ -1947,6 +2175,8 @@ class Maintenance:
             str(self.descriptor),
             "--dest",
             str(source),
+            "--subscription-dir",
+            str(self.subscription_directory()),
         ]
         existing_agy = self.current / "agy"
         try:
@@ -1954,7 +2184,7 @@ class Maintenance:
             argv.extend(["--reuse-agy", str(existing_agy)])
         except (OSError, ValueError):
             pass
-        command(argv, 600, "fetch_failed")
+        command(argv, 600, "fetch_failed", purchase_required_exit=3)
         self.phase("verifying")
         expected_assets = CRAG_ASSETS if self.crag_bundle else ASSETS
         if not all(hash_pin(source / name, self.pins[name]) for name in expected_assets):
@@ -2036,6 +2266,8 @@ class Maintenance:
             str(source),
             "--tag",
             target["id"],
+            "--subscription-dir",
+            str(self.subscription_directory()),
         ]
         existing_agy = self.current / "agy"
         try:
@@ -2043,7 +2275,7 @@ class Maintenance:
             argv.extend(["--reuse-agy", str(existing_agy)])
         except (OSError, ValueError):
             pass
-        command(argv, 600, "fetch_failed")
+        command(argv, 600, "fetch_failed", purchase_required_exit=3)
         self.phase("verifying")
         pubkey_pin = self.pins["crag-license-public.pem"]
         if not hash_pin(source / "crag-license-public.pem", pubkey_pin):
@@ -2184,13 +2416,49 @@ class Maintenance:
         if not all(shutil.which(tool, path=SYSTEM_ENV["PATH"]) for tool in tools):
             raise fail("dependencies_missing")
 
+    def check_service_dropins(self, service_info):
+        raw_dropins = (service_info or {}).get("DropInPaths") or ""
+        for raw_path in raw_dropins.split():
+            try:
+                canonical(raw_path)
+                path = self._host_path(raw_path)
+                info = require_root(path, stat.S_ISREG)
+                raw = (
+                    b""
+                    if (info is not None and info.st_size == 0)
+                    else read_root(path, 65536)
+                )
+                text = raw.decode("utf-8")
+            except (OSError, ValueError, UnicodeDecodeError):
+                raise fail("unsupported_service_config") from None
+            section = ""
+            continuing = False
+            for raw_line in text.splitlines():
+                trimmed = raw_line.strip()
+                if not trimmed or trimmed.startswith(("#", ";")):
+                    continue
+                if continuing:
+                    continuing = raw_line.rstrip().endswith("\\")
+                    continue
+                if trimmed.startswith("[") and trimmed.endswith("]"):
+                    section = trimmed
+                    continue
+                if "=" not in trimmed:
+                    continue
+                key, value = (part.strip() for part in trimmed.split("=", 1))
+                continuing = raw_line.rstrip().endswith("\\")
+                if key in {"ExecStart", "RootDirectory", "RootImage"}:
+                    raise fail("unsupported_service_config")
+                if key == "AppArmorProfile" and (
+                    section != "[Service]" or value != APPARMOR_PROFILE_NAME
+                ):
+                    raise fail("unsupported_service_config")
+
     def operate(self, action, release_id, service_info):
-        if service_info.get("DropInPaths") or (
-            service_info.get("FragmentPath") or str(self.unit)
-        ) != str(self.unit):
-            # Do not restart or reinterpret a manually overridden unit using a
-            # different trust or payload policy. An operator must reconcile it.
+        if (service_info.get("FragmentPath") or str(self.unit)) != str(self.unit):
+            # Do not restart or reinterpret a unit loaded from another path.
             raise fail("unsupported_service_config")
+        self.check_service_dropins(service_info)
         if action in {"install", "repair", "recover"}:
             self.prepare_dependencies()
         before = self.unit_bytes()
@@ -2222,7 +2490,10 @@ class Maintenance:
             new_activation = activated
             preserve_runtime = (
                 current is not None
-                and current["digest"] != self.pins["manifest.json"]["sha256"]
+                and (
+                    self.release is None
+                    or current["digest"] != self.pins["manifest.json"]["sha256"]
+                )
             )
             verifier_root = current["verifier_root"] if current is not None else None
             agy_needs_patch = (
@@ -2291,8 +2562,6 @@ class Maintenance:
                 preserve_runtime = False
                 verifier_root = self.bundle
             elif current is None:
-                target = self.resolve_release(release_id)
-                pinned_digest = self.pins["manifest.json"]["sha256"]
                 source = options.get("--payload-source")
                 materialized = False
                 if source and (self.runtime / "defaults") not in Path(source).parents:
@@ -2321,6 +2590,8 @@ class Maintenance:
                         verifier_root = candidate["verifier_root"]
                     materialized = True
                 if not materialized:
+                    target = self.resolve_release(release_id)
+                    pinned_digest = self.pins["manifest.json"]["sha256"]
                     configured_key = (
                         Path(options["--public-key"]) if before is not None else None
                     )

@@ -4,8 +4,14 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { LogsPane } from './logs-pane'
 import { OpenaiPane } from './openai-pane'
+import { PoolLivePanel } from './pool-live-panel'
 import { ProtocolPane } from './protocol-pane'
+import { PlatformAccountList } from './quota-controls'
 import { QuotaTierPane } from './quota-tier-pane'
+import {
+  DAILY_SESSION_LIMIT_MAX,
+  formatDailySessionGateSummary,
+} from './quota-values'
 import { RedactionPane } from './redaction-pane'
 import {
   DEFAULT_CODEX_USER_AGENT as DEFAULT_USER_AGENT,
@@ -17,9 +23,11 @@ import {
   codexCatalogVersionError,
   computePendingCards,
   computeSettingsBlockedReason,
+  dailySessionGateError,
   dirtySettingsTabLabels,
   effectiveSeatCap,
   exhaustionGuardOrderError,
+  normalizeDailySessionGate,
   settingsSaveToast,
   validateLoggingDraft,
   validateRedactionDraft,
@@ -88,6 +96,8 @@ describe('P1-01 & P2-01: routing draft normalization, preservation, and cross-ta
       server.compatibility.cache_breakpoints
     )
     expect(compat.count_tokens).toBe(true)
+    expect(compat.preserve_pruned_tool_results).toBe(false)
+    expect(compat.tool_result_prune_cache_mib).toBe(32)
   })
 
   it('does not call inheritProtocolOnSlots from SettingsPage source', () => {
@@ -119,7 +129,9 @@ describe('P1-01 & P2-01: routing draft normalization, preservation, and cross-ta
       },
     })
     expect(kernelSkipped.level).toBe('warning')
-    expect(kernelSkipped.message).toContain('2 个槽 kernel 配置跳过或同步失败')
+    expect(kernelSkipped.message).toContain(
+      '2 个实例 kernel 配置跳过或同步失败'
+    )
     expect(kernelSkipped.message).not.toContain('kernel 配置已一致')
 
     const kernelConsistent = settingsSaveToast({
@@ -152,6 +164,59 @@ describe('P1-01 & P2-01: routing draft normalization, preservation, and cross-ta
     }
     expect(dirtySettingsTabLabels(dirtyDraft, server)).toEqual(['粘性'])
   })
+
+  it('sends only changed top-level routing sections so notify saves do not trigger kernel or Gemini sync', () => {
+    const server = {
+      notify: {
+        enabled: false,
+        quota_scope: 'claude',
+      },
+      compatibility: {
+        persona_preset: 'official_full',
+        cache_ttl: '1h',
+      },
+      inference: {
+        session_slots: 6,
+        session_idle_ttl_seconds: 900,
+      },
+      gemini: {
+        pool: { accounts_per_daemon: 2 },
+      },
+      oauth: {
+        captcha_solver: {
+          base_url: 'https://solver.example',
+          client_key: '',
+          client_key_set: true,
+        },
+      },
+      redaction_runtime: { enabled: false, ready: true },
+    }
+    const draft = {
+      ...server,
+      notify: {
+        ...server.notify,
+        quota_scope: 'all',
+      },
+    }
+    const { body, changedSections } = buildRoutingSavePayload(draft, server)
+    expect([...changedSections]).toEqual(['notify'])
+    expect(body).toEqual({
+      notify: {
+        enabled: false,
+        quota_scope: 'all',
+      },
+    })
+    expect(body).not.toHaveProperty('compatibility')
+    expect(body).not.toHaveProperty('inference')
+    expect(body).not.toHaveProperty('gemini')
+    expect(body).not.toHaveProperty('oauth')
+    expect(
+      settingsSaveToast({
+        changedSections,
+        saved: { kernel_persona: null, gemini_sync: null },
+      })
+    ).toEqual({ level: 'success', message: '已保存' })
+  })
 })
 
 describe('P1-02: StickyPane copy distinguishes routing affinity from seat occupancy', () => {
@@ -162,9 +227,9 @@ describe('P1-02: StickyPane copy distinguishes routing affinity from seat occupa
         onChange={() => {}}
       />
     )
-    expect(html).toContain('单轮结束即归还并发池席位')
-    expect(html).toContain('仅记忆 session → VM 路由亲和，不占并发池席位')
-    expect(html).toContain('协议 → 槽空闲超时')
+    expect(html).toContain('单轮结束即释放并发位')
+    expect(html).toContain('仅记忆 session → 实例路由亲和，不占并发位')
+    expect(html).toContain('协议 → 实例空闲超时')
     expect(html).not.toContain('session 占着的槽位跟这个绑定一起留')
     expect(html).not.toContain('也是请求结束后 session 继续占槽的时间')
   })
@@ -173,6 +238,16 @@ describe('P1-02: StickyPane copy distinguishes routing affinity from seat occupa
 describe('P1-03, P2-04 & P2-05: PoolPane defaults, seatCap, no dead pool keys, router Links', () => {
   it('matches routing.json failover defaults and PoolScheduler familyLimitsOf seatCap', () => {
     expect(FAILOVER_DEFAULTS.max_account_switches).toBe(3)
+    const shipped = JSON.parse(
+      readFileSync(
+        new URL('../../../../src/config/routing.json', import.meta.url),
+        'utf8'
+      )
+    )
+    expect(FAILOVER_DEFAULTS.max_accounts_per_request).toBe(3)
+    expect(FAILOVER_DEFAULTS.max_accounts_per_request).toBe(
+      shipped.failover.max_accounts_per_request
+    )
     expect(FAILOVER_DEFAULTS.max_same_account_retries).toBe(3)
     expect(
       effectiveSeatCap(
@@ -199,21 +274,46 @@ describe('P1-03, P2-04 & P2-05: PoolPane defaults, seatCap, no dead pool keys, r
       new URL('./pool-pane.tsx', import.meta.url),
       'utf8'
     )
-    // Keys nobody reads since the M3 Rust-scheduler cutover.
+    // Keys nobody reads since the M3 Rust-scheduler cutover & Batch B2 retirement.
     for (const dead of [
       'seat_grace_ms',
       'seat_budget_reserve_pct',
       'sticky_wait_timeout_ms',
       'kernel_lease_queue_grace_ms',
       'heartbeat_stale_ms',
+      'circuit_failure_threshold',
+      'circuit_open_ms',
     ]) {
       expect(source).not.toContain(dead)
     }
     expect(source).not.toContain('旧席位宽限')
+    expect(source).not.toContain('故障保护')
     expect(source).not.toContain("href='/console/#/vm'")
     expect(source).not.toContain("href='/console/#/settings/sticky'")
     expect(source).toContain("to='/vm'")
     expect(source).toContain("to='/settings/$tab'")
+  })
+
+  it('clamps PoolPane failover switches to max_accounts_per_request - 1 and documents Web SSOT cap', () => {
+    const source = readFileSync(
+      new URL('./pool-pane.tsx', import.meta.url),
+      'utf8'
+    )
+    const typesSource = readFileSync(
+      new URL('../../types/panel-routing.ts', import.meta.url),
+      'utf8'
+    )
+    expect(source).toContain(
+      'const draftMaxSwitchesCap = Math.max(0, draftAccountCap - 1)'
+    )
+    expect(source).toContain('max={draftMaxSwitchesCap}')
+    expect(source).not.toContain(
+      "id='failover-switches'\n                  label='切号上限'\n                  desc='严格限制切号次数，同时受上方账号总数限制。上游拒答拦截直接返回，不切号。'"
+    )
+    expect(source).toContain('Web 权威总上限')
+    expect(source).toContain('上游 400 与拒答拦截直接返回，不切号')
+    expect(typesSource).toContain('export type RoutingFailoverConfig')
+    expect(typesSource).toContain('max_accounts_per_request?: number')
   })
 })
 
@@ -300,6 +400,98 @@ describe('P2-08: OpenaiPane catalog version validation and empty-on-blur fallbac
   })
 })
 
+describe('Setup Token captcha solver routing draft', () => {
+  it('redacts status fields, preserves or replaces keys, clears explicitly, and blocks invalid pairs', () => {
+    const server = {
+      oauth: {
+        captcha_solver: {
+          base_url: 'https://solver.example',
+          client_key: '',
+          client_key_set: true,
+        },
+      },
+    }
+    const retained = {
+      oauth: {
+        captcha_solver: {
+          base_url: 'https://new-solver.example',
+          client_key: '',
+          client_key_set: true,
+        },
+      },
+    }
+    const retainedChanged = changedRoutingSections(server, retained)
+    const retainedSave = buildRoutingSavePayload(retained, server)
+    expect(retainedChanged.has('oauth')).toBe(true)
+    expect(dirtySettingsTabLabels(retained, server)).toEqual(['协议'])
+    expect(retainedSave.body.oauth).toEqual({
+      captcha_solver: {
+        base_url: 'https://new-solver.example',
+        client_key: '',
+      },
+    })
+    expect(
+      computeSettingsBlockedReason(retained, retainedChanged)
+    ).toBeUndefined()
+    const unrelatedSave = buildRoutingSavePayload(
+      { sticky: { session_ttl_seconds: 120 } },
+      { ...server, sticky: { session_ttl_seconds: 60 } }
+    )
+    expect(unrelatedSave.body).not.toHaveProperty('oauth')
+
+    const replaced = structuredClone(retained)
+    replaced.oauth.captcha_solver.client_key = 'replacement-secret'
+    expect(buildRoutingSavePayload(replaced, server).body.oauth).toEqual({
+      captcha_solver: {
+        base_url: 'https://new-solver.example',
+        client_key: 'replacement-secret',
+      },
+    })
+
+    const cleared = {
+      oauth: {
+        captcha_solver: {
+          base_url: '',
+          client_key: '',
+          client_key_set: false,
+          clear_client_key: true,
+        },
+      },
+    }
+    expect(buildRoutingSavePayload(cleared, server).body.oauth).toEqual({
+      captcha_solver: { base_url: '', client_key: '', clear_client_key: true },
+    })
+    expect(
+      computeSettingsBlockedReason(
+        cleared,
+        changedRoutingSections(server, cleared)
+      )
+    ).toBeUndefined()
+
+    for (const captcha_solver of [
+      {
+        base_url: 'https://solver.example',
+        client_key: '',
+        client_key_set: false,
+      },
+      { base_url: 'not-a-url', client_key: 'secret', client_key_set: false },
+      {
+        base_url: 'https://user:pass@solver.example',
+        client_key: 'secret',
+        client_key_set: false,
+      },
+    ]) {
+      const draft = { oauth: { captcha_solver } }
+      expect(
+        computeSettingsBlockedReason(
+          draft,
+          changedRoutingSections(server, draft)
+        )
+      ).toBeTruthy()
+    }
+  })
+})
+
 describe('P2-09: ProtocolPane calibrated engine scope and model catalog window copy', () => {
   it('distinguishes cli-node/cli-hop from full CRAG v2 and references model catalog default window', () => {
     const html = renderToStaticMarkup(
@@ -307,15 +499,26 @@ describe('P2-09: ProtocolPane calibrated engine scope and model catalog window c
         <ProtocolPane
           compat={{}}
           inference={{}}
+          oauth={{
+            captcha_solver: {
+              base_url: 'https://solver.example',
+              client_key: '',
+              client_key_set: true,
+            },
+          }}
+          onOauthChange={() => {}}
           onCompatChange={() => {}}
           onInferenceChange={() => {}}
         />
       </QueryClientProvider>
     )
     expect(html).toContain('完整 CRAG v2')
-    expect(html).toContain('完整 CRAG v2 槽不按此项回收空闲会话')
+    expect(html).toContain('完整 CRAG v2 实例不按此项回收空闲会话')
     expect(html).toContain('模型目录（model catalog）')
     expect(html).toContain('4.6 / 4.7 / 5.x / Fable / Mythos')
+    expect(html).toContain('Setup Token hCaptcha')
+    expect(html).toContain('https://solver.example')
+    expect(html).toContain('已保存，留空不改')
   })
 })
 
@@ -432,7 +635,7 @@ describe('P2-13: LogsPane MiB labeling and retention/size validation', () => {
 })
 
 describe('P3-02: per-card pending badges reflect only the edited card slice', () => {
-  it('marks only the single edited card pending across all 13 cards', () => {
+  it('marks only the single edited card pending across all 14 cards', () => {
     const server = {
       sticky: {
         enabled: true,
@@ -477,8 +680,14 @@ describe('P3-02: per-card pending badges reflect only the edited card slice', ()
     expect(pending).toEqual({
       sticky: { binding: false, ttl: true, outbound: false },
       pool: { strategy: false, seats: false, queue: false },
-      quota: { gates: false, concurrency: false, rpm: false },
+      quota: {
+        gates: false,
+        concurrency: false,
+        rpm: false,
+        dailySessions: false,
+      },
       openai: {
+        strategy: false,
         gates: false,
         concurrency: false,
         rpm: false,
@@ -496,13 +705,555 @@ describe('P3-02: per-card pending badges reflect only the edited card slice', ()
     expect(computePendingCards(openaiDraft, server)).toEqual({
       sticky: { binding: false, ttl: false, outbound: false },
       pool: { strategy: false, seats: false, queue: false },
-      quota: { gates: false, concurrency: false, rpm: false },
+      quota: {
+        gates: false,
+        concurrency: false,
+        rpm: false,
+        dailySessions: false,
+      },
       openai: {
+        strategy: false,
         gates: false,
         concurrency: false,
         rpm: false,
         sessions: true,
       },
     })
+
+    // Editing only quota.daily_session_gate must ONLY flip quota.dailySessions (not quota.gates)
+    const dailySessionDraft = {
+      ...server,
+      quota: {
+        ...server.quota,
+        daily_session_gate: {
+          enabled: true,
+          reset_timezone: 'Asia/Shanghai',
+          tier_limits: {
+            default: 0,
+            pro: 20,
+            max_5x: 50,
+            max_20x: 100,
+            team: 0,
+            enterprise: 0,
+          },
+        },
+      },
+    }
+    expect(computePendingCards(dailySessionDraft, server)).toEqual({
+      sticky: { binding: false, ttl: false, outbound: false },
+      pool: { strategy: false, seats: false, queue: false },
+      quota: {
+        gates: false,
+        concurrency: false,
+        rpm: false,
+        dailySessions: true,
+      },
+      openai: {
+        strategy: false,
+        gates: false,
+        concurrency: false,
+        rpm: false,
+        sessions: false,
+      },
+    })
+
+    // Editing only quota.block_on_5h must ONLY flip quota.gates (not quota.dailySessions)
+    const gatesOnlyDraft = {
+      ...server,
+      quota: { ...server.quota, block_on_5h: false },
+    }
+    expect(computePendingCards(gatesOnlyDraft, server).quota).toEqual({
+      gates: true,
+      concurrency: false,
+      rpm: false,
+      dailySessions: false,
+    })
+  })
+})
+
+describe('Anthropic daily session creation gate (Settings -> Quota)', () => {
+  it('normalizes defaults, canonicalizes IANA timezone, and clamps tier limits', () => {
+    expect(normalizeDailySessionGate(undefined)).toEqual({
+      enabled: false,
+      reset_timezone: 'UTC',
+      tier_limits: {
+        default: 0,
+        pro: 0,
+        max_5x: 0,
+        max_20x: 0,
+        team: 0,
+        enterprise: 0,
+      },
+    })
+    expect(
+      normalizeDailySessionGate({
+        enabled: true,
+        reset_timezone: 'asia/shanghai',
+        tier_limits: {
+          pro: 25,
+          max_5x: -10,
+          max_20x: DAILY_SESSION_LIMIT_MAX + 500,
+        },
+      })
+    ).toEqual({
+      enabled: true,
+      reset_timezone: 'Asia/Shanghai',
+      tier_limits: {
+        default: 0,
+        pro: 25,
+        max_5x: 0,
+        max_20x: DAILY_SESSION_LIMIT_MAX,
+        team: 0,
+        enterprise: 0,
+      },
+    })
+    expect(
+      normalizeDailySessionGate({ reset_timezone: 'Invalid/Zone' })
+        .reset_timezone
+    ).toBe('UTC')
+  })
+
+  it('validates every daily_session_gate rule individually', () => {
+    expect(dailySessionGateError({})).toBeNull()
+    expect(dailySessionGateError({ daily_session_gate: undefined })).toBeNull()
+    expect(dailySessionGateError({ daily_session_gate: null })).toContain(
+      '必须是对象'
+    )
+    expect(dailySessionGateError({ daily_session_gate: [] })).toContain(
+      '必须是对象'
+    )
+    expect(
+      dailySessionGateError({ daily_session_gate: { extra_key: 1 } })
+    ).toContain('未知字段')
+    expect(
+      dailySessionGateError({ daily_session_gate: { enabled: 'yes' } })
+    ).toContain('布尔值')
+    expect(
+      dailySessionGateError({ daily_session_gate: { reset_timezone: '' } })
+    ).toContain('IANA')
+    expect(
+      dailySessionGateError({
+        daily_session_gate: { reset_timezone: '+08:00' },
+      })
+    ).toContain('IANA')
+    expect(
+      dailySessionGateError({
+        daily_session_gate: { reset_timezone: 'Mars/Olympus' },
+      })
+    ).toContain('IANA')
+    expect(
+      dailySessionGateError({ daily_session_gate: { tier_limits: null } })
+    ).toContain('分档上限必须是对象')
+    expect(
+      dailySessionGateError({ daily_session_gate: { tier_limits: [] } })
+    ).toContain('分档上限必须是对象')
+    expect(
+      dailySessionGateError({
+        daily_session_gate: { tier_limits: { max: 50 } },
+      })
+    ).toContain('未知账号等级')
+    expect(
+      dailySessionGateError({
+        daily_session_gate: { tier_limits: { pro: -1 } },
+      })
+    ).toContain('Pro')
+    expect(
+      dailySessionGateError({
+        daily_session_gate: { tier_limits: { max_5x: 1.5 } },
+      })
+    ).toContain('Max 5x')
+    expect(
+      dailySessionGateError({
+        daily_session_gate: { tier_limits: { max_20x: '50' } },
+      })
+    ).toContain('Max 20x')
+    expect(
+      dailySessionGateError({
+        daily_session_gate: {
+          tier_limits: { enterprise: DAILY_SESSION_LIMIT_MAX + 1 },
+        },
+      })
+    ).toContain('Enterprise')
+    expect(
+      dailySessionGateError({
+        daily_session_gate: {
+          enabled: true,
+          reset_timezone: 'Asia/Shanghai',
+          tier_limits: {
+            default: 0,
+            pro: 20,
+            max_5x: 50,
+            max_20x: 100,
+            team: 30,
+            enterprise: 200,
+          },
+        },
+      })
+    ).toBeNull()
+  })
+
+  it('blocks saving invalid daily_session_gate and canonicalizes valid save payloads', () => {
+    const blocked = computeSettingsBlockedReason(
+      { quota: { daily_session_gate: { reset_timezone: 'Mars/Olympus' } } },
+      new Set(['quota'])
+    )
+    expect(blocked).toContain('IANA')
+
+    const server = {
+      quota: {
+        block_on_5h: true,
+        daily_session_gate: {
+          enabled: false,
+          reset_timezone: 'UTC',
+          tier_limits: {
+            default: 0,
+            pro: 0,
+            max_5x: 0,
+            max_20x: 0,
+            team: 0,
+            enterprise: 0,
+          },
+        },
+      },
+    }
+    const draft = {
+      quota: {
+        ...server.quota,
+        daily_session_gate: {
+          enabled: true,
+          reset_timezone: 'asia/shanghai',
+          tier_limits: { pro: 20, max_5x: 50 },
+        },
+      },
+    }
+    const { body, changedSections } = buildRoutingSavePayload(draft, server)
+    expect(changedSections.has('quota')).toBe(true)
+    expect((body.quota as Record<string, unknown>).block_on_5h).toBe(true)
+    expect((body.quota as Record<string, unknown>).daily_session_gate).toEqual({
+      enabled: true,
+      reset_timezone: 'Asia/Shanghai',
+      tier_limits: {
+        default: 0,
+        pro: 20,
+        max_5x: 50,
+        max_20x: 0,
+        team: 0,
+        enterprise: 0,
+      },
+    })
+  })
+
+  it('formats summaries and renders the 4th QuotaSummary card and PlatformAccountList daily usage', () => {
+    expect(formatDailySessionGateSummary(undefined)).toBe('已关闭')
+    expect(
+      formatDailySessionGateSummary({ enabled: true, reset_timezone: 'UTC' })
+    ).toBe('已开启 · 全部不限 · UTC')
+    expect(
+      formatDailySessionGateSummary({
+        enabled: true,
+        reset_timezone: 'Asia/Shanghai',
+        tier_limits: { pro: 20, max_5x: 50, max_20x: 100 },
+      })
+    ).toBe('Pro 20 · Max 5x 50 · Max 20x 100 · Asia/Shanghai')
+
+    const htmlOff = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <QuotaTierPane
+          tiers={{}}
+          quota={{}}
+          failover={{}}
+          pendingCards={{
+            gates: false,
+            concurrency: false,
+            rpm: false,
+            dailySessions: true,
+          }}
+          onChange={() => {}}
+          onQuotaChange={() => {}}
+          onFailoverChange={() => {}}
+        />
+      </QueryClientProvider>
+    )
+    expect(htmlOff).toContain('每日新会话闸门')
+    expect(htmlOff).toContain('已关闭')
+    expect(htmlOff).toContain('待保存')
+
+    const htmlOn = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <QuotaTierPane
+          tiers={{}}
+          quota={{
+            daily_session_gate: {
+              enabled: true,
+              reset_timezone: 'Asia/Shanghai',
+              tier_limits: { pro: 20, max_5x: 50, max_20x: 100 },
+            },
+          }}
+          failover={{}}
+          onChange={() => {}}
+          onQuotaChange={() => {}}
+          onFailoverChange={() => {}}
+        />
+      </QueryClientProvider>
+    )
+    expect(htmlOn).toContain('Pro 20 · Max 5x 50 · Max 20x 100 · Asia/Shanghai')
+
+    const listHtml = renderToStaticMarkup(
+      <PlatformAccountList
+        platform='claude'
+        loading={false}
+        error={null}
+        items={[
+          {
+            id: 'vm-01',
+            name: 'Claude 1',
+            quota_override: { daily_session_limit: 0 },
+            daily_sessions: {
+              enabled: true,
+              active: false,
+              used: 12,
+              pending: 0,
+              limit: 0,
+              remaining: null,
+              blocked: false,
+              day_key: '2026-12-01',
+              timezone: 'UTC',
+              reset_at: '2026-12-02T00:00:00.000Z',
+              reset_at_ms: Date.parse('2026-12-02T00:00:00.000Z'),
+              tier_key: 'pro',
+              source: 'override',
+            },
+          },
+          {
+            id: 'vm-02',
+            name: 'Claude 2',
+            quota_override: { daily_session_limit: null },
+            daily_sessions: {
+              enabled: true,
+              active: true,
+              used: 50,
+              pending: 0,
+              limit: 50,
+              remaining: 0,
+              blocked: true,
+              day_key: '2026-12-01',
+              timezone: 'UTC',
+              reset_at: '2026-12-02T00:00:00.000Z',
+              reset_at_ms: Date.parse('2026-12-02T00:00:00.000Z'),
+              tier_key: 'max_5x',
+              source: 'tier',
+            },
+          },
+        ]}
+      />
+    )
+    expect(listHtml).toContain('来源：当前实例覆盖')
+    expect(listHtml).toContain('来源：跟随全局')
+    expect(listHtml).toContain('今日新会话：12/不限')
+    expect(listHtml).toContain('今日新会话：50/50')
+  })
+
+  it('tracks inference.mode_b_builder_profile and mode_b_max_builders in pool.seats pending state, tab labels, and save payload', () => {
+    const server = {
+      inference: {
+        session_slots: 20,
+        prewarm_enabled: false,
+        mode_b_builder_profile: 'auto',
+        mode_b_max_builders: null,
+      },
+      pool: {
+        strategy: 'balanced',
+        reset_priority: true,
+        queue_max: 50,
+        fallback_wait_timeout_ms: 30000,
+      },
+    }
+    const draftProfile = {
+      ...server,
+      inference: {
+        ...server.inference,
+        mode_b_builder_profile: 'performance',
+      },
+    }
+    expect(computePendingCards(draftProfile, server).pool.seats).toBe(true)
+    expect(dirtySettingsTabLabels(draftProfile, server)).toContain('账号池')
+    const { body: profileBody } = buildRoutingSavePayload(draftProfile, server)
+    expect(
+      (profileBody.inference as Record<string, unknown>).mode_b_builder_profile
+    ).toBe('performance')
+    expect(
+      (profileBody.inference as Record<string, unknown>).mode_b_max_builders
+    ).toBe(null)
+
+    const draftMax = {
+      ...server,
+      inference: {
+        ...server.inference,
+        mode_b_max_builders: 3,
+      },
+    }
+    expect(computePendingCards(draftMax, server).pool.seats).toBe(true)
+    expect(dirtySettingsTabLabels(draftMax, server)).toContain('账号池')
+    const { body: maxBody } = buildRoutingSavePayload(draftMax, server)
+    expect(
+      (maxBody.inference as Record<string, unknown>).mode_b_builder_profile
+    ).toBe('auto')
+    expect(
+      (maxBody.inference as Record<string, unknown>).mode_b_max_builders
+    ).toBe(3)
+  })
+})
+
+describe('3-pool scheduling strategies (balanced | fill | cache_first) & live main_pools', () => {
+  it('preserves cache_first across anthropic/openai/google, normalizes legacy round_robin, and clears codex strategy to null on inherit', () => {
+    const server = {
+      pool: { strategy: 'balanced', reset_priority: true },
+      codex: {
+        enabled: true,
+        pool: { strategy: 'fill' },
+        quota: {
+          limit_5h: 1,
+          limit_7d: 1,
+          max_concurrency: 2,
+          max_rpm: 0,
+          max_sessions: 0,
+        },
+      },
+      gemini: { pool: { strategy: 'round_robin' } },
+    }
+    const draft = {
+      pool: { strategy: 'cache_first', reset_priority: true },
+      codex: {
+        ...server.codex,
+        pool: { strategy: 'cache_first' },
+      },
+      gemini: { pool: { strategy: 'round_robin' } },
+    }
+    const pending = computePendingCards(draft, server)
+    expect(pending.pool.strategy).toBe(true)
+    expect(pending.openai.strategy).toBe(true)
+
+    const { body } = buildRoutingSavePayload(draft, server)
+    expect((body.pool as Record<string, unknown>).strategy).toBe('cache_first')
+    expect(
+      ((body.codex as Record<string, unknown>).pool as Record<string, unknown>)
+        .strategy
+    ).toBe('cache_first')
+
+    // Clearing OpenAI strategy back to inherit emits explicit null so backend shallow-merge clears it
+    const resetDraft = {
+      ...server,
+      codex: { ...server.codex, pool: { strategy: null } },
+      gemini: { pool: { strategy: 'cache_first' } },
+    }
+    expect(computePendingCards(resetDraft, server).openai.strategy).toBe(true)
+    const { body: resetBody } = buildRoutingSavePayload(resetDraft, server)
+    expect(
+      (
+        (resetBody.codex as Record<string, unknown>).pool as Record<
+          string,
+          unknown
+        >
+      ).strategy
+    ).toBeNull()
+    expect(
+      (
+        (resetBody.gemini as Record<string, unknown>).pool as Record<
+          string,
+          unknown
+        >
+      ).strategy
+    ).toBe('cache_first')
+
+    // Legacy round_robin in gemini draft normalizes to balanced on save
+    const legacyGeminiSave = buildRoutingSavePayload(
+      { ...server, gemini: { pool: { strategy: 'round_robin' } } },
+      { ...server, gemini: { pool: { strategy: 'fill' } } }
+    )
+    expect(
+      (
+        (legacyGeminiSave.body.gemini as Record<string, unknown>)
+          .pool as Record<string, unknown>
+      ).strategy
+    ).toBe('balanced')
+
+    const openaiHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <OpenaiPane
+          websocket={{}}
+          codex={{ enabled: true, pool: { strategy: 'cache_first' } }}
+          onWebsocketChange={() => {}}
+          onCodexChange={() => {}}
+        />
+      </QueryClientProvider>
+    )
+    expect(openaiHtml).toContain('OpenAI 主池调度策略')
+    expect(openaiHtml).toContain('跟随全局')
+    expect(openaiHtml).toContain('缓存优先')
+  })
+
+  it('wires strategy and main_pools 3-pool 2-state summary into PoolLivePanel', () => {
+    const qc = new QueryClient()
+    qc.setQueryData(['panel', 'vms'], {
+      items: [
+        {
+          id: 'vm-1',
+          name: 'A-1',
+          main_pool: 'anthropic',
+          availability_state: 'available',
+          restricted: true,
+          restrict_reasons: ['seats_full'],
+          seats_used: 4,
+          seats_max: 4,
+        },
+      ],
+      pool_queue: { global_queue_depth: 1, queue_max: 50 },
+      main_pools: {
+        anthropic: {
+          main_pool: 'anthropic',
+          pool_id: '__virtual_claude__',
+          strategy: 'cache_first',
+          available_count: 5,
+          unrestricted_count: 4,
+          restricted_count: 1,
+          unavailable_count: 2,
+          queue_depth: 3,
+          queue_max: 50,
+        },
+        openai: {
+          main_pool: 'openai',
+          pool_id: '__virtual_codex__',
+          strategy: 'fill',
+          available_count: 3,
+          unrestricted_count: 3,
+          restricted_count: 0,
+          unavailable_count: 1,
+          queue_depth: 0,
+          queue_max: 50,
+        },
+        google: {
+          main_pool: 'google',
+          pool_id: '__virtual_gemini__',
+          strategy: 'balanced',
+          available_count: 2,
+          unrestricted_count: 1,
+          restricted_count: 1,
+          unavailable_count: 0,
+          queue_depth: 0,
+          queue_max: 50,
+        },
+      },
+    })
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <PoolLivePanel strategy='cache_first' queueMax={50} />
+      </QueryClientProvider>
+    )
+    expect(html).toContain('策略：缓存优先')
+    expect(html).toContain('三主池实时汇总')
+    expect(html).toContain('可用 5（含受限 1）')
+    expect(html).toContain('不可用 2')
+    expect(html).toContain('可用 3')
+    expect(html).toContain('可用 2（含受限 1）')
   })
 })

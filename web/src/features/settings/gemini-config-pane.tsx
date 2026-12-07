@@ -1,7 +1,10 @@
+import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
+import type { PoolStrategy } from '@/types/panel-routing'
 import {
   Cpu,
+  Fingerprint,
   Gauge,
   Layers,
   RefreshCw,
@@ -18,12 +21,24 @@ import { GEMINI_MAINTENANCE_SECTION_ID } from '@/lib/gemini-recovery'
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { SettingRow } from '@/components/setting-row'
+import type { GeminiInventory } from '@/features/import/gemini-environments'
 import {
+  GEMINI_INVENTORY_KEY,
+  GEMINI_ROOT,
+} from '@/features/import/gemini-operations'
+import {
+  GEMINI_CONFIG_KEY,
+  geminiConfigQueryOptions,
   geminiDaemonStatusQueryOptions,
+  patchGeminiConfig,
+  type GeminiConfig,
   type GeminiDaemonStatus,
 } from './queries'
+import { normalizePoolStrategy } from './routing-draft'
 import {
   ChipGroup,
   PaneSection,
@@ -32,10 +47,11 @@ import {
 } from './scheduler-controls'
 
 type Block = Record<string, unknown>
-type Strategy = 'balanced' | 'fill' | 'round_robin'
-type GeminiPerformanceTier = 'low' | 'medium' | 'high'
+type Strategy = PoolStrategy
+type GeminiProtocolMode = 'native' | 'convert' | 'reject'
+export type GeminiPerformanceTier = 'low' | 'medium' | 'high'
 
-const GEMINI_PERFORMANCE_TIERS: readonly {
+export const GEMINI_PERFORMANCE_TIERS: readonly {
   id: GeminiPerformanceTier
   title: string
   desc: string
@@ -55,7 +71,7 @@ const GEMINI_PERFORMANCE_TIERS: readonly {
     id: 'medium',
     title: '中',
     desc: '性能与内存均衡，适合绝大多数并发与流式场景。',
-    shm: { require_shm: true, request_mb: 4, response_mb: 16 },
+    shm: { require_shm: true, request_mb: 16, response_mb: 16 },
   },
   {
     id: 'high',
@@ -65,17 +81,74 @@ const GEMINI_PERFORMANCE_TIERS: readonly {
   },
 ]
 
-function resolveGeminiPerformanceTier(
-  requestMb: number,
-  responseMb: number
-): GeminiPerformanceTier {
-  const totalMb = requestMb + responseMb
-  if (totalMb <= 14) return 'low'
-  if (totalMb >= 40) return 'high'
-  return 'medium'
+export function resolveGeminiPerformanceTier(shm: {
+  require_shm?: boolean
+  request_mb: number
+  response_mb: number
+}): GeminiPerformanceTier | null {
+  if (shm.require_shm === false) return null
+  const matched = GEMINI_PERFORMANCE_TIERS.find(
+    (tier) =>
+      tier.shm.request_mb === shm.request_mb &&
+      tier.shm.response_mb === shm.response_mb
+  )
+  return matched?.id ?? null
 }
 
-const GEMINI_DEFAULTS = {
+export function resolveGeminiProtocolPatch(
+  existing: Block,
+  defaultMode: 'native' | 'convert',
+  enabled: boolean
+): Block {
+  const rawMode = existing.mode
+  const mode: GeminiProtocolMode =
+    rawMode === 'native' || rawMode === 'convert'
+      ? rawMode
+      : rawMode === 'reject' && !enabled
+        ? 'reject'
+        : defaultMode
+  return {
+    ...existing,
+    mode,
+    enabled,
+  }
+}
+
+export function normalizeUsageProbeIntervalSecs(
+  raw: number | string,
+  fallback = GEMINI_DEFAULTS.pool.usage_probe_interval_secs
+): number {
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return fallback
+  const rounded = Math.round(n)
+  if (rounded <= 0) return 0
+  return Math.min(3600, Math.max(15, rounded))
+}
+
+export function normalizeUsageProbeAccountIds(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of raw) {
+    const id = typeof item === 'string' ? item.trim() : ''
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    out.push(id)
+  }
+  return out
+}
+
+export function toggleUsageProbeAccountId(
+  current: readonly string[],
+  accountId: string
+): string[] {
+  const id = accountId.trim()
+  if (!id) return [...current]
+  const list = normalizeUsageProbeAccountIds(current)
+  return list.includes(id) ? list.filter((item) => item !== id) : [...list, id]
+}
+
+export const GEMINI_DEFAULTS = {
   pool: {
     strategy: 'balanced' as Strategy,
     accounts_per_daemon: 50,
@@ -83,30 +156,33 @@ const GEMINI_DEFAULTS = {
     max_concurrency_per_account: 20,
     max_sessions_per_account: 20,
     min_warm_slots: 1,
-    session_idle_ttl_secs: 600,
+    session_idle_ttl_secs: 1800,
     max_queue: 32,
     queue_timeout_ms: 10_000,
-    timeout_ms: 120_000,
+    timeout_ms: 300_000,
     first_byte_timeout_ms: 90_000,
-    idle_timeout_ms: 15_000,
-    circuit_failure_threshold: 3,
+    idle_timeout_ms: 180_000,
+    circuit_failure_threshold: 0,
     circuit_open_ms: 30_000,
     eligibility_probe_interval_secs: 180,
     account_check_interval_secs: 300,
+    usage_probe_interval_secs: 60,
+    usage_probe_concurrency: 2,
+    usage_probe_timeout_ms: 20_000,
+    usage_probe_account_ids: [] as string[],
   },
   sticky: {
     enabled: true,
-    ttl_seconds: 3600,
+    ttl_seconds: 1800,
   },
   failover: {
     max_account_switches: 3,
     quota_cooldown_ms: 60_000,
-    account_cooldown_ms: 300_000,
     unschedulable_on_502: false,
   },
   shm: {
     require_shm: true,
-    request_mb: 4,
+    request_mb: 16,
     response_mb: 16,
   },
 }
@@ -119,17 +195,17 @@ const STRATEGIES: {
   {
     id: 'balanced',
     title: '平衡',
-    desc: '优先分配给占用率最低的 Gemini 账号与 agy 槽位，摊平并发与配额消耗。',
+    desc: '同优先级内按权重平衡分摊并发与配额消耗，兼顾稳定性与缓存命中；旧 round_robin 配置自动归入平衡。',
   },
   {
     id: 'fill',
     title: '填充',
-    desc: '优先填满已预热、活跃度最高且未满的账号，减少空闲账号唤醒。',
+    desc: '同优先级内优先按高权重填满已预热账号，减少空闲账号唤醒与冷切换。',
   },
   {
-    id: 'round_robin',
-    title: '轮询',
-    desc: '按顺序轮转选择可用账号，适合均匀压测或分散短时突发流量。',
+    id: 'cache_first',
+    title: '缓存优先',
+    desc: '同优先级内优先复用本机与会话缓存命中的账号，最大化 Prompt Cache 命中率；未命中或受限时按权重分配。',
   },
 ]
 
@@ -148,25 +224,25 @@ const PROTOCOL_ITEMS: {
   {
     key: 'anthropic.messages',
     label: 'Anthropic Messages (/v1/messages)',
-    desc: '将 Gemini 模型名请求经 Anthropic 协议转换接入 CRAGGemini。',
+    desc: '将 Anthropic Messages 协议中的 Gemini 模型请求转换并调度至 Google / Antigravity 账号池。',
     mode: 'convert',
   },
   {
     key: 'openai.chat',
     label: 'OpenAI Chat (/v1/chat/completions)',
-    desc: '兼容 OpenAI Chat Completions 客户端路由至 Gemini 账号池。',
+    desc: '兼容 OpenAI Chat Completions 客户端，将请求转换并调度至 Google / Antigravity 账号池。',
     mode: 'convert',
   },
   {
     key: 'openai.responses',
     label: 'OpenAI Responses (/v1/responses)',
-    desc: '兼容 OpenAI Responses API 客户端路由至 Gemini 账号池。',
+    desc: '兼容 OpenAI Responses API 客户端，将请求转换并调度至 Google / Antigravity 账号池。',
     mode: 'convert',
   },
   {
     key: 'google.gemini.session',
     label: 'Gemini 会话 (/v1/gemini/sessions)',
-    desc: '独立会话化入口，支持多轮上下文粘性绑定。',
+    desc: '独立会话入口，支持多轮上下文粘性绑定与自动续接。',
     mode: 'native',
   },
 ]
@@ -212,7 +288,7 @@ function DaemonLivePanel({
     <PaneSection
       icon={Cpu}
       title='CRAGGemini 守护进程与运行状态'
-      desc='实时查看单进程分片接管的多账号状态、agy 槽位水位与通道吞吐。'
+      desc='实时查看单进程分片托管的多账号运行状态、并发槽位水位与通道吞吐。'
       aside={
         <div className='flex items-center gap-1.5'>
           <Badge variant={available ? 'default' : 'secondary'}>
@@ -283,7 +359,7 @@ function DaemonLivePanel({
             </div>
             <div className='rounded-md border bg-muted/25 px-3 py-2'>
               <div className='text-[11px] text-muted-foreground'>
-                agy 槽位 (活跃/空闲)
+                并发槽位 (活跃/空闲)
               </div>
               <div className='mt-0.5 text-sm font-semibold tabular-nums'>
                 {status?.total_active_slots ?? '—'} /{' '}
@@ -401,6 +477,13 @@ export function GeminiConfigPane({
 }) {
   const qc = useQueryClient()
   const daemonQuery = useQuery(geminiDaemonStatusQueryOptions())
+  const configQuery = useQuery(geminiConfigQueryOptions())
+  const inventoryQuery = useQuery({
+    queryKey: GEMINI_INVENTORY_KEY,
+    queryFn: ({ signal }) =>
+      api<GeminiInventory>(`${GEMINI_ROOT}/environments`, { signal }),
+    retry: false,
+  })
   const daemonAction = useMutation({
     mutationFn: (payload: Record<string, unknown>) =>
       api('/api/panel/gemini/daemon-action', {
@@ -415,6 +498,42 @@ export function GeminiConfigPane({
     },
     onError: (err: Error) => toast.error(err.message || '操作失败'),
   })
+  const telemetryMutation = useMutation({
+    mutationFn: (telemetry_enabled: boolean) =>
+      patchGeminiConfig(telemetry_enabled),
+    onSuccess: async (data, telemetry_enabled) => {
+      const nextEnabled =
+        typeof data?.telemetry_enabled === 'boolean'
+          ? data.telemetry_enabled
+          : telemetry_enabled
+      qc.setQueryData<GeminiConfig>(GEMINI_CONFIG_KEY, (prev) => ({
+        default_platform: 'windows',
+        fallback_geos: ['New York', 'Los Angeles', 'Oregon'],
+        ...prev,
+        ...data,
+        telemetry_enabled: nextEnabled,
+      }))
+      toast.success(
+        nextEnabled ? '已开启全局 Clearcut 遥测' : '已关闭全局 Clearcut 遥测'
+      )
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: GEMINI_CONFIG_KEY }),
+        qc.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY }),
+      ])
+    },
+    onError: (err: Error) =>
+      toast.error(err.message || '更新全局 Clearcut 遥测配置失败'),
+  })
+
+  const globalTelemetryEnabled = configQuery.data?.telemetry_enabled ?? true
+  const defaultPlatform =
+    configQuery.data?.default_platform?.toLowerCase() === 'windows' ||
+    !configQuery.data?.default_platform
+      ? 'Windows'
+      : configQuery.data.default_platform
+  const fallbackGeos = configQuery.data?.fallback_geos?.length
+    ? configQuery.data.fallback_geos
+    : ['New York', 'Los Angeles', 'Oregon']
 
   const root = asBlock(value)
   const routeOn = root.enabled !== false
@@ -424,10 +543,7 @@ export function GeminiConfigPane({
   const failover = asBlock(root.failover)
   const shm = asBlock(root.shm)
 
-  const strategy: Strategy =
-    pool.strategy === 'fill' || pool.strategy === 'round_robin'
-      ? pool.strategy
-      : 'balanced'
+  const strategy: Strategy = normalizePoolStrategy(pool.strategy)
   const accountsPerDaemon = numOf(
     pool,
     'accounts_per_daemon',
@@ -457,6 +573,33 @@ export function GeminiConfigPane({
     pool,
     'account_check_interval_secs',
     GEMINI_DEFAULTS.pool.account_check_interval_secs
+  )
+  const usageProbeInterval = normalizeUsageProbeIntervalSecs(
+    numOf(
+      pool,
+      'usage_probe_interval_secs',
+      GEMINI_DEFAULTS.pool.usage_probe_interval_secs
+    )
+  )
+  const usageProbeAccountIds = normalizeUsageProbeAccountIds(
+    pool.usage_probe_account_ids
+  )
+  const [usageIntervalDraft, setUsageIntervalDraft] = useState(() =>
+    String(usageProbeInterval)
+  )
+  useEffect(() => {
+    setUsageIntervalDraft(String(usageProbeInterval))
+  }, [usageProbeInterval])
+  const oauthAccounts = (
+    Array.isArray(inventoryQuery.data?.environments)
+      ? inventoryQuery.data.environments
+      : []
+  ).filter(
+    (env) => env.auth_method === 'oauth' && env.auth_state === 'authorized'
+  )
+  const oauthAccountIdSet = new Set(oauthAccounts.map((env) => env.id))
+  const orphanSelectedAccountIds = usageProbeAccountIds.filter(
+    (id) => !oauthAccountIdSet.has(id)
   )
   const idleTtlSecs = numOf(
     pool,
@@ -506,15 +649,15 @@ export function GeminiConfigPane({
     'quota_cooldown_ms',
     GEMINI_DEFAULTS.failover.quota_cooldown_ms
   )
-  const accountCooldownMs = numOf(
-    failover,
-    'account_cooldown_ms',
-    GEMINI_DEFAULTS.failover.account_cooldown_ms
-  )
   const unschedulableOn502 = failover.unschedulable_on_502 === true
+  const shmRequire = shm.require_shm !== false
   const shmReqMb = numOf(shm, 'request_mb', GEMINI_DEFAULTS.shm.request_mb)
   const shmRespMb = numOf(shm, 'response_mb', GEMINI_DEFAULTS.shm.response_mb)
-  const perfTier = resolveGeminiPerformanceTier(shmReqMb, shmRespMb)
+  const perfTier = resolveGeminiPerformanceTier({
+    require_shm: shmRequire,
+    request_mb: shmReqMb,
+    response_mb: shmRespMb,
+  })
 
   const update = (patch: Block) => onChange({ ...root, ...patch })
   const updatePool = (patch: Block) => {
@@ -535,13 +678,17 @@ export function GeminiConfigPane({
   const updateShm = (patch: Block) => update({ shm: { ...shm, ...patch } })
   const setProtocol = (
     key: string,
-    mode: 'native' | 'convert',
+    defaultMode: 'native' | 'convert',
     enabled: boolean
   ) =>
     update({
       protocols: {
         ...protocols,
-        [key]: { mode, enabled },
+        [key]: resolveGeminiProtocolPatch(
+          asBlock(protocols[key]),
+          defaultMode,
+          enabled
+        ),
       },
     })
 
@@ -554,6 +701,51 @@ export function GeminiConfigPane({
         onAction={(payload) => daemonAction.mutate(payload)}
         actionPending={daemonAction.isPending}
       />
+
+      <PaneSection
+        icon={Fingerprint}
+        title='身份指纹与 Clearcut 遥测'
+        desc='统一管理每账号独立原生电脑指纹与全局 Clearcut 遥测默认策略；开关变更立即保存并同步。'
+        aside={
+          <Badge variant={globalTelemetryEnabled ? 'default' : 'secondary'}>
+            {globalTelemetryEnabled ? '全局开启' : '全局关闭'}
+          </Badge>
+        }
+      >
+        <div className='space-y-3'>
+          <SettingRow
+            label='Clearcut 遥测'
+            desc='基于每账号独立原生 Windows 电脑指纹与 installation_id 聚合，可在单个账号单独覆写。'
+          >
+            <Switch
+              id='gemini-global-telemetry'
+              checked={globalTelemetryEnabled}
+              disabled={telemetryMutation.isPending}
+              onCheckedChange={(checked) => telemetryMutation.mutate(checked)}
+              aria-label='全局 Clearcut 遥测'
+            />
+          </SettingRow>
+          <div className='flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-md border bg-muted/20 px-3 py-2 text-xs text-muted-foreground'>
+            <span>
+              默认硬件平台：
+              <span className='font-medium text-foreground'>
+                {defaultPlatform}
+              </span>
+            </span>
+            <span>
+              缺省地理兜底：
+              <span className='font-medium text-foreground'>
+                {fallbackGeos.join(' · ')}
+              </span>
+            </span>
+          </div>
+          {configQuery.isError ? (
+            <p role='status' className='text-xs text-muted-foreground'>
+              未能读取实时遥测配置，当前按默认开启显示；切换开关后将尝试重新保存。
+            </p>
+          ) : null}
+        </div>
+      </PaneSection>
 
       <PaneSection
         icon={ShieldCheck}
@@ -580,17 +772,30 @@ export function GeminiConfigPane({
         >
           {PROTOCOL_ITEMS.map((item) => {
             const entry = asBlock(protocols[item.key])
-            const enabled = entry.enabled !== false
+            const activeMode: GeminiProtocolMode =
+              entry.mode === 'native' ||
+              entry.mode === 'convert' ||
+              entry.mode === 'reject'
+                ? entry.mode
+                : item.mode
+            const enabled = entry.enabled !== false && activeMode !== 'reject'
             return (
               <SettingRow key={item.key} label={item.label} desc={item.desc}>
-                <Switch
-                  checked={enabled}
-                  disabled={saving}
-                  onCheckedChange={(checked) =>
-                    setProtocol(item.key, item.mode, checked)
-                  }
-                  aria-label={item.label}
-                />
+                <div className='flex items-center gap-2'>
+                  {activeMode !== item.mode ? (
+                    <Badge variant='outline' className='font-mono text-[11px]'>
+                      {activeMode}
+                    </Badge>
+                  ) : null}
+                  <Switch
+                    checked={enabled}
+                    disabled={saving}
+                    onCheckedChange={(checked) =>
+                      setProtocol(item.key, item.mode, checked)
+                    }
+                    aria-label={item.label}
+                  />
+                </div>
               </SettingRow>
             )
           })}
@@ -598,8 +803,8 @@ export function GeminiConfigPane({
             label='官方 Gemini 请求体透传'
             desc={
               root.official_passthrough !== false
-                ? '开：仅经校验的原生 Google Gemini 请求体走透传路径（仍执行 8-Key SHM 投影与提示词归一化）；第三方冲突指纹与跨协议一律走 IR 归一化。'
-                : '关：原生 Gemini 请求也强制走统一 IR 归一，不透传原始请求体。'
+                ? '开：经校验的原生 Google Gemini 请求体直接走官方透传链路（保留规范化与提示词安全处理）；非官方或跨协议请求自动走统一协议转换。'
+                : '关：原生 Gemini 请求也统一经标准化协议转换处理，不直接透传原始请求体。'
             }
           >
             <Switch
@@ -617,7 +822,7 @@ export function GeminiConfigPane({
       <PaneSection
         icon={Sparkles}
         title='调度策略与粘性会话'
-        desc='借鉴 Anthropic 账号池策略；保存后热更新至在线 CRAGGemini 分片与网关调度器。'
+        desc='控制 Google / Antigravity 账号池的选号策略、会话粘性绑定与限流后行为；保存后热更新至在线 CRAGGemini 分片与网关调度器。'
       >
         <div
           role='radiogroup'
@@ -666,7 +871,7 @@ export function GeminiConfigPane({
         <div className='divide-y border-t pt-3'>
           <SettingRow
             label='会话粘性绑定'
-            desc='同一会话标识优先回到原 Gemini 账号与对应 agy 槽位，保持上下文连续性。'
+            desc='同一会话在保留期内优先回到原 Google 账号与对应并发槽位，提升 Prompt Cache 命中率与上下文连续性。'
           >
             <Switch
               checked={stickyEnabled}
@@ -679,14 +884,14 @@ export function GeminiConfigPane({
             <SliderSetting
               id='gemini-sticky-ttl'
               label='粘性保留时长'
-              desc='超时未活跃后释放会话与账号的绑定；设为 0 时不保留跨请求粘性绑定。'
+              desc='超时未活跃后自动释放会话与账号的粘性绑定；设为 0 时不保留跨请求粘性绑定。'
               value={stickyTtlSecs}
               min={0}
-              max={86400}
+              max={604800}
               step={60}
               format={(s) => (s === 0 ? '不保留' : fmtDuration(s * 1000))}
               fallback={GEMINI_DEFAULTS.sticky.ttl_seconds}
-              presets={[300, 1800, 3600, 14400, 86400]}
+              presets={[300, 1800, 3600, 86400, 604800]}
               onChange={(ttl_seconds) => updateSticky({ ttl_seconds })}
             />
           </div>
@@ -696,7 +901,7 @@ export function GeminiConfigPane({
       <PaneSection
         icon={Layers}
         title='单 CRAGGemini 多账号接管与并发'
-        desc='每个 CRAGGemini 进程通过独立代理桥与隔离目录接管多账号 agy CLI 生命周期；按分片上限自动切分故障域。'
+        desc='每个 CRAGGemini 分片进程通过独立代理出口与隔离目录管理多个 Google 账号生命周期；按分片上限自动隔离故障域。'
       >
         <div className='space-y-4'>
           <div className='space-y-2'>
@@ -748,7 +953,7 @@ export function GeminiConfigPane({
             <StepperSetting
               id='gemini-max-concurrency'
               label='单账号默认并发槽位'
-              desc='单个账号可同时运行的 agy CLI 进程上限（默认 20）。'
+              desc='单个 Google 账号可同时处理的最大并发请求槽位数（默认 20）。'
               value={maxConc}
               min={1}
               max={64}
@@ -761,10 +966,10 @@ export function GeminiConfigPane({
             <StepperSetting
               id='gemini-max-sessions'
               label='单账号默认会话上限'
-              desc='单账号可并发粘性绑定的 Session 上限（默认 20）。'
+              desc='单账号可同时保持粘性绑定的活跃会话上限（默认 20，最高 256，与并发槽位解耦以容纳长会话与工具挂起）。'
               value={maxSessions}
               min={1}
-              max={64}
+              max={256}
               unit='会话'
               fallback={GEMINI_DEFAULTS.pool.max_sessions_per_account}
               onChange={(max_sessions_per_account) =>
@@ -774,7 +979,7 @@ export function GeminiConfigPane({
             <StepperSetting
               id='gemini-min-warm-slots'
               label='每账号最小常驻热槽'
-              desc='低延迟预热 agy 进程数（不可超过单账号并发上限）。'
+              desc='预先保活的低延迟常驻槽位数，可降低首字等待延迟（不可超过单账号并发上限）。'
               value={minWarm}
               min={0}
               max={Math.min(16, maxConc)}
@@ -788,7 +993,7 @@ export function GeminiConfigPane({
             <StepperSetting
               id='gemini-max-queue'
               label='分片最大排队长度'
-              desc='单账号槽位占满时可排队的请求数量（0 表示直接拒绝）。'
+              desc='单账号并发槽位占满时可排队的请求数量（0 表示直接拒绝）。'
               value={maxQueue}
               min={0}
               max={64}
@@ -799,7 +1004,7 @@ export function GeminiConfigPane({
             <StepperSetting
               id='gemini-idle-ttl'
               label='突发槽位空闲回收'
-              desc='超出常驻热槽的突发 agy 进程空闲超时后自动回收（0 表示不回收）。'
+              desc='超出常驻热槽的突发并发槽位空闲超时后自动回收，释放内存资源（0 表示不回收）。'
               value={idleTtlSecs}
               min={0}
               max={86400}
@@ -821,25 +1026,27 @@ export function GeminiConfigPane({
             <SliderSetting
               id='gemini-queue-timeout'
               label='排队等待超时'
+              desc='账号并发槽位占满时，新请求在分片队列中的最大等待时长。'
               value={queueTimeoutMs}
               min={1000}
-              max={120000}
+              max={600000}
               step={1000}
               format={fmtDuration}
               fallback={GEMINI_DEFAULTS.pool.queue_timeout_ms}
-              presets={[3000, 10000, 30000, 60000]}
+              presets={[3000, 10000, 30000, 60000, 180000]}
               onChange={(queue_timeout_ms) => updatePool({ queue_timeout_ms })}
             />
             <SliderSetting
               id='gemini-first-byte-timeout'
               label='首字节超时'
+              desc='等待上游返回首个响应字节的最大容忍时间（含深度思考与 Prefill 阶段）。'
               value={firstByteTimeoutMs}
               min={5000}
-              max={300000}
+              max={600000}
               step={5000}
               format={fmtDuration}
               fallback={GEMINI_DEFAULTS.pool.first_byte_timeout_ms}
-              presets={[30000, 60000, 90000, 180000]}
+              presets={[30000, 60000, 90000, 180000, 300000]}
               onChange={(first_byte_timeout_ms) =>
                 updatePool({ first_byte_timeout_ms })
               }
@@ -847,6 +1054,7 @@ export function GeminiConfigPane({
             <SliderSetting
               id='gemini-turn-timeout'
               label='单轮总超时'
+              desc='单轮请求从进入通道到完成输出的最大端到端超时预算。'
               value={timeoutMs}
               min={10000}
               max={600000}
@@ -859,13 +1067,14 @@ export function GeminiConfigPane({
             <SliderSetting
               id='gemini-stream-idle-timeout'
               label='流式空闲超时'
+              desc='持续流式输出过程中相邻数据块的最大允许静默间隔，超时后安全截断收尾。'
               value={idleTimeoutMs}
               min={5000}
-              max={180000}
+              max={600000}
               step={5000}
               format={fmtDuration}
               fallback={GEMINI_DEFAULTS.pool.idle_timeout_ms}
-              presets={[15000, 30000, 60000, 120000]}
+              presets={[30000, 60000, 180000, 300000, 600000]}
               onChange={(idle_timeout_ms) => updatePool({ idle_timeout_ms })}
             />
           </div>
@@ -876,6 +1085,15 @@ export function GeminiConfigPane({
         icon={Gauge}
         title='CRAGGemini 性能配置'
         desc='按宿主机内存与并发负载选择运行性能等级，保存后应用到 CRAGGemini 数据通道。'
+        aside={
+          perfTier === null ? (
+            <Badge variant='outline' className='font-mono text-xs'>
+              {shmRequire
+                ? `自定义 · ${shmReqMb} / ${shmRespMb} MiB`
+                : `自定义 · 标准通道 (${shmReqMb} / ${shmRespMb} MiB)`}
+            </Badge>
+          ) : null
+        }
       >
         <div
           role='radiogroup'
@@ -891,7 +1109,9 @@ export function GeminiConfigPane({
                 role='radio'
                 aria-checked={selected}
                 disabled={saving}
-                onClick={() => updateShm({ ...tier.shm })}
+                onClick={() => {
+                  if (!selected) updateShm({ ...tier.shm })
+                }}
                 className={cn(
                   'flex cursor-pointer flex-col gap-1.5 rounded-lg border p-3 text-left transition-colors duration-150 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50',
                   selected
@@ -902,6 +1122,9 @@ export function GeminiConfigPane({
                 <div className='flex items-center justify-between gap-2'>
                   <div className='flex items-center gap-1.5'>
                     <span className='text-sm font-semibold'>{tier.title}</span>
+                    <span className='font-mono text-[11px] text-muted-foreground'>
+                      {tier.shm.request_mb}/{tier.shm.response_mb} MiB
+                    </span>
                     {tier.id === 'medium' ? (
                       <Badge
                         variant='secondary'
@@ -935,14 +1158,14 @@ export function GeminiConfigPane({
       <PaneSection
         icon={ShieldAlert}
         title='故障切号与熔断保护'
-        desc='单账号 400/403/429/5xx 或桥接异常时自动隔离与切号，保护同分片其余账号稳定。'
+        desc='单账号遇到 400/403/429/5xx 或代理异常时自动触发冷却隔离并热切换至可用账号，保护同分片其余账号稳定。'
       >
         <div className='space-y-4'>
           <div className='grid gap-4 sm:grid-cols-2'>
             <StepperSetting
               id='gemini-max-switches'
               label='单次请求最大切号次数'
-              desc='遇到限流或账号异常时最多切换其他候选账号的次数。'
+              desc='遇到 429 限流或账号/代理异常时，单次请求最多自动热切换候选账号的次数。'
               value={maxSwitches}
               min={0}
               max={20}
@@ -955,7 +1178,7 @@ export function GeminiConfigPane({
             <StepperSetting
               id='gemini-circuit-threshold'
               label='分片内单账号熔断阈值'
-              desc='连续失败达到该次数后临时摘除该账号（0 表示关闭单账号熔断）。'
+              desc='单账号连续失败达到该次数后自动进入临时熔断隔离，避免向异常账号持续派发（0 表示关闭单账号熔断）。'
               value={circuitThreshold}
               min={0}
               max={20}
@@ -967,45 +1190,33 @@ export function GeminiConfigPane({
             />
           </div>
 
-          <div className='grid gap-4 border-t pt-4 sm:grid-cols-3'>
+          <div className='grid gap-4 border-t pt-4 sm:grid-cols-2'>
             <SliderSetting
               id='gemini-circuit-open'
               label='熔断冷却时长'
+              desc='单账号触发连续失败熔断后的临时隔离时长，到期后自动放行探测恢复。'
               value={circuitOpenMs}
               min={1000}
-              max={300000}
+              max={600000}
               step={1000}
               format={fmtDuration}
               fallback={GEMINI_DEFAULTS.pool.circuit_open_ms}
-              presets={[15000, 30000, 60000]}
+              presets={[15000, 30000, 60000, 300000]}
               onChange={(circuit_open_ms) => updatePool({ circuit_open_ms })}
             />
             <SliderSetting
               id='gemini-quota-cooldown'
               label='配额 429 冷却'
+              desc='上游返回 429 配额耗尽或限流且未明确指定等待时长时的默认冷却时间。'
               value={quotaCooldownMs}
               min={5000}
-              max={600000}
+              max={3600000}
               step={5000}
               format={fmtDuration}
               fallback={GEMINI_DEFAULTS.failover.quota_cooldown_ms}
-              presets={[30000, 60000, 180000]}
+              presets={[30000, 60000, 180000, 600000, 1800000]}
               onChange={(quota_cooldown_ms) =>
                 updateFailover({ quota_cooldown_ms })
-              }
-            />
-            <SliderSetting
-              id='gemini-account-cooldown'
-              label='账号故障冷却'
-              value={accountCooldownMs}
-              min={10000}
-              max={1800000}
-              step={10000}
-              format={fmtDuration}
-              fallback={GEMINI_DEFAULTS.failover.account_cooldown_ms}
-              presets={[60000, 300000, 600000]}
-              onChange={(account_cooldown_ms) =>
-                updateFailover({ account_cooldown_ms })
               }
             />
           </div>
@@ -1013,7 +1224,7 @@ export function GeminiConfigPane({
           <div className='border-t pt-4'>
             <SettingRow
               label='502 自动打入不可调度'
-              desc='默认关闭：遇到上游 502/520 等瞬态 5xx 时继承 Anthropic 调度策略直接切号重试并由调度器短冷却，不会因单次 502 停机或误报。'
+              desc='默认关闭：遇到上游 502/520 等瞬态服务故障时直接热切号重试并进入短冷却，不会因偶发 502 永久摘除健康账号。'
             >
               <Switch
                 id='gemini-unschedulable-502'
@@ -1069,6 +1280,218 @@ export function GeminiConfigPane({
                 })
               }
             />
+          </div>
+
+          <div className='space-y-4 border-t pt-4'>
+            <div className='space-y-2.5'>
+              <div className='flex flex-wrap items-start justify-between gap-3'>
+                <div className='min-w-0 space-y-0.5'>
+                  <Label htmlFor='gemini-usage-probe-interval'>
+                    agy /usage 额度探测间隔
+                  </Label>
+                  <p className='text-xs leading-5 text-muted-foreground'>
+                    通过隔离探测（<code>agy -p /usage</code>
+                    ）实时获取 Google 账号官方剩余配额（5 小时 / 7
+                    天窗口）作为调度基准；默认 60 秒，设为 0
+                    关闭自动轮询，支持自定义 15–3600 秒。
+                  </p>
+                </div>
+                <div className='flex shrink-0 items-center gap-1'>
+                  {usageProbeInterval !==
+                  GEMINI_DEFAULTS.pool.usage_probe_interval_secs ? (
+                    <Button
+                      type='button'
+                      size='sm'
+                      variant='ghost'
+                      className='h-6 cursor-pointer gap-1 px-1.5 text-[11px] text-muted-foreground'
+                      disabled={saving}
+                      onClick={() =>
+                        updatePool({
+                          usage_probe_interval_secs:
+                            GEMINI_DEFAULTS.pool.usage_probe_interval_secs,
+                        })
+                      }
+                      title='恢复默认 60 秒'
+                    >
+                      <RotateCcw className='size-3' aria-hidden />
+                      默认 1 分钟
+                    </Button>
+                  ) : null}
+                  <span className='rounded-md bg-muted px-2 py-0.5 text-sm font-semibold tabular-nums'>
+                    {usageProbeInterval === 0
+                      ? '关闭'
+                      : fmtDuration(usageProbeInterval * 1000)}
+                  </span>
+                </div>
+              </div>
+
+              <div className='flex flex-wrap items-center gap-3'>
+                <ChipGroup
+                  label='agy /usage 额度探测间隔常用值'
+                  value={usageProbeInterval}
+                  disabled={saving}
+                  options={[
+                    [0, '关闭 (0s)'],
+                    [30, '30 秒'],
+                    [60, '60 秒 (默认)'],
+                    [120, '2 分钟'],
+                    [300, '5 分钟'],
+                  ]}
+                  onChange={(usage_probe_interval_secs) =>
+                    updatePool({ usage_probe_interval_secs })
+                  }
+                />
+                <div className='flex items-center gap-1.5'>
+                  <Label
+                    htmlFor='gemini-usage-probe-interval'
+                    className='text-xs text-muted-foreground'
+                  >
+                    自定义秒数
+                  </Label>
+                  <Input
+                    id='gemini-usage-probe-interval'
+                    aria-label='agy /usage 自定义探测间隔（秒）'
+                    type='number'
+                    min={0}
+                    max={3600}
+                    step={1}
+                    disabled={saving}
+                    value={usageIntervalDraft}
+                    className='h-7 w-24 text-xs tabular-nums'
+                    onChange={(event) => {
+                      const raw = event.target.value
+                      setUsageIntervalDraft(raw)
+                      if (raw.trim() === '') return
+                      const parsed = Number(raw)
+                      if (
+                        Number.isFinite(parsed) &&
+                        (parsed === 0 || (parsed >= 15 && parsed <= 3600))
+                      ) {
+                        updatePool({
+                          usage_probe_interval_secs: Math.round(parsed),
+                        })
+                      }
+                    }}
+                    onBlur={() => {
+                      const next =
+                        usageIntervalDraft.trim() === ''
+                          ? GEMINI_DEFAULTS.pool.usage_probe_interval_secs
+                          : normalizeUsageProbeIntervalSecs(usageIntervalDraft)
+                      setUsageIntervalDraft(String(next))
+                      if (next !== usageProbeInterval) {
+                        updatePool({ usage_probe_interval_secs: next })
+                      }
+                    }}
+                  />
+                  <span className='text-xs text-muted-foreground'>秒</span>
+                </div>
+              </div>
+            </div>
+
+            <div className='space-y-2 border-t pt-3'>
+              <div className='flex flex-wrap items-start justify-between gap-2'>
+                <div className='min-w-0 space-y-0.5'>
+                  <p className='text-sm font-medium'>指定轮询账号</p>
+                  <p className='text-xs leading-5 text-muted-foreground'>
+                    {usageProbeAccountIds.length === 0
+                      ? '默认轮询全部已授权 OAuth 账号；点击下方账号可限定仅自动轮询指定账号。'
+                      : `已指定 ${usageProbeAccountIds.length} 个账号，仅自动轮询选中账号。`}
+                  </p>
+                </div>
+                {usageProbeAccountIds.length > 0 ? (
+                  <Button
+                    type='button'
+                    size='sm'
+                    variant='ghost'
+                    className='h-6 cursor-pointer px-2 text-xs text-muted-foreground'
+                    disabled={saving}
+                    onClick={() => updatePool({ usage_probe_account_ids: [] })}
+                  >
+                    清空（恢复全部）
+                  </Button>
+                ) : null}
+              </div>
+
+              {oauthAccounts.length > 0 ||
+              orphanSelectedAccountIds.length > 0 ? (
+                <div
+                  role='group'
+                  aria-label='指定轮询账号'
+                  className='flex flex-wrap gap-1.5'
+                >
+                  {oauthAccounts.map((env) => {
+                    const selected = usageProbeAccountIds.includes(env.id)
+                    const label = env.name || env.account?.email || env.id
+                    const sub =
+                      env.account?.email && env.account.email !== label
+                        ? env.account.email
+                        : null
+                    return (
+                      <button
+                        key={env.id}
+                        type='button'
+                        aria-pressed={selected}
+                        disabled={saving}
+                        onClick={() =>
+                          updatePool({
+                            usage_probe_account_ids: toggleUsageProbeAccountId(
+                              usageProbeAccountIds,
+                              env.id
+                            ),
+                          })
+                        }
+                        className={cn(
+                          'inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-xs transition-colors duration-150 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50',
+                          selected
+                            ? 'border-primary bg-primary text-primary-foreground'
+                            : 'border-border bg-background text-muted-foreground hover:border-primary/50 hover:text-foreground'
+                        )}
+                      >
+                        <span className='max-w-44 truncate font-medium'>
+                          {label}
+                        </span>
+                        {sub ? (
+                          <span
+                            className={cn(
+                              'max-w-40 truncate text-[11px]',
+                              selected
+                                ? 'text-primary-foreground/80'
+                                : 'text-muted-foreground'
+                            )}
+                          >
+                            {sub}
+                          </span>
+                        ) : null}
+                      </button>
+                    )
+                  })}
+                  {orphanSelectedAccountIds.map((id) => (
+                    <button
+                      key={id}
+                      type='button'
+                      aria-pressed={true}
+                      disabled={saving}
+                      onClick={() =>
+                        updatePool({
+                          usage_probe_account_ids: toggleUsageProbeAccountId(
+                            usageProbeAccountIds,
+                            id
+                          ),
+                        })
+                      }
+                      className='inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border border-primary bg-primary px-2.5 text-xs text-primary-foreground transition-colors duration-150 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50'
+                    >
+                      <span className='font-mono'>{id}</span>
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <p className='text-xs text-muted-foreground'>
+                  当前暂无已授权 OAuth Gemini
+                  账号；完成授权后可在此指定单账号轮询。
+                </p>
+              )}
+            </div>
           </div>
         </div>
       </PaneSection>

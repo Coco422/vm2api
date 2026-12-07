@@ -82,7 +82,10 @@ test('real Rust scheduler admits recovered tenant traffic and retains quota, own
   const blocked = async (reason) => {
     const explain = await runtime.explainDispatch(params())
     assert.equal(explain.ok, false)
-    assert.ok(explain.explain.excluded.some((e) => e.node === 'claude_vm:vm-a' && e.detail === reason))
+    assert.ok(
+      explain.explain.excluded.some((e) => e.node === 'claude_vm:vm-a' && e.detail === reason),
+      JSON.stringify(explain.explain.excluded),
+    )
     await assert.rejects(runtime.acquireNode(params()), { code: 'pool_exhausted' })
   }
   await runtime.start({ waitMs: 5_000, startLoops: false })
@@ -93,7 +96,7 @@ test('real Rust scheduler admits recovered tenant traffic and retains quota, own
   await admitted()
   vms[0].policy.quota = { block_on_5h: true, limit_5h: 0.8, tenant_exact_5h: true }
   await runtime.pushTelemetryNow()
-  await blocked('quota_5h_safety')
+  await blocked('anthropic_quota_gate')
   accounts[0].unified.headers['5h'].utilization = 0.2
   await runtime.pushTelemetryNow()
   await admitted()

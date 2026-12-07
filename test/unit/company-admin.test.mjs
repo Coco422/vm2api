@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import http from 'node:http'
 import { fileURLToPath } from 'node:url'
+import { dropPgTestSchema } from '../lib/pg-test-db.mjs'
 
 test('admin assigns VM and policy; tenant creates own key; ownership survives restart', async () => {
   const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'company-admin-'))
@@ -13,7 +14,11 @@ test('admin assigns VM and policy; tenant creates own key; ownership survives re
   fs.writeFileSync(path.join(sandbox, 'site/web/dist/index.html'), '<html>fixture</html>')
   const { startSandbox } = await import('../../scripts/company-sandbox.mjs')
   const root = fileURLToPath(new URL('../..', import.meta.url))
-  const start = () => startSandbox({ root, sandbox, record() {}, port: 0, installSignals: false })
+  const baseUrl = process.env.VM2API_TEST_PG_URL
+  const start = () => {
+    process.env.VM2API_TEST_PG_URL = baseUrl
+    return startSandbox({ root, sandbox, record() {}, port: 0, installSignals: false })
+  }
   let fixture
   let token
   const request = (method, route, body, auth = token) =>
@@ -56,6 +61,7 @@ test('admin assigns VM and policy; tenant creates own key; ownership survives re
       'api-keys',
       'routing',
       'dashboard',
+      'usage',
       'proxies',
       'vm-pools',
       'test-models',
@@ -136,6 +142,11 @@ test('admin assigns VM and policy; tenant creates own key; ownership survives re
     assert.equal((await request('GET', '/api/company/me', null, 'sk-vm-local-demo-alice')).status, 401)
   } finally {
     if (fixture) await fixture.close()
+    const schemaFile = path.join(sandbox, 'data/pg-fixture.json')
+    if (fs.existsSync(schemaFile)) {
+      const { schema } = JSON.parse(fs.readFileSync(schemaFile, 'utf8'))
+      await dropPgTestSchema(schema, { baseUrl })
+    }
     fs.rmSync(sandbox, { recursive: true, force: true })
   }
 })

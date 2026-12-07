@@ -3,15 +3,18 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
+import { UsageLogsView } from '../../src/lib/db/repos/usage-logs-view.mjs'
+import { ownerPred, ownerPredPg } from '../../src/lib/db/repos/usage-log-preds.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
 import { RequestLogStore, normalizeLoggingConfig } from '../../src/lib/admin/request-log.mjs'
+import { runRetentionCleanupAsync } from '../../src/lib/db/pg/pg-log-writer.mjs'
 
-function fixture(t) {
+async function fixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-billing-retention-'))
-  const db = createDatabase({ dbPath: path.join(dir, 'kin.db') })
-  t.after(() => {
-    db.close()
+  const { db, pgPool, close } = await openTestDatabase({ prefix: 'billing_keep' })
+  t.after(async () => {
+    await close()
     fs.rmSync(dir, { recursive: true, force: true })
   })
   db.exec(`
@@ -37,18 +40,18 @@ function fixture(t) {
       ...extra,
     })
   }
-  return { dir, db, repo, now, ago, insert }
+  return { dir, db, pgPool, repo, now, ago, insert }
 }
 
-test('new stores and normalized config default to 30 days of ordinary logs', (t) => {
-  const { db, dir } = fixture(t)
+test('new stores and normalized config default to 30 days of ordinary logs', async (t) => {
+  const { db, dir } = await fixture(t)
   assert.equal(new RequestLogStore({ db, dataDir: dir }).snapshot().retain_days, 30)
   assert.equal(normalizeLoggingConfig({}).retain_days, 30)
   assert.equal(normalizeLoggingConfig({}).debug_retain_days, 3)
 })
 
-test('cleanup and restart preserve separate old/new account bills on a reused VM', (t) => {
-  const { db, repo, now, ago, insert } = fixture(t)
+test('cleanup and restart preserve separate old/new account bills on a reused VM', async (t) => {
+  const { db, repo, now, ago, insert } = await fixture(t)
   insert('old-account', 45, {
     vm_id: 'vm-a',
     account_id: 'account-old',
@@ -95,6 +98,8 @@ test('cleanup and restart preserve separate old/new account bills on a reused VM
     request_log_debug: 1,
     debug_by_age: 1,
     debug_by_size: 0,
+    refusal_evidence_archived: 0,
+    refusal_evidence_pruned: 0,
   })
   assert.equal(repo.getDebug('old-account'), null)
   assert.equal(repo.getByRequestId('old-account').total_cost, 193.25)
@@ -113,8 +118,37 @@ test('cleanup and restart preserve separate old/new account bills on a reused VM
   assert.equal(restarted.cleanup({ retainDays: 30 }).usage_logs, 0)
 })
 
-test('30-day cleanup removes only expired unowned access logs', (t) => {
-  const { repo, insert } = fixture(t)
+test('native PG cleanup keeps all billing rows after a VM transfer and deletion', async (t) => {
+  const { db, pgPool, repo, now, insert } = await fixture(t)
+  insert('expired-ingress', 90)
+  insert('old-owner-bill', 90, {
+    vm_id: 'vm-a',
+    user_id: 'u1',
+    vm_owner_user_id: 'u1',
+    api_key_id: 'k1',
+    actual_cost: 3,
+  })
+  insert('new-owner-bill', 60, {
+    vm_id: 'vm-a',
+    user_id: 'u2',
+    vm_owner_user_id: 'u2',
+    api_key_id: 'k2',
+    actual_cost: 7,
+  })
+  insert('orphan-token-evidence', 90, { input_tokens: 1 })
+  const before = db.prepare("SELECT * FROM usage_logs WHERE request_id <> 'expired-ingress' ORDER BY id").all()
+  db.prepare("UPDATE vms SET owner_user_id = 'u2' WHERE id = 'vm-a'").run()
+  db.prepare("DELETE FROM vms WHERE id = 'vm-a'").run()
+  const result = await runRetentionCleanupAsync(pgPool, { retainDays: 1, debugRetainDays: 1, now, batchSize: 1 })
+  assert.equal(result.usage_logs, 1)
+  assert.equal(repo.getByRequestId('expired-ingress'), null)
+  assert.deepEqual(db.prepare('SELECT * FROM usage_logs ORDER BY id').all(), before)
+  assert.equal(repo.ownerBilling({ ownerUserId: 'u1' }).totals.cost_usd, 3)
+  assert.equal(repo.ownerBilling({ ownerUserId: 'u2' }).totals.cost_usd, 7)
+})
+
+test('30-day cleanup removes only expired unowned access logs', async (t) => {
+  const { repo, insert } = await fixture(t)
   insert('expired-ingress', 31)
   insert('recent-ingress', 29)
   insert('old-vm-call', 60, { vm_id: 'vm-a' })
@@ -127,8 +161,8 @@ test('30-day cleanup removes only expired unowned access logs', (t) => {
     assert.ok(repo.getByRequestId(id), id)
 })
 
-test('orphaned token, search, image and cost evidence survives age and debug size cleanup', (t) => {
-  const { repo, ago, insert } = fixture(t)
+test('orphaned token, search, image and cost evidence survives age and debug size cleanup', async (t) => {
+  const { repo, ago, insert } = await fixture(t)
   const evidence = [
     { input_tokens: 1 },
     { output_tokens: 1 },
@@ -145,6 +179,8 @@ test('orphaned token, search, image and cost evidence survives age and debug siz
     { cache_creation_cost: 0.01 },
     { web_search_cost: 0.01 },
     { image_cost: 0.01 },
+    { advisor_cost: 0.01 },
+    { advisor_usage: '{"input_tokens":1}' },
     { total_cost: 0.01 },
     { actual_cost: 0.01 },
     { image_usage: '{"total_tokens":1}' },
@@ -163,8 +199,8 @@ test('orphaned token, search, image and cost evidence survives age and debug siz
   })
 })
 
-test('client log-off and operator diagnostic-off cannot suppress an owned bill', (t) => {
-  const { db, dir, repo } = fixture(t)
+test('client log-off and operator diagnostic-off cannot suppress an owned bill', async (t) => {
+  const { db, dir, repo } = await fixture(t)
   for (const [mode, headers] of [
     ['normal', { 'x-kin-log': 'off' }],
     ['off', {}],
@@ -190,8 +226,8 @@ test('client log-off and operator diagnostic-off cannot suppress an owned bill',
   assert.equal(repo.ownerBilling({ ownerUserId: 'u1' }).totals.cost_usd, 5)
 })
 
-test('reused client request IDs count every HTTP request, but finishing one context twice is idempotent', (t) => {
-  const { db, dir, repo } = fixture(t)
+test('reused client request IDs count every HTTP request, but finishing one context twice is idempotent', async (t) => {
+  const { db, dir, repo } = await fixture(t)
   const store = new RequestLogStore({ db, dataDir: dir })
   const ids = []
   for (let i = 0; i < 2; i++) {
@@ -216,8 +252,8 @@ test('reused client request IDs count every HTTP request, but finishing one cont
   assert.equal(bill.totals.cost_usd, 8)
 })
 
-test('two 30-day account cycles keep every daily bill across aging, restart and ownership changes', (t) => {
-  const { db, repo, ago, insert } = fixture(t)
+test('two 30-day account cycles keep every daily bill across aging, restart and ownership changes', async (t) => {
+  const { db, repo, ago, insert } = await fixture(t)
   for (let day = 0; day < 60; day++) {
     const old = day >= 30
     insert(`cycle-${day}`, day + 1, {
@@ -244,8 +280,8 @@ test('two 30-day account cycles keep every daily bill across aging, restart and 
   assert.equal(reopened.getDebug('cycle-59'), null)
 })
 
-test('removing a VM does not implicitly erase old bills; explicit account-scoped cleanup is isolated', (t) => {
-  const { db, repo, insert } = fixture(t)
+test('removing a VM does not implicitly erase old bills; explicit account-scoped cleanup is isolated', async (t) => {
+  const { db, repo, insert } = await fixture(t)
   for (const [id, account, cost] of [
     ['old', 'account-old', 3],
     ['new', 'account-new', 7],
@@ -266,4 +302,86 @@ test('removing a VM does not implicitly erase old bills; explicit account-scoped
   db.prepare('DELETE FROM usage_logs WHERE vm_id = ? AND account_id = ?').run('vm-a', 'account-old')
   assert.equal(repo.getByRequestId('old'), null)
   assert.equal(repo.getByRequestId('new').actual_cost, 7)
+})
+
+test('PG history ownership uses request-time records after key/VM transfer, in both reader paths', async (t) => {
+  const { db, pgPool, insert } = await fixture(t)
+  insert('caller', 60, { user_id: 'u1', vm_owner_user_id: 'u2', api_key_id: 'k1', total_cost: 4 })
+  insert('legacy-owner', 60, { vm_owner_user_id: 'u1', api_key_id: 'k1', total_cost: 3 })
+  insert('legacy-unknown', 60, { api_key_id: 'k1', total_cost: 2 })
+  db.prepare('UPDATE api_keys SET user_id = ? WHERE id = ?').run('u2', 'k1')
+  for (const [owner, expected] of [
+    ['u1', ['caller', 'legacy-owner']],
+    ['u2', []],
+  ]) {
+    const sync = ownerPred(owner)
+    const asyncPred = ownerPredPg(owner)
+    assert.deepEqual(
+      db
+        .prepare(`SELECT id FROM usage_logs WHERE ${sync.sql} ORDER BY id`)
+        .all(...sync.params)
+        .map((row) => row.id),
+      expected,
+    )
+    assert.deepEqual(
+      (await pgPool.query(`SELECT id FROM usage_logs WHERE ${asyncPred.sql} ORDER BY id`, asyncPred.params)).rows.map(
+        (row) => row.id,
+      ),
+      expected,
+    )
+  }
+})
+
+test('active session SQL cannot expose previous callers through transferred keys in either PG path', async (t) => {
+  const { db, pgPool, insert } = await fixture(t)
+  for (const [id, caller, recorded] of [
+    ['own', 'u1', 'u2'],
+    ['legacy', null, 'u1'],
+    ['unknown', null, null],
+  ]) {
+    insert(id, 0, {
+      user_id: caller,
+      vm_owner_user_id: recorded,
+      api_key_id: 'k1',
+      outbound_session_id: 'session-' + id,
+      total_cost: 1,
+    })
+  }
+  db.prepare('UPDATE api_keys SET user_id = ? WHERE id = ?').run('u2', 'k1')
+  const view = new UsageLogsView(db)
+  for (const [owner, expected] of [
+    ['u1', 2],
+    ['u2', 0],
+  ]) {
+    assert.equal(view.activeSessions({ owner_user_id: owner, _rawRows: true }).total, expected)
+    assert.equal((await view._activeSessionsPgAsync(pgPool, { owner_user_id: owner })).total, expected)
+  }
+})
+
+test('live log bridge gives the recorded caller precedence over current Key and VM ownership', async (t) => {
+  const { db } = await fixture(t)
+  db.prepare('UPDATE api_keys SET user_id = ? WHERE id = ?').run('u2', 'k1')
+  const now = Date.now()
+  const cache = {
+    liveLogs: {
+      listLiveAndRecent: async () => [
+        {
+          request_id: 'caller-live',
+          user_id: 'u1',
+          owner_user_id: 'u2',
+          vm_owner_user_id: 'u2',
+          api_key_id: 'k1',
+          created_at: new Date(now).toISOString(),
+          in_flight: true,
+        },
+        { request_id: 'unknown-live', api_key_id: 'k1', created_at: new Date(now).toISOString(), in_flight: true },
+      ],
+    },
+  }
+  const view = new UsageLogsView(db, { cache })
+  const baseLoader = async () => ({ _rawRows: true, rows: [], hasMore: false, nextCursor: null })
+  const mine = await view.listBatchAsync({ owner_user_id: 'u1' }, { baseLoader, cache, now })
+  const other = await view.listBatchAsync({ owner_user_id: 'u2' }, { baseLoader, cache, now })
+  assert.equal(mine.logs.length, 1)
+  assert.equal(other.logs.length, 0)
 })

@@ -1,6 +1,7 @@
 import type { UsageLogRow } from '@/types/panel-usage-logs'
 import { ChevronRight, Inbox } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { clientSessionLabel } from '@/features/logs/log-display'
 import { RelativeTime } from '@/features/logs/relative-time'
 import { EmptyNotice } from './blocks'
 import { type FeedKind, evidenceOf, feedKindOf } from './model'
@@ -13,7 +14,7 @@ const KIND_NAME: Record<FeedKind, string> = {
   distill: '蒸馏',
   'hard-regex': '硬正则',
   refusal: '拒答与封禁',
-  jev: 'Jev',
+  jev: 'JEV',
   upstream: '上游拒答',
 }
 
@@ -36,14 +37,12 @@ export function RiskFeed({
   loading,
   error,
   empty,
-  showKind,
   onOpen,
 }: {
   rows: UsageLogRow[]
   loading: boolean
   error: Error | null
   empty: string
-  showKind: boolean
   onOpen: (row: UsageLogRow) => void
 }) {
   if (loading) {
@@ -83,8 +82,9 @@ export function RiskFeed({
           typeof row.errorDetails?.upstream_400_action === 'string'
             ? row.errorDetails.upstream_400_action
             : ''
+        const clientSession = clientSessionLabel(row)
         const showIdentity =
-          hasUpstream4xx || !!row.inboundDeviceId || !!row.clientSessionId
+          hasUpstream4xx || !!row.inboundDeviceId || !!clientSession
         return (
           <li key={row.id}>
             <button
@@ -96,47 +96,43 @@ export function RiskFeed({
                 date={row.createdAt}
                 className='text-xs text-[var(--text-tertiary)] tabular-nums'
               />
-              {showKind ? (
-                <span className='flex flex-wrap items-center gap-1'>
+              <span className='flex flex-wrap items-center gap-1'>
+                <span
+                  className={cn(
+                    'w-fit rounded-md px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap',
+                    hasUpstream4xx
+                      ? 'bg-[var(--status-caution-bg)] text-[var(--status-caution)]'
+                      : KIND_BADGE_CLASS[kind]
+                  )}
+                >
+                  {hasUpstream4xx
+                    ? `上游 ${row.upstreamStatus}`
+                    : KIND_NAME[kind]}
+                </span>
+                {disguised429 ? (
+                  <span className='w-fit rounded-md bg-[var(--status-warn-bg)] px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap text-[var(--status-warn)]'>
+                    429 伪装
+                  </span>
+                ) : null}
+                {u400Category ? (
                   <span
                     className={cn(
                       'w-fit rounded-md px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap',
-                      hasUpstream4xx
-                        ? 'bg-[var(--status-caution-bg)] text-[var(--status-caution)]'
-                        : KIND_BADGE_CLASS[kind]
+                      u400Action === 'session_10m' ||
+                        u400Action === 'permanent_kept'
+                        ? 'bg-[var(--status-bad-bg)] text-[var(--status-bad)]'
+                        : 'bg-[var(--status-none-bg)] text-[var(--status-none)]'
                     )}
+                    title={
+                      u400Action
+                        ? UPSTREAM_400_ACTION_LABELS[u400Action] || u400Action
+                        : undefined
+                    }
                   >
-                    {hasUpstream4xx
-                      ? `上游 ${row.upstreamStatus}`
-                      : KIND_NAME[kind]}
+                    {upstream400CategoryLabel(u400Category)}
                   </span>
-                  {disguised429 ? (
-                    <span className='w-fit rounded-md bg-[var(--status-warn-bg)] px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap text-[var(--status-warn)]'>
-                      429 伪装
-                    </span>
-                  ) : null}
-                  {u400Category ? (
-                    <span
-                      className={cn(
-                        'w-fit rounded-md px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap',
-                        u400Action === 'session_10m' ||
-                          u400Action === 'permanent_kept'
-                          ? 'bg-[var(--status-bad-bg)] text-[var(--status-bad)]'
-                          : 'bg-[var(--status-none-bg)] text-[var(--status-none)]'
-                      )}
-                      title={
-                        u400Action
-                          ? UPSTREAM_400_ACTION_LABELS[u400Action] || u400Action
-                          : undefined
-                      }
-                    >
-                      {upstream400CategoryLabel(u400Category)}
-                    </span>
-                  ) : null}
-                </span>
-              ) : (
-                <span className='hidden md:block' />
-              )}
+                ) : null}
+              </span>
               <span
                 className='col-start-2 min-w-0 truncate font-mono text-xs text-foreground md:col-start-auto'
                 title={evidence}
@@ -171,9 +167,9 @@ export function RiskFeed({
                     <dt className='inline'>会话：</dt>
                     <dd
                       className='inline font-mono text-muted-foreground'
-                      title={row.clientSessionId || undefined}
+                      title={clientSession || undefined}
                     >
-                      {row.clientSessionId || '未提供'}
+                      {clientSession || '未提供'}
                     </dd>
                   </div>
                 </dl>

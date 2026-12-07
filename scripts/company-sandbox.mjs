@@ -1,16 +1,21 @@
-/** Local acceptance fixture. Real employee auth / SQLite / routes; simulated upstream only. */
+/** Local acceptance fixture. Real employee auth / PostgreSQL / routes; simulated upstream only. */
 import fs from 'node:fs'
 import path from 'node:path'
 import http from 'node:http'
 
-export async function startSandbox({ root, sandbox, record, port = 8791, installSignals = true }) {
+export async function startSandbox({ root, sandbox, record, port = 8791, installSignals = true, databaseUrl = null }) {
   // Set isolation BEFORE importing security/config modules. Never start the production server.
+  const testPgUrl = databaseUrl || process.env.VM2API_TEST_PG_URL || ''
+  if (!testPgUrl) throw new Error('Set VM2API_TEST_PG_URL to a loopback PostgreSQL test service')
+  const parsedPg = new URL(testPgUrl)
+  if (parsedPg.protocol !== 'postgresql:' || !['127.0.0.1', 'localhost', '[::1]'].includes(parsedPg.hostname))
+    throw new Error('Acceptance sandbox requires a loopback PostgreSQL test service')
   process.env.KIN_DATA_DIR = path.join(sandbox, 'data')
   for (const name of Object.keys(process.env))
     if (/^(VM2API_|KIN_|ANTHROPIC_|OPENAI_)/.test(name) && name !== 'KIN_DATA_DIR') delete process.env[name]
   for (const name of ['PUBLIC_BASE_URL', 'PUBLIC_SCHEME', 'PANEL_CORS_ORIGINS']) delete process.env[name]
   const [
-    { openDatabase, closeDatabase },
+    { openDatabaseAsync, closeDatabaseAsync },
     { ApiKeyStore },
     { UsageLogsRepo },
     { createEmployeeHandler },
@@ -28,7 +33,25 @@ export async function startSandbox({ root, sandbox, record, port = 8791, install
   globalThis.fetch = async () => {
     throw new Error('External requests disabled in acceptance sandbox')
   }
-  const db = openDatabase({ dbPath: path.join(sandbox, 'data/demo.db') })
+  let schemaUrl = testPgUrl
+  if (!databaseUrl) {
+    const { createPgTestSchema, buildSchemaUrl } = await import('../test/lib/pg-test-db.mjs')
+    const schemaFile = path.join(sandbox, 'data/pg-fixture.json')
+    fs.mkdirSync(path.dirname(schemaFile), { recursive: true })
+    if (fs.existsSync(schemaFile)) {
+      const prior = JSON.parse(fs.readFileSync(schemaFile, 'utf8'))
+      if (!/^company_demo_[0-9]+_[a-f0-9]{8}$/.test(prior.schema) || prior.baseUrl !== testPgUrl)
+        throw new Error('Sandbox PostgreSQL ownership mismatch; cleanup the original test service first')
+      schemaUrl = buildSchemaUrl(testPgUrl, prior.schema)
+    } else {
+      const created = await createPgTestSchema({ baseUrl: testPgUrl, prefix: 'company_demo' })
+      schemaUrl = created.schemaUrl
+      fs.writeFileSync(schemaFile, JSON.stringify({ schema: created.schema, baseUrl: testPgUrl }), { mode: 0o600 })
+      record('pg-fixture-created', { schema: created.schema, output: schemaFile })
+    }
+  }
+  const db = await openDatabaseAsync({ connectionString: schemaUrl, enableAggregator: false })
+  const closeDatabase = () => closeDatabaseAsync()
   const apiKeyStore = new ApiKeyStore({ db, hashSecret: 'company-local-fixture-only' })
   const project = path.join(sandbox, 'fixture')
   fs.mkdirSync(path.join(project, 'vms'), { recursive: true })
@@ -279,7 +302,7 @@ export async function startSandbox({ root, sandbox, record, port = 8791, install
   const handlePanel = createSandboxPanel({ db, project, accountQuota, apiKeyStore, json, readBody, record })
   const site = path.join(sandbox, 'site')
   if (!fs.existsSync(path.join(site, 'web/dist/index.html'))) {
-    closeDatabase()
+    await closeDatabase()
     throw new Error('Run company-local.mjs build before serve')
   }
   const server = http.createServer(async (req, res) => {
@@ -301,7 +324,7 @@ export async function startSandbox({ root, sandbox, record, port = 8791, install
   const close = async () => {
     server.closeAllConnections()
     await new Promise((resolve) => server.close(resolve))
-    closeDatabase()
+    await closeDatabase()
   }
   const stop = () => {
     void close().then(() => process.exit(0))

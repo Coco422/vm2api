@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { isClientStream } from '../../src/lib/protocol/convert.mjs'
+import { setActiveCodexRuntimeStore } from '../../src/lib/pool/codex-runtime-store.mjs'
 import {
   normalizeHealthProbeConfig,
   isHealthShape,
@@ -654,13 +655,20 @@ test('no openai_model leaves GPT probes to the pool', async () => {
 test('health probe streams include protocol-specific completion markers', () => {
   const snap = cachedSnap()
   const chat = formatHealthSse('openai.chat', { model: 'claude-haiku-4-5' }, snap, cfg)
+  assert.ok(chat.endsWith('\n\n'))
   const chatData = chat.split('\n').filter((l) => l.startsWith('data: '))
   assert.equal(chatData.at(-1), 'data: [DONE]')
   const finish = JSON.parse(chatData.at(-2).slice(6))
   assert.equal(finish.choices[0].finish_reason, 'stop')
   assert.ok(finish.usage && Number.isFinite(finish.usage.prompt_tokens))
 
+  const cmp = formatHealthSse('openai.completions', { model: 'gpt-3.5-turbo-instruct' }, snap, cfg)
+  assert.ok(cmp.endsWith('\n\n'))
+  const cmpData = cmp.split('\n').filter((l) => l.startsWith('data: '))
+  assert.equal(cmpData.at(-1), 'data: [DONE]')
+
   const resp = formatHealthSse('openai.responses', { model: 'gpt-5.4' }, snap, cfg)
+  assert.ok(resp.endsWith('\n\n'))
   const events = resp
     .split('\n')
     .filter((l) => l.startsWith('event: '))
@@ -677,6 +685,7 @@ test('health probe streams include protocol-specific completion markers', () => 
   assert.ok(completed.response.usage)
 
   const msg = formatHealthSse('anthropic.messages', hiBody, snap, cfg)
+  assert.ok(msg.endsWith('\n\n'))
   assert.match(msg, /event: message_stop/)
 })
 
@@ -936,4 +945,73 @@ test('runRealProbe supports single-model targeted reprobe', async () => {
   assert.equal(single.ok, true)
   assert.equal(single.model, 'claude-sonnet-4-6')
   monitor.stop()
+})
+
+test('selectHealthProbeTargets uses unified readVmTempPark and merged Codex runtime state (A13)', (t) => {
+  const now = Date.now()
+  t.after(() => setActiveCodexRuntimeStore(null))
+
+  // 1. Summary VM with top-level temp_unschedulable_* (no nested claude object) must be excluded on auth park.
+  // 2. VM with expired cooldown_until but active claude.temp_unschedulable_until must still be excluded.
+  const vms = [
+    {
+      id: 'vm-summary-parked',
+      platform: 'anthropic',
+      schedulable: true,
+      status: 'running',
+      has_token: true,
+      temp_unschedulable_until: now + 60_000,
+      temp_unschedulable_reason: 'authentication_failed_after_refresh',
+    },
+    {
+      id: 'vm-skewed-cool',
+      platform: 'anthropic',
+      schedulable: true,
+      status: 'running',
+      cooldown_until: now - 10_000,
+      cooldown_reason: 'quota_5h_header',
+      claude: {
+        has_access: true,
+        temp_unschedulable_until: now + 60_000,
+        temp_unschedulable_reason: 'authentication_failed_after_refresh',
+      },
+    },
+    {
+      id: 'vm-healthy',
+      platform: 'anthropic',
+      schedulable: true,
+      status: 'running',
+      has_token: true,
+    },
+  ]
+  assert.deepEqual(
+    selectHealthProbeTargets(vms, cfg, now, 'anthropic').map((v) => v.id),
+    ['vm-healthy'],
+  )
+
+  // 3. Raw Codex VM whose static vm.json looks healthy must honor live CodexRuntimeStore auth park / refresh error.
+  setActiveCodexRuntimeStore({
+    mergeVm(vm) {
+      if (vm.id === 'codex-live-parked') {
+        return {
+          ...vm,
+          temp_unschedulable_until: now + 60_000,
+          temp_unschedulable_reason: 'authentication_failed_after_refresh',
+        }
+      }
+      if (vm.id === 'codex-live-revoked') {
+        return { ...vm, refresh_error: 'oauth_revoked' }
+      }
+      return vm
+    },
+  })
+  const codexVms = [
+    { id: 'codex-live-parked', platform: 'openai', schedulable: true, status: 'running', has_token: true },
+    { id: 'codex-live-revoked', platform: 'openai', schedulable: true, status: 'running', has_token: true },
+    { id: 'codex-live-ok', platform: 'openai', schedulable: true, status: 'running', has_token: true },
+  ]
+  assert.deepEqual(
+    selectHealthProbeTargets(codexVms, cfg, now, 'openai').map((v) => v.id),
+    ['codex-live-ok'],
+  )
 })

@@ -42,9 +42,12 @@ function assertOfficial(body, { caller = '', full = false } = {}) {
   if (full) {
     assert.equal(blocks[2], OFFICIAL_303_HARNESS)
     assert.equal(blocks[3], '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__')
-    assert.equal(blocks.length, 4)
+    assert.equal(blocks[4].startsWith('When you use a pronoun for someone'), true)
+    assert.equal(blocks.length, 5)
   } else {
-    assert.equal(blocks.length, 2)
+    assert.equal(blocks[2], '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__')
+    assert.equal(blocks[3].startsWith('When you use a pronoun for someone'), true)
+    assert.equal(blocks.length, 4)
   }
   assert.equal(body.messages[0].role, 'user')
   const first = firstUserText(body)
@@ -60,7 +63,7 @@ function assertZero(body, { caller = '' } = {}) {
   assert.equal(blocks.length, caller ? 2 : 1)
   if (caller) assert.equal(blocks[1], caller)
   assert.match(blocks[0], /x-anthropic-billing-header:/)
-  assert.match(blocks[0], /prompt_version=<You are Claude Code, Anthropic's official CLI for Claude\.>/)
+  assert.match(blocks[0], /prompt=<You are Claude Code, Anthropic's official CLI for Claude\.>/)
   assert.ok(!blocks.some((text) => text === '\u200b' || text.startsWith('# Environment')))
   assert.ok(!blocks.some((text) => text.includes(CRS_OFFICIAL_AGENT_PROMPT.slice(0, 48))))
   assert.equal(firstUserText(body), HI)

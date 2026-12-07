@@ -6,21 +6,21 @@ import { EventEmitter } from 'node:events'
 import test from 'node:test'
 import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
 import { LiveLogCache } from '../../src/lib/cache/live-log-cache.mjs'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { armWriteBehind, flushWrites } from '../../src/lib/db/write-behind.mjs'
 
-function fixture(t, mode) {
+async function fixture(t, mode) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'request-owner-'))
-  const db = createDatabase({ dataDir: dir })
+  const { db, pgPool, close } = await openTestDatabase({ prefix: 'owner_keep' })
   const live = new LiveLogCache()
   const store = new RequestLogStore({ dataDir: dir, db, mode, cache: { liveLogs: live } })
   let current = 'A'
   store.repo.vmOwnerOf = () => current
   armWriteBehind(db)
-  t.after(() => {
+  t.after(async () => {
     flushWrites()
     armWriteBehind(null)
-    db.close()
+    await close()
     live.clearLocal()
     fs.rmSync(dir, { recursive: true, force: true })
   })
@@ -37,7 +37,7 @@ function fixture(t, mode) {
 
 for (const mode of ['normal', 'off']) {
   test(mode + ' bill retains authenticated caller across transfers before finish and commit', async (t) => {
-    const { store, live, transfer, visible } = fixture(t, mode)
+    const { store, live, transfer, visible } = await fixture(t, mode)
     const ctx = store.start({ headers: {}, apiKeyRecord: { user_id: 'A' } }, { vm_id: 'vm-1', owner_user_id: 'B' })
     transfer('B')
     store.updatePhase(ctx.request_id, { vm_id: 'vm-1', phase: 'streaming' })
@@ -58,7 +58,7 @@ for (const mode of ['normal', 'off']) {
 }
 
 test('late authentication binds live phases and the ledger; abort clears caller state', async (t) => {
-  const { store, live, transfer, visible } = fixture(t, 'normal')
+  const { store, live, transfer, visible } = await fixture(t, 'normal')
   const req = new EventEmitter()
   req.headers = {}
   const ctx = store.start(req)
@@ -80,7 +80,7 @@ test('late authentication binds live phases and the ledger; abort clears caller 
 })
 
 test('master keeps actual VM ownership; a non-VM request has no VM owner', async (t) => {
-  const { store, visible } = fixture(t, 'normal')
+  const { store, visible } = await fixture(t, 'normal')
   const master = store.start({ headers: {}, apiKeyKind: 'master' })
   store.updatePhase(master.request_id, { vm_id: 'vm-1' })
   assert.equal(await visible(master.request_id, 'A'), true)

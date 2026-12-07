@@ -1,7 +1,6 @@
 import { queryOptions } from '@tanstack/react-query'
 import type {
   OfficialCcBootstrapPayload,
-  SetupTokenSession,
   TestModelsPayload,
   VmCreateOptions,
   VmCredentialResponse,
@@ -28,7 +27,11 @@ export function vmsListQueryOptions(refetchInterval?: number) {
     queryKey: ['panel', 'vms'] as const,
     queryFn: async () => {
       const data = await api<VmsListResponse>('/api/panel/vms')
-      return { items: data.items || [], pool_queue: data.pool_queue }
+      return {
+        items: data.items || [],
+        pool_queue: data.pool_queue,
+        main_pools: data.main_pools,
+      }
     },
     ...(refetchInterval
       ? { refetchInterval, refetchOnWindowFocus: false }
@@ -129,12 +132,15 @@ export type CragCloudOrder = {
   order_id: string
   product: string
   sku: string
-  order_kind: 'purchase' | 'renewal'
+  order_kind: 'purchase' | 'renewal' | 'access_pass'
   slot_limit: number | 'unlimited'
   months: number
   amount_minor: number
   subtotal_minor: number
   discount_minor: number
+  access_pass_amount_minor?: number
+  renewable?: boolean
+  renewal_amount_minor?: number
   payment_method: string
   gateway_trade_no?: string | null
   code_id?: string | null
@@ -210,6 +216,7 @@ export type GeminiHostStatus = {
   used_slots: number | null
   available_slots: number | null
   reclaim_supported: boolean
+  reclaim_pending_count?: number
   quota_grants?: Array<{
     code_id?: string
     expires_at: number
@@ -341,22 +348,9 @@ export function testModelsQueryOptions(vmId: string) {
   })
 }
 
-export function setupTokenSessionQueryOptions(id: string, enabled = true) {
-  return queryOptions({
-    queryKey: ['panel', 'vm', id, 'setup-token-session'] as const,
-    queryFn: () =>
-      api<SetupTokenSession>(
-        `/api/panel/vms/${encodeURIComponent(id)}/oauth/setup-token-session`
-      ),
-    enabled: enabled && !!id,
-    staleTime: 10_000,
-    retry: false,
-  })
-}
-
 export function officialCcBootstrapQueryOptions(id: string, enabled = true) {
   return queryOptions({
-    queryKey: ['panel', 'official-cc-bootstrap', id] as const,
+    queryKey: ['panel', 'vm', id, 'official-cc'] as const,
     queryFn: () =>
       api<OfficialCcBootstrapPayload>(
         `/api/panel/vms/${encodeURIComponent(id)}/official-cc-bootstrap`
@@ -364,20 +358,6 @@ export function officialCcBootstrapQueryOptions(id: string, enabled = true) {
     enabled,
     refetchInterval: (query) =>
       query.state.data?.status?.status === 'running' ? 2500 : false,
-  })
-}
-
-export function vmOfficialCcQueryOptions(id: string) {
-  return queryOptions({
-    queryKey: ['panel', 'vm', id, 'official-cc'] as const,
-    queryFn: async () => {
-      const response = await api<OfficialCcBootstrapPayload>(
-        `/api/panel/vms/${encodeURIComponent(id)}/official-cc-bootstrap`
-      )
-      return response.status || null
-    },
-    refetchInterval: (query) =>
-      query.state.data?.status === 'running' ? 2500 : false,
   })
 }
 

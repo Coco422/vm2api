@@ -158,6 +158,14 @@ and `DO_NOT_TRACK`; on disable it writes the telemetry kill switches.
 `routing.telemetry.disable_nonessential_traffic` is `true` (which writes `"1"`).
 Other kernels retain their existing settings policy.
 
+For local custom-OS KVM slots, publishing telemetry also updates the slot's
+persistent `10-slot-preset.json`. A running guest must acknowledge that exact
+preset over the slot agent before the panel confirms policy publication. This
+also repairs stale presets during the post-upgrade fleet telemetry refresh,
+which republishes the saved policy without toggling it. A stopped slot gets
+the new preset at its next boot. Upload confirmation still requires an accepted
+batch from the running kernel.
+
 The panel checks `POST /internal/v1/telemetry/apply` and, only on a restart-required
 response, uses slot maintenance to drain requests, restart the selected CRAG
 kernel, verify again and restore the scheduling intent. Active native work or
@@ -176,6 +184,18 @@ to `run/telemetry-upload.log` (capped at 40 lines), and report actual
 CRAG workers without `crag_telemetry_upload_v1` continue to report
 `upload_confirmed: false`. The managed upload interval is not applied to CRAG's
 official Claude process.
+
+CRAG kernels advertising `crag_telemetry_audit_v1` instead store upload
+receipts in each slot's `CLAUDE_CONFIG_DIR/crag-telemetry/telemetry-upload.log`.
+The directory is owned by the slot user (`0700`) and the log is written with
+`0600`; the KVM runtime configuration directory keeps its original permissions.
+The panel reads these receipts over the authenticated kernel connection.
+Set `routing.telemetry.audit_retention_days` under Settings → Telemetry to `1`,
+`7` (default), or `30`. The kernel prunes expired receipts on startup, hourly
+while running, and when writing a receipt or shortening retention. This works
+with telemetry off and does not delete pending events or credentials. The log
+keeps at most 40 recent receipts. Older kernels still accept the original
+telemetry policy; they do not apply the new retention setting.
 
 ### Official initialization
 
@@ -253,3 +273,33 @@ isolation, refusal to claim success with a missing required file, and preservati
 of node machine ID, OAuth config, internal token, and credentials. No production
 account or telemetry switch was touched; real KVM and successful production-node
 publication remain separate verification boundaries.
+
+## Slot Machine Profile & Identity Controls
+
+- **Per-install HMAC pepper (`KIN_MACHINE_PROFILE_PEPPER`)**:
+  Account-bound 3-OS machine profiles (`darwin` / `win32` / `linux`) derive
+  seeds via HMAC-SHA256. Operators may set `KIN_MACHINE_PROFILE_PEPPER` (recommended
+  for multi-instance deployments so all control-plane replicas share the same
+  pepper). When unset, the control plane auto-generates a 32-byte random hex
+  secret on first use and persists it in the DB `settings` table under
+  `slot_machine_profile_pepper` (matching `panel_2fa_challenge_secret`), never
+  falling back to a hardcoded source constant.
+- **CRAG kernel capability gate (`slot_machine_profile_v1` / `>= 5.0.2`)**:
+  `run/kernel.json` top-level `machine_profile` and 3-OS `telemetry.identity`
+  overrides (which omit `dmi_dir`) are only emitted when the active CRAG v2
+  kernel advertises `slot_machine_profile_v1` or software version `>= 5.0.2`.
+  Older `crag-v2 <= 5.0.0` kernels retain legacy `telemetry.dmi_dir` and omit
+  `machine_profile`.
+- **Legacy slot preservation & traits rotation**:
+  Pre-existing slots with a legacy `fingerprint.device_id` / Linux identity are
+  never lazily overwritten on the request hot path unless explicitly opted in
+  (`machine_profile_opt_in: true` or `machine_profile_mode: "3os"`). Newly
+  created Claude slots opt in automatically, and `traits` rebuilds rotate
+  `profile_generation` + `profile_reseed_nonce` + persisted `slot_epoch`.
+- **One-way OS/Git persona rewrite (default OFF)**:
+  Reversible path/tool-ID/session-ID/commit-SHA isolation runs automatically on
+  slots with an active `machine_profile`, while one-way OS/Git persona text
+  rewriting (`Platform:`, `OS Version:`, `Shell:`, `Author:`, `Co-Authored-By:`,
+  `user.email=`, `# userEmail`) is OFF by default and requires explicit opt-in
+  (`KIN_SLOT_PERSONA_REWRITE=1`, `routing.slot_persona_rewrite: true`, or
+  `vm.machine_profile.persona_rewrite: true`).

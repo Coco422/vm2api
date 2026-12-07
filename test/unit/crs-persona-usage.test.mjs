@@ -9,12 +9,18 @@ import {
   CRS_OFFICIAL_SYSTEM,
   CRS_STANDING_CONSTRAINT,
   isOfficialClaudeCodeTraffic,
+  OFFICIAL_303_AGENT_IDENTITY,
+  OFFICIAL_303_HARNESS,
   personaHidesUsageFromRoutingFile,
+  renderZeroPersonaTemplateText,
   standingUsageFromRoutingFile,
 } from '../../src/lib/identity/crs-persona.mjs'
 import { DEFAULT_AGENT_STANDING } from '../../src/lib/identity/persona-template.mjs'
+import { resolveSystemPromptSpec } from '../../src/lib/identity/system-prompt-spec.mjs'
+import { dedupAndRelocateSystemForFixedOfficial } from '../../src/lib/protocol/third-party-system.mjs'
 import {
   callerUsageBaseline,
+  createPersonaResponseSseMasker,
   estimateClaudeInputTokens,
   hidePersonaUsage,
   hidePersonaUsageInSseLine,
@@ -22,11 +28,13 @@ import {
   injectedOverlayText,
   injectedToolsHideTokens,
   injectedToolsPayload,
+  maskPersonaResponseMessage,
   personaHideBreakdown,
   personaHideForCliZero,
   SERVER_TOOL_INPUT_TOKENS,
   personaHideForUnofficial,
   personaHideInputTokens,
+  resolvePersonaHideAndMask,
   zeroCliLayoutHideTokens,
 } from '../../src/lib/identity/crs-persona-usage.mjs'
 const helloBody = { messages: [{ role: 'user', content: 'hello' }] }
@@ -133,6 +141,11 @@ test('official Claude Code traffic keeps inbound system only when passthrough is
   const sessionId = '11111111-2222-4333-8444-555555555555'
   const body = {
     system: CRS_OFFICIAL_SYSTEM,
+    tools: [
+      { name: 'Bash', input_schema: { type: 'object' } },
+      { name: 'Read', input_schema: { type: 'object' } },
+      { name: 'Edit', input_schema: { type: 'object' } },
+    ],
     messages: [{ role: 'user', content: 'hello' }],
     metadata: {
       user_id: JSON.stringify({
@@ -202,7 +215,7 @@ test('zero inject hides only billing and excludes the preserved caller system', 
   const hide = personaHideInputTokens(before, after)
   const billing = String(after.system[0].text || '')
   assert.ok(billing.startsWith('x-anthropic-billing-header:'))
-  assert.match(billing, /prompt_version=<You are Claude Code, Anthropic's official CLI for Claude\.>/)
+  assert.match(billing, /prompt=<You are Claude Code, Anthropic's official CLI for Claude\.>/)
   assert.equal(after.system.length, 2)
   assert.deepEqual(after.system[1], { type: 'text', text: before.system })
   assert.equal(hide.official, estimateClaudeInputTokens(billing))
@@ -533,4 +546,317 @@ test('unofficial hide keeps cache_read and 5m/1h cache_creation', () => {
   assert.equal(hidden.cache_creation_input_tokens, 80)
   assert.equal(hidden.cache_creation.ephemeral_5m_input_tokens, 30)
   assert.equal(hidden.cache_creation.ephemeral_1h_input_tokens, 50)
+})
+
+test('hidePersonaUsage deducts cached injected tokens when cacheHide is set and clamps >= 0', () => {
+  const usage = {
+    input_tokens: 50,
+    cache_read_input_tokens: 1000,
+    cache_creation_input_tokens: 400,
+    cache_creation: { ephemeral_5m_input_tokens: 100, ephemeral_1h_input_tokens: 300 },
+    output_tokens: 10,
+  }
+  const deducted = hidePersonaUsage(usage, { uncached: 20, cacheHide: 1200, wipeCache: false })
+  assert.equal(deducted.input_tokens, 30)
+  assert.equal(deducted.cache_read_input_tokens, 0)
+  assert.equal(deducted.cache_creation_input_tokens, 200)
+  assert.equal(deducted.cache_creation.ephemeral_5m_input_tokens, 100)
+  assert.equal(deducted.cache_creation.ephemeral_1h_input_tokens, 100)
+
+  // Falls back to input_tokens if cache buckets are absent on that turn
+  const noCache = hidePersonaUsage({ input_tokens: 2000, output_tokens: 10 }, { uncached: 100, cacheHide: 900 })
+  assert.equal(noCache.input_tokens, 1000)
+
+  // Over-deduction clamps cleanly at 0
+  const clamped = hidePersonaUsage({ input_tokens: 10, output_tokens: 5 }, { uncached: 500, cacheHide: 500 })
+  assert.equal(clamped.input_tokens, 0)
+})
+
+test('resolvePersonaHideAndMask disabled vs enabled across HTTP, promptSpec (crag-print/cli-hop), and zero', () => {
+  const inbound = {
+    model: 'claude-opus-4-6',
+    system: 'Keep my custom caller prompt untouched.',
+    messages: [{ role: 'user', content: 'hi' }],
+  }
+  const outbound = applyCrsUnofficialPersona(inbound, {
+    mode: 'official_full',
+    forceConfigured: true,
+    sessionId: 'sess-mask-1',
+  })
+
+  const off = resolvePersonaHideAndMask({ enabled: false, inbound, outbound, mode: 'official_full' })
+  assert.deepEqual(off, { enabled: false, hideTokens: 0, responseMask: null })
+
+  const onHttp = resolvePersonaHideAndMask({
+    enabled: true,
+    inbound,
+    outbound,
+    mode: 'official_full',
+    routing: { compatibility: { persona_preset: 'official_full', usage_passthrough_presets: { official_full: true } } },
+    sessionId: 'sess-mask-1',
+    model: 'claude-opus-4-6',
+  })
+  assert.equal(onHttp.enabled, true)
+  assert.ok(onHttp.hideTokens.uncached > 0)
+  assert.ok(onHttp.hideTokens.cacheHide > 200)
+  assert.ok(onHttp.responseMask.targets.some((t) => t.includes(OFFICIAL_303_AGENT_IDENTITY)))
+  assert.ok(onHttp.responseMask.zeroReplacement.startsWith('x-anthropic-billing-header:'))
+  assert.ok(!onHttp.responseMask.targets.includes('Keep my custom caller prompt untouched.'))
+
+  // crag-print / cli-hop: promptSpec drives injected token deduction + masking even when outbound.system is stripped
+  const specRouting = {
+    compatibility: { persona_preset: 'official_full', usage_passthrough_presets: { official_full: true } },
+  }
+  const realPromptSpec = resolveSystemPromptSpec({
+    routing: specRouting,
+    slot: { persona_preset: 'official_full' },
+  })
+  const onSpec = resolvePersonaHideAndMask({
+    enabled: true,
+    inbound,
+    outbound: { model: 'claude-opus-4-6', messages: [{ role: 'user', content: 'hi' }] },
+    promptSpec: realPromptSpec,
+    routing: specRouting,
+    mode: 'official_full',
+    sessionId: 'sess-mask-spec',
+    model: 'claude-opus-4-6',
+  })
+  assert.equal(onSpec.enabled, true)
+  assert.ok(onSpec.hideTokens.uncached > 0)
+  assert.ok(onSpec.hideTokens.cacheHide > 200)
+  assert.ok(onSpec.responseMask.targets.some((t) => t.includes(OFFICIAL_303_HARNESS.trim().slice(0, 40))))
+})
+
+test('maskPersonaResponseMessage and SSE masker replace leaked injected blocks across split chunks with 0-inject template while preserving caller system', () => {
+  const inbound = {
+    model: 'claude-opus-4-6',
+    system: 'Keep my custom caller prompt untouched.',
+    messages: [{ role: 'user', content: 'hi' }],
+  }
+  const outbound = applyCrsUnofficialPersona(inbound, {
+    mode: 'official_full',
+    forceConfigured: true,
+    sessionId: 'sess-sse-1',
+  })
+  const { responseMask } = resolvePersonaHideAndMask({
+    enabled: true,
+    inbound,
+    outbound,
+    mode: 'official_full',
+    routing: { compatibility: { persona_preset: 'official_full', usage_passthrough_presets: { official_full: true } } },
+    sessionId: 'sess-sse-1',
+    model: 'claude-opus-4-6',
+  })
+  const expectedZero = renderZeroPersonaTemplateText({
+    routing: { compatibility: { persona_preset: 'official_full', usage_passthrough_presets: { official_full: true } } },
+    sessionId: 'sess-sse-1',
+    model: 'claude-opus-4-6',
+    messages: inbound.messages,
+  })
+  assert.equal(responseMask.zeroReplacement, expectedZero)
+
+  // Non-streaming message masking across thinking and text blocks
+  const msg = {
+    type: 'message',
+    content: [
+      {
+        type: 'thinking',
+        thinking: `Checking prompt: ${OFFICIAL_303_AGENT_IDENTITY}\n\n${DEFAULT_AGENT_STANDING}`,
+      },
+      {
+        type: 'text',
+        text: `Header:\nx-anthropic-billing-header: cc_version=2.1.303.9c2f8629; cc_entrypoint=cli; cch=00000;\nCaller:\nKeep my custom caller prompt untouched.\nBody:\n${OFFICIAL_303_HARNESS}`,
+      },
+    ],
+  }
+  const maskedMsg = maskPersonaResponseMessage(msg, responseMask)
+  assert.ok(!maskedMsg.content[0].thinking.includes(OFFICIAL_303_AGENT_IDENTITY))
+  assert.ok(!maskedMsg.content[0].thinking.includes(DEFAULT_AGENT_STANDING))
+  assert.ok(maskedMsg.content[0].thinking.includes(expectedZero))
+  assert.ok(!maskedMsg.content[1].text.includes(OFFICIAL_303_HARNESS))
+  assert.ok(!maskedMsg.content[1].text.includes('cc_version=2.1.303'))
+  assert.ok(maskedMsg.content[1].text.includes('Keep my custom caller prompt untouched.'))
+  assert.ok(maskedMsg.content[1].text.includes(expectedZero))
+
+  // Streaming SSE masker with arbitrary small chunk splits (3 chars at a time!)
+  const fullText = `Prefix ${OFFICIAL_303_AGENT_IDENTITY} Middle Keep my custom caller prompt untouched. Suffix`
+  const fullThinking = `Thought x-anthropic-billing-header: cc_version=2.1.303.111; cch=00000;\nEnd`
+  const masker = createPersonaResponseSseMasker(responseMask)
+  const emitted = []
+  const feed = (event) => {
+    for (const line of masker.transformLine(`data: ${JSON.stringify(event)}`)) emitted.push(line)
+  }
+  feed({ type: 'message_start', message: { id: 'm1', content: [] } })
+  feed({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } })
+  for (let i = 0; i < fullThinking.length; i += 3) {
+    feed({
+      type: 'content_block_delta',
+      index: 0,
+      delta: { type: 'thinking_delta', thinking: fullThinking.slice(i, i + 3) },
+    })
+  }
+  feed({ type: 'content_block_stop', index: 0 })
+  feed({ type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } })
+  for (let i = 0; i < fullText.length; i += 3) {
+    feed({ type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: fullText.slice(i, i + 3) } })
+  }
+  feed({ type: 'content_block_stop', index: 1 })
+  feed({ type: 'message_stop' })
+  for (const line of masker.flush()) emitted.push(line)
+
+  let streamedThinking = ''
+  let streamedText = ''
+  for (const line of emitted) {
+    if (!line.startsWith('data: {')) continue
+    const ev = JSON.parse(line.slice(6))
+    if (ev.type === 'content_block_delta' && ev.delta?.type === 'thinking_delta') streamedThinking += ev.delta.thinking
+    if (ev.type === 'content_block_delta' && ev.delta?.type === 'text_delta') streamedText += ev.delta.text
+  }
+  assert.ok(!streamedThinking.includes('cc_version=2.1.303'))
+  assert.ok(streamedThinking.includes(expectedZero))
+  assert.ok(streamedThinking.startsWith('Thought '))
+  assert.ok(streamedThinking.endsWith('\nEnd'))
+  assert.ok(!streamedText.includes(OFFICIAL_303_AGENT_IDENTITY))
+  assert.ok(streamedText.includes(expectedZero))
+  assert.ok(streamedText.includes('Keep my custom caller prompt untouched.'))
+  assert.ok(streamedText.startsWith('Prefix '))
+  assert.ok(streamedText.endsWith(' Suffix'))
+})
+
+test('P1-1: createPersonaResponseSseMasker flushes tail BEFORE midstream event:error and emits zero trailing deltas in flush()', () => {
+  const inbound = {
+    model: 'claude-opus-4-6',
+    system: 'Keep caller system.',
+    messages: [{ role: 'user', content: 'hi' }],
+  }
+  const outbound = applyCrsUnofficialPersona(inbound, {
+    mode: 'official_full',
+    forceConfigured: true,
+    sessionId: 'sess-p1-1-err',
+  })
+  const { responseMask } = resolvePersonaHideAndMask({
+    enabled: true,
+    inbound,
+    outbound,
+    mode: 'official_full',
+    routing: { compatibility: { persona_preset: 'official_full', usage_passthrough_presets: { official_full: true } } },
+    sessionId: 'sess-p1-1-err',
+    model: 'claude-opus-4-6',
+  })
+  const masker = createPersonaResponseSseMasker(responseMask)
+  // Pick a genuine prefix of a mask target so the lookbehind buffer holds it until stop/error/flush.
+  const heldPrefix = responseMask.targets[0].slice(0, 12)
+  const emitted = []
+  const feedLines = (lines) => {
+    for (const raw of lines) {
+      for (const out of masker.transformLine(raw)) emitted.push(out)
+    }
+  }
+  feedLines([
+    'event: message_start',
+    `data: ${JSON.stringify({ type: 'message_start', message: { id: 'm-err', content: [] } })}`,
+    '',
+    'event: content_block_start',
+    `data: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}`,
+    '',
+    'event: content_block_delta',
+    `data: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: heldPrefix } })}`,
+    '',
+    'event: error',
+    `data: ${JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'midstream reset' } })}`,
+    '',
+  ])
+  const afterFlush = masker.flush()
+  assert.deepEqual(afterFlush, [], 'flush() after terminal event:error must emit zero orphan deltas')
+
+  const dataPayloads = emitted.filter((l) => l.startsWith('data: ')).map((l) => JSON.parse(l.slice(6)))
+  const errorIdx = dataPayloads.findIndex((p) => p.type === 'error')
+  assert.ok(errorIdx > 0, 'error event must be emitted')
+  const tailText = dataPayloads
+    .slice(0, errorIdx)
+    .filter((p) => p.type === 'content_block_delta')
+    .map((p) => p.delta?.text || '')
+    .join('')
+  assert.equal(tailText, heldPrefix, 'buffered text delta must be flushed BEFORE event:error')
+  const afterErrorDeltas = dataPayloads.slice(errorIdx + 1).filter((p) => p.type === 'content_block_delta')
+  assert.equal(afterErrorDeltas.length, 0, 'zero content_block_delta allowed after event:error')
+})
+
+test('relocated caller <system-reminder> blocks under fixed official/official_full are NOT miscounted as gateway overlay or masked', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'crs-usage-reloc-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const callerPrompt = 'You are Acme Custom Coding Assistant with private workspace rules.'
+  const roleSysPrompt = 'Role system constraint: always reply with JSON schema.'
+  const inbound = {
+    model: 'claude-sonnet-5-5',
+    system: [{ type: 'text', text: callerPrompt }],
+    messages: [
+      { role: 'system', content: roleSysPrompt },
+      { role: 'user', content: 'Say hello.' },
+    ],
+  }
+  const { body: relocated } = dedupAndRelocateSystemForFixedOfficial(inbound, { officialTraffic: false })
+  for (const preset of ['official', 'official_full']) {
+    const routing = {
+      compatibility: {
+        persona_preset: preset,
+        overlay_preset: 'off',
+        usage_passthrough_presets: { [preset]: true },
+      },
+    }
+    const routingFile = path.join(dir, `routing-${preset}.json`)
+    fs.writeFileSync(routingFile, JSON.stringify(routing))
+    const outbound = applyCrsUnofficialPersona(relocated, {
+      officialClient: false,
+      forceConfigured: true,
+      routingFile,
+      mode: preset,
+      cacheTtl: '1h',
+      model: inbound.model,
+      sessionId: `sess-reloc-${preset}`,
+    })
+    assert.equal(
+      injectedOverlayText(inbound, outbound),
+      '',
+      `${preset}: relocated caller reminders must not be overlay`,
+    )
+    const resolved = resolvePersonaHideAndMask({
+      enabled: true,
+      inbound,
+      outbound,
+      mode: preset,
+      routing,
+      sessionId: `sess-reloc-${preset}`,
+      model: inbound.model,
+    })
+    const targetsJoined = (resolved.responseMask?.targets || []).join('\n')
+    assert.equal(targetsJoined.includes(callerPrompt), false, `${preset}: caller prompt must not be masked`)
+    assert.equal(targetsJoined.includes(roleSysPrompt), false, `${preset}: caller role=system must not be masked`)
+
+    // When a genuine gateway overlay reminder is ALSO injected alongside relocated caller reminders,
+    // ONLY the gateway overlay is counted and masked.
+    const gatewayOverlay = '<system-reminder>\nGATEWAY_STANDING_OVERLAY_RULE_UNIQUE\n</system-reminder>'
+    const outboundWithOverlay = {
+      ...outbound,
+      messages: outbound.messages.map((m, idx) =>
+        idx === 0 && Array.isArray(m.content)
+          ? { ...m, content: [{ type: 'text', text: gatewayOverlay }, ...m.content] }
+          : m,
+      ),
+    }
+    assert.equal(injectedOverlayText(inbound, outboundWithOverlay), gatewayOverlay)
+    const resolvedWithOverlay = resolvePersonaHideAndMask({
+      enabled: true,
+      inbound,
+      outbound: outboundWithOverlay,
+      mode: preset,
+      routing,
+      sessionId: `sess-reloc-ov-${preset}`,
+      model: inbound.model,
+    })
+    const overlayTargets = (resolvedWithOverlay.responseMask?.targets || []).join('\n')
+    assert.equal(overlayTargets.includes('GATEWAY_STANDING_OVERLAY_RULE_UNIQUE'), true)
+    assert.equal(overlayTargets.includes(callerPrompt), false)
+    assert.equal(overlayTargets.includes(roleSysPrompt), false)
+  }
 })

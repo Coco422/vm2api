@@ -27,6 +27,7 @@ import { meQueryOptions } from '@/features/auth/queries'
 import { routingQueryOptions } from '@/features/settings/queries'
 import { ActiveSessionsList } from './active-sessions-list'
 import {
+  DEFAULT_HIDDEN_COLUMNS,
   readHiddenColumns,
   writeHiddenColumns,
   type LogsTableColumn,
@@ -43,8 +44,8 @@ import {
 import { LogsFullscreen } from './logs-fullscreen'
 import {
   LOGS_QUERY_KEY,
-  USAGE_LOGS_QUERY_KEY,
   logStatsQueryOptions,
+  refreshUsageLogsQueries,
 } from './queries'
 import {
   activeFilterCount,
@@ -82,7 +83,9 @@ export function LogsPage() {
   const [exportOpen, setExportOpen] = useState(false)
   const [detail, setDetail] = useState<DetailState | null>(null)
   const [mutedOverride, setMutedOverride] = useState<string[] | null>(null)
-  const [hiddenColumns, setHiddenColumns] = useState<LogsTableColumn[]>([])
+  const [hiddenColumns, setHiddenColumns] = useState<LogsTableColumn[]>(
+    () => DEFAULT_HIDDEN_COLUMNS
+  )
   useEffect(() => {
     if (user) setHiddenColumns(readHiddenColumns(user))
   }, [user])
@@ -131,14 +134,14 @@ export function LogsPage() {
       applyFilters({ ...filters, errorClass: undefined })
     // 非 admin 只存本地，不触发 PUT（后端 ACL 只放行 GET）。
     if (role === 'admin') saveMuted.mutate(next)
-    void qc.invalidateQueries({ queryKey: USAGE_LOGS_QUERY_KEY })
+    void refreshUsageLogsQueries(qc)
     void qc.invalidateQueries({ queryKey: LOGS_QUERY_KEY })
   }
 
   async function handleRefresh() {
     setIsRefreshing(true)
     await Promise.all([
-      qc.invalidateQueries({ queryKey: USAGE_LOGS_QUERY_KEY }),
+      refreshUsageLogsQueries(qc),
       qc.invalidateQueries({ queryKey: logStatsQueryOptions(since).queryKey }),
     ])
     setTimeout(() => setIsRefreshing(false), 500)
@@ -225,6 +228,7 @@ export function LogsPage() {
     filters.model ? `模型 ${filters.model}` : null,
     filters.sessionId ? `会话 ${filters.sessionId}` : null,
     filters.endpoint ? `端点 ${filters.endpoint}` : null,
+    filters.q ? `关键词 ${filters.q}` : null,
     filterCount > 0 ? `共 ${filterCount} 项筛选` : null,
   ]
     .filter(Boolean)
@@ -236,7 +240,7 @@ export function LogsPage() {
       description={VIEW_DESCRIPTIONS.logs}
       fluid
     >
-      <div className='space-y-3'>
+      <div className='space-y-2.5 sm:space-y-3'>
         <ActiveSessionsList
           maxHeight='200px'
           autoRefreshEnabled={!isFullscreen && isAutoRefresh}
@@ -259,11 +263,19 @@ export function LogsPage() {
                 errorClass: id === errorClass ? undefined : id,
               })
             }
+            onSelectVm={
+              isAdmin
+                ? (vmId) => {
+                    applyFilters({ ...filters, vmId })
+                    setIsFilterOpen(true)
+                  }
+                : undefined
+            }
           />
         ) : null}
         {filterCount > 0 ? <UsageLogsStatsPanel filters={apiFilters} /> : null}
         <Collapsible open={isFilterOpen} onOpenChange={setIsFilterOpen}>
-          <div className='flex items-center justify-between gap-3'>
+          <div className='flex flex-wrap items-center justify-between gap-2 sm:gap-3'>
             <CollapsibleTrigger asChild>
               <button
                 type='button'
@@ -287,7 +299,7 @@ export function LogsPage() {
                 />
               </button>
             </CollapsibleTrigger>
-            <div className='flex items-center gap-1'>
+            <div className='flex flex-wrap items-center gap-1'>
               {isAdmin ? (
                 <Button
                   variant='outline'
@@ -347,7 +359,7 @@ export function LogsPage() {
             forceMount
             className={cn(!isFilterOpen && 'hidden')}
           >
-            <div className='mt-3 rounded-lg border border-border/60 bg-card p-4'>
+            <div className='mt-3 rounded-lg border border-border/60 bg-card p-3 sm:p-4'>
               <UsageLogsFilters
                 isAdmin={isAdmin}
                 filters={filters}

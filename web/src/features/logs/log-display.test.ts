@@ -1,27 +1,40 @@
 import type { ProviderChainItem, UsageLogRow } from '@/types/panel-usage-logs'
 import { describe, expect, it } from 'vitest'
+import { ERROR_CLASS_TONE, errorClassTone } from '@/lib/log-tone'
 import {
   queueWaitMs,
   cacheCostSplit,
   cacheWriteSplit,
+  chainItemName,
   chainItemStatus,
+  clientSessionLabel,
   dedupeUsageLogs,
+  displayInputTokens,
+  displayTotalTokens,
   finalChainItem,
+  finalProviderName,
   formatShortDistance,
   isGeminiTierEquivalentModel,
   isInFlightLog,
+  isStickySelectionReason,
   latencySegments,
   livePhaseBadgeClass,
   livePhaseLabel,
   liveProviderName,
   logRowKey,
+  providerDotClass,
   resolveLiveMeta,
   resolveModelAuditDisplay,
   segmentWidth,
+  selectionReasonLabel,
+  slotCodeFromLog,
   statusBadgeClass,
   statusBadgeTooltip,
+  stopReasonLabel,
+  terminalStateLabel,
   thinkingEffortBadgeClass,
   unitPricePerMillion,
+  viaLabel,
 } from './log-display'
 import {
   activeFilterCount,
@@ -514,5 +527,165 @@ describe('in-flight log helpers and stable row key', () => {
     ])
     expect(deduped).toHaveLength(1)
     expect(deduped[0].id).toBe('log_final')
+  })
+
+  it('maps gateway_protocol error class to caution tone instead of bad fallback', () => {
+    expect(ERROR_CLASS_TONE.gateway_protocol).toBe('caution')
+    expect(
+      errorClassTone({
+        error_class: 'gateway_protocol',
+        error_label: '协议不兼容',
+      })
+    ).toMatchObject({
+      key: 'gateway_protocol',
+      cls: 'caution',
+      label: '协议不兼容',
+    })
+  })
+
+  it('prefers vmCode in log display helpers, strips double gemini prefix, and classifies provider dots', () => {
+    expect(
+      slotCodeFromLog({
+        vmCode: 'g-01',
+        vmId: 'gemini:gemini-abc123',
+        vmName: 'Gemini One',
+        providerName: 'alice@gmail.com',
+      })
+    ).toBe('g-01')
+    expect(
+      slotCodeFromLog({
+        vmId: 'gemini:gemini-abc123',
+      })
+    ).toBe('gemini-abc123')
+    expect(providerDotClass('vm-a-01')).toContain('--tier-pro-solid')
+    expect(providerDotClass('vm-c-02')).toContain('--tier-codex-solid')
+    expect(providerDotClass('g-03')).toContain('--tier-gemini-solid')
+    expect(providerDotClass('custom')).toBeNull()
+
+    const chainAttempt = attempt({
+      attemptNumber: 1,
+      vmCode: 'vm-a-05',
+      vmId: 'vm-05',
+      vmName: 'Slot 5',
+      downstreamCommitted: true,
+    })
+    expect(chainItemName(chainAttempt)).toBe('vm-a-05')
+    expect(
+      finalProviderName({
+        vmCode: 'vm-a-05',
+        vmId: 'vm-05',
+        vmName: 'Slot 5',
+        providerName: 'a@b.com',
+        providerChain: [chainAttempt],
+      } as unknown as UsageLogRow)
+    ).toBe('vm-a-05')
+    expect(
+      liveProviderName({
+        createdAt: '2026-11-28T00:00:00Z',
+        attemptCount: 1,
+        ttftMs: null,
+        vmId: 'gemini:gemini-1',
+        vmCode: 'g-02',
+        accountId: null,
+        _live: {
+          phase: 'streaming',
+          vm_code: 'g-02',
+          vm_id: 'gemini:gemini-1',
+        },
+      } as unknown as UsageLogRow)
+    ).toBe('g-02')
+  })
+
+  it('provides non-2xx error badge tooltips, zh-CN labels, and full-text q filter roundtrip', () => {
+    expect(
+      statusBadgeTooltip(429, 'upstream_error', 'rate_limit', '触发限流')
+    ).toBe('触发限流（rate_limit）')
+    expect(statusBadgeTooltip(503, null, null, null)).toBe('HTTP 503')
+    expect(selectionReasonLabel('failover')).toBe('故障切换')
+    expect(selectionReasonLabel('rust-scheduler')).toBe('Rust 调度器')
+    expect(selectionReasonLabel('session_hit')).toBe('粘性会话')
+    expect(selectionReasonLabel('session_hit_after_wait')).toBe(
+      '粘性会话（排队后命中）'
+    )
+    expect(selectionReasonLabel('session_stand_in_hit')).toBe(
+      '粘性会话（替代节点）'
+    )
+    expect(terminalStateLabel('failed_retryable')).toBe('可重试失败')
+    expect(stopReasonLabel('end_turn')).toContain('正常结束')
+    expect(livePhaseLabel('upstream')).toBe('请求中')
+    expect(livePhaseBadgeClass('upstream')).toContain('bg-cyan-100')
+    expect(viaLabel('craggemini')).toBe('CRAGGemini (craggemini)')
+    expect(viaLabel('gemini_api_key')).toBe('Gemini API Key (gemini_api_key)')
+    expect(viaLabel('codex-search')).toBe('Codex 搜索 (codex-search)')
+    expect(viaLabel('codex-images')).toBe('Codex 图像 (codex-images)')
+    expect(viaLabel('crag-gemini')).toContain('CRAGGemini')
+
+    const validated = validateLogsSearch({ q: '  rate_limit  ' })
+    expect(validated.q).toBe('rate_limit')
+    const filters = searchToFilters(validated)
+    expect(activeFilterCount(filters)).toBe(1)
+    expect(filtersToSearch(filters)).toEqual({ q: 'rate_limit' })
+    const apiFilters = filtersToApi(filters, [])
+    expect(apiFilters.q).toBe('rate_limit')
+    expect(usageLogFiltersQuery(apiFilters).get('q')).toBe('rate_limit')
+  })
+
+  it('labels Gemini requests without a client session as 第三方', () => {
+    const row = {
+      clientSessionId: null,
+      vmId: 'gemini:gemini-1',
+      model: 'gemini-3-flash',
+      originalModel: null,
+    }
+    expect(clientSessionLabel(row)).toBe('第三方')
+    // Rejected before an account was picked.
+    expect(clientSessionLabel({ ...row, vmId: null })).toBe('第三方')
+    expect(clientSessionLabel({ ...row, clientSessionId: 'abc' })).toBe('abc')
+    expect(
+      clientSessionLabel({ ...row, vmId: 'vm-a-01', model: 'claude-opus-5' })
+    ).toBeNull()
+  })
+
+  it.each([
+    ['sticky', true],
+    ['session_hit', true],
+    ['session_hit_after_wait', true],
+    ['session_stand_in_hit', true],
+    ['tier_ranked', false],
+    ['machine_home_hit', false],
+    ['subagent_follow_parent', false],
+    [null, false],
+    [undefined, false],
+    ['', false],
+  ])('classifies sticky selection reason %s as %s', (reason, expected) => {
+    expect(isStickySelectionReason(reason)).toBe(expected)
+  })
+
+  it('computes displayInputTokens and displayTotalTokens including cached and hidden injected prompt tokens', () => {
+    expect(
+      displayInputTokens({
+        inputTokens: 13,
+        cacheCreationInputTokens: 12400,
+        cacheReadInputTokens: 0,
+      })
+    ).toBe(12413)
+    expect(
+      displayInputTokens({
+        inputTokens: 13,
+        cacheCreationInputTokens: 0,
+        cacheReadInputTokens: 0,
+        actualInputTokens: 11813,
+      })
+    ).toBe(11813)
+    expect(
+      displayTotalTokens({
+        totalTokens: 33,
+        inputTokens: 13,
+        outputTokens: 20,
+        cacheCreationInputTokens: 0,
+        cacheReadInputTokens: 0,
+        actualInputTokens: 11813,
+      })
+    ).toBe(11833)
   })
 })

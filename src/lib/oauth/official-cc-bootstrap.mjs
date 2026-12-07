@@ -20,40 +20,26 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import {
-  parseVmIndex,
-  containerName,
-  officialCcUidGid,
-  syncNativeTelemetry,
-  isSlotProxyDesynced,
-} from '../vm/vm-runtime.mjs'
+import { containerName, officialCcUidGid, syncNativeTelemetry, isSlotProxyDesynced } from '../vm/vm-runtime.mjs'
 import { slotMemory } from '../vm/machine-spec.mjs'
 import { isKvmRuntime } from '../vm/runtime-kind.mjs'
 import { isCustomKvmMode } from '../vm/custom-os-runtime.mjs'
 import { slotExecArgv } from '../vm/slot-exec.mjs'
 import { reloadSlotReady } from '../vm/slot-runtime.mjs'
-import {
-  hasAccessPresence,
-  hasRefreshPresence,
-  needsRefresh,
-  readWorkerCredentialFile,
-  ensureOfficialCredentialLink,
-} from './oauth-credentials.mjs'
+import { needsRefresh, readWorkerCredentialFile, ensureOfficialCredentialLink } from './oauth-credentials.mjs'
 import { canOfficialCc, credentialModeOfVm } from './credential-mode.mjs'
 import { ensureWorkerCredential } from '../transport/go-worker-client.mjs'
-import { inferTierFromOfficialStats, parseOfficialCcStats, tierFromOauthProfile } from './official-cc-stats.mjs'
-import { flattenOauthIdentity } from './oauth-identity.mjs'
+import { inferTierFromOfficialStats, parseOfficialCcStats } from './official-cc-stats.mjs'
+import { flattenOauthIdentity, oauthSubscriptionFromProfile } from './oauth-identity.mjs'
 import { defaultSeedPolicy } from '../protocol/seed-policy.mjs'
 import { applyOfficialFingerprintToVm, readOfficialCcIdentity } from '../identity/official-fingerprint.mjs'
 import { writeSlotSeedFiles, inferProjectRootFromCliHome } from '../vm/slot-seed.mjs'
 import { applyNativeTelemetry } from '../vm/fleet-update.mjs'
 import { atomicWriteJson, listVmRecordFiles } from '../vm/vm-file.mjs'
 import {
-  LOCAL_CRAG_CLAUDE,
-  REMOTE_CRAG_CLAUDE,
   normalizeOfficialCcInference,
+  resolveActiveCragClaude,
   resolveOfficialCcInference,
-  slotLocalCragClaude,
 } from '../vm/slot-engine.mjs'
 import { slotHome, slotUser } from '../vm/slot-identity.mjs'
 import { getVm } from '../vm/vm-registry.mjs'
@@ -345,7 +331,7 @@ export function officialCcArchMismatch(projectRoot, vm, options = {}) {
   if (!hostArch) return null
   let slotArch = ''
   if (projectRoot && vm.id) {
-    slotArch = elfMachineArch(officialCcNativeCli(officialCcHome(projectRoot, vm.id)))
+    slotArch = elfMachineArch(officialCcNativeCli(officialCcHome(projectRoot, vm.id), { projectRoot, vm }))
   }
   if (!slotArch) {
     slotArch = cragSlotArch(projectRoot, vm, options)
@@ -409,14 +395,27 @@ function readOfficialCcStderrSnippet(errFile, maxBytes = 16384) {
   }
 }
 
-export function buildOfficialCcResidentLaunch({ vmId, uid, gid, timezone, locale, vm }) {
+export function buildOfficialCcResidentLaunch({
+  vmId,
+  uid,
+  gid,
+  timezone,
+  locale,
+  vm,
+  projectRoot = '',
+  homeDir = '',
+}) {
   const targetVm = vm || { id: vmId }
   const host = slotHost(targetVm)
   const userHome = slotHome(targetVm)
   const userName = slotUser(targetVm)
   const execUser = resolveOfficialCcExecUser(targetVm, host, uid, gid)
   const execIds = splitUidGid(execUser, uid, gid)
-  const bin = host.bakedKernel ? REMOTE_CRAG_CLAUDE : slotLocalCragClaude(targetVm)
+  const resolvedHomeDir = homeDir || (projectRoot && targetVm.id ? officialCcHome(projectRoot, targetVm.id) : '')
+  const bin = resolveActiveCragClaude(projectRoot, targetVm, {
+    bakedKernel: host.bakedKernel,
+    homeDir: resolvedHomeDir,
+  }).bin
   const execArgv = slotExecArgv(targetVm, wrapOfficialCcNoCoreCmd([bin]), {
     user: execUser,
     env: [
@@ -459,7 +458,7 @@ export function startOfficialCcResidentProcess({ vmId, projectRoot, uid, gid, ti
   const runDir = officialCcRunDir(projectRoot, vmId)
   fs.mkdirSync(runDir, { recursive: true, mode: 0o700 })
   const pidFile = officialCcPidPath(projectRoot, vmId, 'resident')
-  const launch = buildOfficialCcResidentLaunch({ vmId, uid, gid, timezone, locale, vm })
+  const launch = buildOfficialCcResidentLaunch({ vmId, uid, gid, timezone, locale, vm, projectRoot })
   const child = spawn('python3', [script], {
     env: {
       ...process.env,
@@ -657,14 +656,18 @@ export function officialCcHostCli(homeDir) {
   return path.join(homeDir, '.kin', 'cli-node')
 }
 
-export function officialCcNativeCli(homeDir) {
-  return path.join(homeDir, '.kin', path.posix.relative('/home/kincli/.kin', LOCAL_CRAG_CLAUDE))
+export function officialCcNativeCli(homeDir, { projectRoot = '', vm = null, ...opts } = {}) {
+  const resolved = resolveActiveCragClaude(projectRoot, vm, { ...opts, homeDir, bakedKernel: false })
+  if (resolved.customOs && resolved.hostBin) return resolved.hostBin
+  return resolved.hostBin || path.join(homeDir, '.kin', 'crag-v2', ...resolved.relativePath.split('/'))
 }
 
 export function ensureOfficialCcNativeCli(projectRoot, vm, homeDir, { uid, gid, ...runtimeOptions } = {}) {
-  const staged = officialCcNativeCli(homeDir)
-  if (!slotHost(vm).bakedKernel && !fs.existsSync(staged)) {
+  const opts = { projectRoot, vm, ...runtimeOptions }
+  let staged = officialCcNativeCli(homeDir, opts)
+  if (!slotHost(vm).bakedKernel && (!staged || !fs.existsSync(staged))) {
     materializeCragV2(projectRoot, vm, { uid, gid, select: false, ...runtimeOptions })
+    staged = officialCcNativeCli(homeDir, opts)
   }
   return staged
 }
@@ -743,7 +746,7 @@ export function writeOfficialCcStatus(homeDir, status) {
   return safe
 }
 
-export function summarizeOfficialCcHome(homeDir) {
+export function summarizeOfficialCcHome(homeDir, opts = {}) {
   const identity = readOfficialCcIdentity(homeDir)
   let doc = {}
   for (const file of [path.join(homeDir, '.claude', '.claude.json'), path.join(homeDir, '.claude.json')]) {
@@ -760,7 +763,7 @@ export function summarizeOfficialCcHome(homeDir) {
     has_user_id: !!identity.user_id,
     has_machine_id: !!identity.machine_id,
     has_completed_onboarding: !!doc.hasCompletedOnboarding,
-    has_cli_node: fs.existsSync(officialCcNativeCli(homeDir)),
+    has_cli_node: fs.existsSync(officialCcNativeCli(homeDir, opts)),
   }
 }
 
@@ -772,7 +775,7 @@ export function officialCcShouldSkipAutoInit(projectRoot, vmId, { incoming = {},
   if (!projectRoot || !vmId) return { skip: false, reason: 'missing_slot' }
   const homeDir = officialCcHome(projectRoot, vmId)
   const st = status || readOfficialCcStatus(homeDir)
-  const home = summarizeOfficialCcHome(homeDir)
+  const home = summarizeOfficialCcHome(homeDir, { projectRoot, vm: getVm(projectRoot, vmId) })
   const official = readOfficialCcIdentity(homeDir)
   if (!st || st.status !== 'ok') return { skip: false, reason: 'init_incomplete' }
   const helloDone = !!(st.hello_ok || st.official_login || st.plan_ok)
@@ -963,6 +966,8 @@ export function buildOfficialCcDockerArgs({
   bridgeUrl,
   prompt = DEFAULT_PLAN_PROMPT,
   vm,
+  projectRoot = '',
+  homeDir = '',
 }) {
   const text = String(prompt || '').trim() || DEFAULT_PLAN_PROMPT
   const slash = isOfficialCcSlashPrompt(text)
@@ -971,7 +976,11 @@ export function buildOfficialCcDockerArgs({
   const userHome = slotHome(targetVm)
   const userName = slotUser(targetVm)
   const execUser = resolveOfficialCcExecUser(targetVm, host, uid, gid)
-  const bin = host.bakedKernel ? REMOTE_CRAG_CLAUDE : slotLocalCragClaude(targetVm)
+  const resolvedHomeDir = homeDir || (projectRoot && targetVm.id ? officialCcHome(projectRoot, targetVm.id) : '')
+  const bin = resolveActiveCragClaude(projectRoot, targetVm, {
+    bakedKernel: host.bakedKernel,
+    homeDir: resolvedHomeDir,
+  }).bin
   return slotExecArgv(
     targetVm,
     wrapOfficialCcNoCoreCmd([
@@ -1044,6 +1053,8 @@ export async function runOfficialCcTurn({
   timeoutMs,
   vm,
   routing,
+  projectRoot = '',
+  homeDir = '',
 }) {
   const out = fs.openSync(outFile, 'w', 0o600)
   const err = fs.openSync(errFile, 'w', 0o600)
@@ -1059,6 +1070,8 @@ export async function runOfficialCcTurn({
       prompt,
       vm,
       routing,
+      projectRoot,
+      homeDir,
     }),
     { stdio: ['ignore', out, err], env: slotHost(vm || { id: vmId }).dockerEnv() || process.env },
   )
@@ -1199,16 +1212,23 @@ export async function runOfficialCcUsage({
 /** Tier (from /api/oauth/profile) and model ids (from /v1/models) via the slot worker. */
 export async function collectOfficialCcAccount(exec, { slotOauth } = {}) {
   const call = slotOauth || (await import('../transport/slot-oauth.mjs')).runSlotOauth
+  const profileStartedAt = Date.now()
   const [profile, models] = await Promise.all([
     call(exec, 'profile', { timeoutMs: 30_000 }),
     call(exec, 'models', { timeoutMs: 30_000 }),
   ])
-  const tier = profile?.ok ? tierFromOauthProfile(profile.body) : null
+  const identity = profile?.ok ? flattenOauthIdentity(profile.body) : null
+  const subscription = profile?.ok ? oauthSubscriptionFromProfile(profile.body, profileStartedAt) : null
+  const tier = subscription?.subscription_type || null
   const list = Array.isArray(models?.body?.data) ? models.body.data : []
   return {
     account_tier: tier,
     subscription_type: tier,
-    rate_limit_tier: profile?.ok ? flattenOauthIdentity(profile.body).rate_limit_tier : null,
+    rate_limit_tier: subscription?.rate_limit_tier || null,
+    subscription_profile: subscription,
+    email: identity?.email || null,
+    account_uuid: identity?.account_uuid || null,
+    org_uuid: identity?.org_uuid || null,
     profile_ok: !!profile?.ok,
     profile_error: profile?.ok ? null : profile?.body?.error?.code || `http_${profile?.status || 0}`,
     available_models: models?.ok ? list.map((m) => String(m?.id || '')).filter(Boolean) : null,
@@ -1353,9 +1373,9 @@ export async function runOfficialCcBootstrap(rawOpts = {}) {
     })
 
     const host = slotHost(vm)
-    const bin = host.bakedKernel ? REMOTE_CRAG_CLAUDE : slotLocalCragClaude(vm)
     const staged = ensureOfficialCcNativeCli(projectRoot, vm, homeDir, { uid, gid })
-    if (!host.bakedKernel && !fs.existsSync(staged)) {
+    const bin = resolveActiveCragClaude(projectRoot, vm, { bakedKernel: host.bakedKernel, homeDir }).bin
+    if (!host.bakedKernel && (!staged || !fs.existsSync(staged))) {
       const status = writeOfficialCcStatus(homeDir, {
         status: 'error',
         vm_id: vmId,
@@ -1401,10 +1421,26 @@ export async function runOfficialCcBootstrap(rawOpts = {}) {
       timeoutMs,
       vm,
       routing,
+      projectRoot,
+      homeDir,
     })
     helloOk = !!hello.ok
     const turn = ({ prompt: text, outFile, errFile }) =>
-      runTurn({ vmId, uid, gid, timezone, locale, prompt: text, outFile, errFile, timeoutMs, vm, routing })
+      runTurn({
+        vmId,
+        uid,
+        gid,
+        timezone,
+        locale,
+        prompt: text,
+        outFile,
+        errFile,
+        timeoutMs,
+        vm,
+        routing,
+        projectRoot,
+        homeDir,
+      })
     writeOfficialCcStatus(homeDir, {
       status: 'running',
       vm_id: vmId,
@@ -1440,8 +1476,20 @@ export async function runOfficialCcBootstrap(rawOpts = {}) {
       step: 'profile',
     })
     const account = await collectOfficialCcAccount({ vmId, homeDir, vm }, { slotOauth })
-    if (account.subscription_type) {
-      stats = { ...stats, subscription_type: account.subscription_type, rate_limit_tier: account.rate_limit_tier }
+    if (account.subscription_type || account.email || account.account_uuid || account.org_uuid) {
+      stats = {
+        ...stats,
+        ...(account.subscription_type
+          ? {
+              subscription_type: account.subscription_type,
+              rate_limit_tier: account.rate_limit_tier,
+              subscription_profile: account.subscription_profile,
+            }
+          : {}),
+        ...(account.email ? { email: account.email } : {}),
+        ...(account.account_uuid ? { account_uuid: account.account_uuid } : {}),
+        ...(account.org_uuid ? { org_uuid: account.org_uuid } : {}),
+      }
     }
     let tierSource = null
     if (account.account_tier) {
@@ -1531,7 +1579,7 @@ export async function runOfficialCcBootstrap(rawOpts = {}) {
             error: seedError,
           }
 
-    const homeAfter = summarizeOfficialCcHome(homeDir)
+    const homeAfter = summarizeOfficialCcHome(homeDir, { projectRoot, vm })
     const ok = !!(hello.ok && usageOk)
     const usageError = stats?.usage_error || stats?.error || null
     const status = writeOfficialCcStatus(homeDir, {

@@ -58,7 +58,7 @@ function SessionIdInput({
         />
       </PopoverAnchor>
       <PopoverContent
-        className='w-[320px] p-0'
+        className='w-[min(320px,calc(100vw-2rem))] max-w-[calc(100vw-2rem)] p-0'
         align='start'
         onOpenAutoFocus={(event) => event.preventDefault()}
       >
@@ -111,10 +111,31 @@ export function IdentityFilters({
   const keys = (options?.keys ?? []).filter(
     (key) => !filters.userId || key.userId === filters.userId
   )
+  const vmOptions = (options?.vms ?? []).map((vm) => {
+    const code = vm.code?.trim()
+    const email = vm.email?.trim()
+    const baseName = vm.name?.trim()
+    const label = code
+      ? email
+        ? `${code} (${email})`
+        : baseName && baseName !== code
+          ? `${code} · ${baseName}`
+          : code
+      : email
+        ? baseName && baseName !== email
+          ? `${email} · ${baseName}`
+          : email
+        : baseName || vm.id
+    return {
+      id: vm.id,
+      name: label,
+      searchText: [code, email, baseName, vm.id].filter(Boolean).join(' '),
+    }
+  })
   return (
-    <div className='grid gap-4 sm:grid-cols-2'>
+    <div className='grid gap-3 sm:grid-cols-2 sm:gap-4'>
       {isAdmin ? (
-        <div className='space-y-2'>
+        <div className='min-w-0 space-y-2'>
           <Label>用户</Label>
           <FilterCombobox
             value={filters.userId}
@@ -129,7 +150,7 @@ export function IdentityFilters({
           />
         </div>
       ) : null}
-      <div className='space-y-2'>
+      <div className='min-w-0 space-y-2'>
         <Label>API 密钥</Label>
         <Select
           value={filters.keyId ?? ALL}
@@ -154,20 +175,20 @@ export function IdentityFilters({
         </Select>
       </div>
       {isAdmin ? (
-        <div className='space-y-2'>
+        <div className='min-w-0 space-y-2'>
           <Label>虚拟机</Label>
           <FilterCombobox
             value={filters.vmId}
-            options={options?.vms ?? []}
+            options={vmOptions}
             allLabel='全部虚拟机'
-            searchPlaceholder='搜索虚拟机...'
+            searchPlaceholder='搜索编号 / 邮箱 / 虚拟机...'
             emptyLabel='未找到匹配的虚拟机'
             loading={optionsLoading}
             onChange={(vmId) => onChange({ ...filters, vmId })}
           />
         </div>
       ) : null}
-      <div className='space-y-2'>
+      <div className='min-w-0 space-y-2'>
         <Label>Session ID</Label>
         <SessionIdInput
           value={filters.sessionId}

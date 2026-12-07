@@ -1,19 +1,27 @@
 /**
- * PostgreSQL and Redis configuration resolver.
+ * PostgreSQL 18 and Redis 8 configuration resolver.
  *
  * Pool sizing, retry backoff, and TLS defaults follow the production patterns
- * proven in sub2api (`db_pool.go`, `config.go`), while keeping SQLite available
- * when no PostgreSQL connection is configured (e.g. isolated unit tests).
+ * proven in sub2api (`db_pool.go`, `config.go`). SQLite runtime support was
+ * retired in v2.0.0; explicit `sqlite` driver selection fails closed.
  */
 
 const DEFAULT_PG_PORT = 5432
 const DEFAULT_REDIS_PORT = 6379
 const DEFAULT_MAX_OPEN_CONNS = 25
+const EMBEDDED_DEFAULT_MAX_OPEN_CONNS = 8
 const MIN_MAX_OPEN_CONNS = 4
 const MAX_MAX_OPEN_CONNS = 200
 const DEFAULT_IDLE_TIMEOUT_MS = 30_000
 const DEFAULT_CONNECT_TIMEOUT_MS = 10_000
 const DEFAULT_STATEMENT_TIMEOUT_MS = 60_000
+const DEFAULT_IDLE_TX_TIMEOUT_MS = 30_000
+const DEFAULT_CACHE_L1_MAX_ITEMS = 8_192
+const EMBEDDED_DEFAULT_CACHE_L1_MAX_ITEMS = 1_024
+
+function isGatewayEmbedded(env = process.env) {
+  return String(env?.KIN_GATEWAY_EMBEDDED || '').trim() === '1'
+}
 
 function parseIntClamped(raw, fallback, min, max) {
   if (raw == null || raw === '') return fallback
@@ -45,21 +53,22 @@ function resolveSslConfig(sslmode, env = process.env) {
 }
 
 /**
- * Determine active database driver: 'postgres' | 'sqlite'.
- * Explicit `driver` option overrides env; `auto` selects 'postgres' whenever
- * PostgreSQL connection env vars are present and falls back to 'sqlite'.
+ * Determine active database driver (PostgreSQL 18 only).
+ * Rejects explicit `sqlite` / `sqlite3` selection fail-closed with `sqlite_removed`.
  */
-export function resolveDbDriver({ driver, connectionString, env = process.env } = {}) {
-  const raw = String(driver || env.VM2API_DB_DRIVER || env.DB_DRIVER || 'auto')
+export function resolveDbDriver({ driver, env = process.env } = {}) {
+  const raw = String(driver || env.VM2API_DB_DRIVER || env.DB_DRIVER || 'postgres')
     .trim()
     .toLowerCase()
-  if (raw === 'postgres' || raw === 'postgresql' || raw === 'pg') return 'postgres'
-  if (raw === 'sqlite' || raw === 'sqlite3') return 'sqlite'
-  if (connectionString) return 'postgres'
-  if (env.VM2API_DATABASE_URL || env.DATABASE_URL || env.VM2API_PG_HOST || env.DATABASE_HOST || env.PGHOST) {
-    return 'postgres'
+  if (raw === 'sqlite' || raw === 'sqlite3') {
+    throw Object.assign(
+      new Error(
+        'SQLite runtime was removed in v2.0.0; migrate to PostgreSQL 18 via `deploy/install.sh upgrade --migrate-pg` or stay pinned on SQLITE_LAST_TAG (`--keep-sqlite`).',
+      ),
+      { code: 'sqlite_removed' },
+    )
   }
-  return 'sqlite'
+  return 'postgres'
 }
 
 /**
@@ -70,9 +79,10 @@ export function resolvePgConfig({ connectionString, pgConfig, env = process.env 
   const explicitUrl =
     connectionString || pgConfig?.connectionString || env.VM2API_DATABASE_URL || env.DATABASE_URL || ''
 
+  const defaultMaxOpenConns = isGatewayEmbedded(env) ? EMBEDDED_DEFAULT_MAX_OPEN_CONNS : DEFAULT_MAX_OPEN_CONNS
   const totalMax = parseIntClamped(
     pgConfig?.max ?? env.VM2API_DB_MAX_OPEN_CONNS ?? env.DATABASE_MAX_OPEN_CONNS,
-    DEFAULT_MAX_OPEN_CONNS,
+    defaultMaxOpenConns,
     MIN_MAX_OPEN_CONNS,
     MAX_MAX_OPEN_CONNS,
   )
@@ -94,11 +104,19 @@ export function resolvePgConfig({ connectionString, pgConfig, env = process.env 
     0,
     600_000,
   )
+  const idleInTransactionSessionTimeoutMs = parseIntClamped(
+    pgConfig?.idleInTransactionSessionTimeoutMs ?? env.VM2API_DB_IDLE_TX_TIMEOUT_MS,
+    DEFAULT_IDLE_TX_TIMEOUT_MS,
+    0,
+    600_000,
+  )
   const applicationName = String(pgConfig?.application_name || env.VM2API_DB_APP_NAME || 'vm2api').trim()
 
   // Split pool budget between main async pool and sync-compat worker pool.
-  const asyncPoolMax = Math.max(2, Math.floor(totalMax * 0.5))
-  const syncPoolMax = Math.max(2, totalMax - asyncPoolMax)
+  // Sync worker serves at most 1 main port + 4 reader ports, so keep syncPoolMax <= 6
+  // and at most ~1/3 of small budgets so the primary async pool always gets the majority.
+  const syncPoolMax = Math.min(6, Math.max(2, Math.floor(totalMax / 3)))
+  const asyncPoolMax = Math.max(2, totalMax - syncPoolMax)
 
   if (explicitUrl) {
     let parsedSslmode = null
@@ -115,6 +133,7 @@ export function resolvePgConfig({ connectionString, pgConfig, env = process.env 
       idleTimeoutMillis,
       connectionTimeoutMillis,
       statementTimeoutMs,
+      idleInTransactionSessionTimeoutMs,
       application_name: applicationName,
       allowExitOnIdle: true,
     }
@@ -147,6 +166,7 @@ export function resolvePgConfig({ connectionString, pgConfig, env = process.env 
     idleTimeoutMillis,
     connectionTimeoutMillis,
     statementTimeoutMs,
+    idleInTransactionSessionTimeoutMs,
     application_name: applicationName,
     allowExitOnIdle: true,
   }
@@ -220,13 +240,15 @@ export function resolveRedisConfig({ redisUrl, redisConfig, env = process.env } 
 }
 
 export function resolveCacheConfig(env = process.env) {
+  const defaultL1MaxItems = isGatewayEmbedded(env) ? EMBEDDED_DEFAULT_CACHE_L1_MAX_ITEMS : DEFAULT_CACHE_L1_MAX_ITEMS
   return {
     disabled: parseBool(env.VM2API_CACHE_DISABLED, false),
-    l1MaxItems: parseIntClamped(env.VM2API_CACHE_L1_MAX_ITEMS, 8_192, 128, 200_000),
+    l1MaxItems: parseIntClamped(env.VM2API_CACHE_L1_MAX_ITEMS, defaultL1MaxItems, 128, 200_000),
     defaultTtlMs: parseIntClamped(env.VM2API_CACHE_TTL_MS, 60_000, 1_000, 3_600_000),
     apiKeyTtlMs: parseIntClamped(env.VM2API_APIKEY_CACHE_TTL_MS, 60_000, 1_000, 600_000),
     billingTtlMs: parseIntClamped(env.VM2API_BILLING_CACHE_TTL_MS, 300_000, 5_000, 3_600_000),
     dashboardTtlMs: parseIntClamped(env.VM2API_DASHBOARD_CACHE_TTL_MS, 15_000, 1_000, 300_000),
     schedulerTtlMs: parseIntClamped(env.VM2API_SCHEDULER_CACHE_TTL_MS, 10_000, 1_000, 120_000),
+    liveListCacheTtlMs: parseIntClamped(env.VM2API_LIVE_LIST_CACHE_TTL_MS, 1_000, 0, 10_000),
   }
 }

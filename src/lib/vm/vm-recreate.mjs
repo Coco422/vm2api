@@ -3,6 +3,7 @@
  * timezone / proxy / seed / concurrency), wipe guest home + credentials,
  * then the caller destroys the container and starts a new one.
  */
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { validTimezone } from '../core/timezone.mjs'
@@ -14,7 +15,7 @@ import { manualScheduleLevelOf } from '../pool/credential-weight.mjs'
 import { applyUnschedulable, deriveScheduleFields, pickScheduleFields } from '../pool/schedule-state.mjs'
 import { activeHoursOf } from '../pool/active-hours.mjs'
 import { isCodexVm, stampVmKind } from './vm-kind.mjs'
-import { isKvmRuntime } from './runtime-kind.mjs'
+import { RUNTIME_HOST, isHostRuntime, isKvmRuntime } from './runtime-kind.mjs'
 import { resolveKernelDataplane } from './slot-engine.mjs'
 import {
   WRAP_CLI_BIN,
@@ -37,6 +38,8 @@ import {
   writeGuestMachineIdFile,
 } from '../identity/workstation-fingerprint.mjs'
 import { assignComputerFingerprint } from '../identity/slot-computer.mjs'
+import { deriveSlotMachineProfile, projectProfileToVmFingerprint } from '../identity/slot-machine-profile.mjs'
+import { resetSlotSessionState } from '../protocol/issued-tool-replay.mjs'
 import { stripWorkerCredentialEmail } from '../oauth/oauth-credentials.mjs'
 
 const KEEP_HOME = [
@@ -131,6 +134,13 @@ export function preflightFreshClaudeKernels(projectRoot, vm, runtimeOptions = {}
 }
 
 export function seedFreshCliHome(projectRoot, vm, { routing, preinstallBoth = false, ...runtimeOptions } = {}) {
+  if (isHostRuntime(vm)) {
+    return {
+      homeDir: path.join(projectRoot, 'vms', vm.id, 'cli-home'),
+      seed_policy: defaultSeedPolicy(vm.seed_policy || {}),
+      skipped: true,
+    }
+  }
   const host = slotHost(vm)
   const crag = resolveKernelDataplane(vm, routing) === 'crag'
   const written = writeSlotSeedFiles(projectRoot, vm, null, {
@@ -173,6 +183,7 @@ function keptAccount(prev) {
 }
 
 function recreatedMachine(prev, keep) {
+  if (isHostRuntime(prev)) return {}
   const machine = prev?.machine && typeof prev.machine === 'object' ? prev.machine : null
   const kvm = prev?.runtime?.type === 'kvm'
   if (keep && machine && (!kvm || (machine.mac && machine.disk_serial))) return { machine: { ...machine } }
@@ -208,11 +219,44 @@ export function buildRecreatedVmRecord(prev, generated, { mode = 'traits' } = {}
   const timezone = validTimezone(prev.timezone) || validTimezone(pack.timezone) || null
   const locale = prev.locale || pack.locale
   const account = keep ? keptAccount(prev) : { claude: {}, codex: null }
+  const prevGeneration = Number.isInteger(Number(prev?.profile_generation))
+    ? Math.max(0, Number(prev.profile_generation))
+    : 0
+  const nextGeneration = keep ? prevGeneration : prevGeneration + 1
+  const prevSlotEpoch = Number.isInteger(Number(prev?.slot_epoch)) ? Math.max(0, Number(prev.slot_epoch)) : 0
+  const nextSlotEpoch = keep ? prevSlotEpoch : prevSlotEpoch + 1
+  const had3OsProfile =
+    !isCodexVm(prev) &&
+    Boolean(
+      (prev?.machine_profile && typeof prev.machine_profile === 'object') ||
+        prev?.machine_profile_opt_in === true ||
+        prev?.machine_profile_mode === '3os',
+    )
+  const nextReseedNonce = keep
+    ? typeof prev?.profile_reseed_nonce === 'string' && prev.profile_reseed_nonce.trim()
+      ? prev.profile_reseed_nonce.trim()
+      : null
+    : had3OsProfile
+      ? `gen-${nextGeneration}-${crypto.randomBytes(8).toString('hex')}`
+      : null
+  const rotatedMachineProfile =
+    !keep && had3OsProfile
+      ? deriveSlotMachineProfile({
+          accountUuid: '',
+          email: '',
+          reseedNonce: nextReseedNonce,
+          fallbackSeed: `${prev.id}:${nextReseedNonce}`,
+          enable3Os: prev?.machine_profile_mode === '3os' || prev?.machine_profile_opt_in === true || undefined,
+          timezoneHint: timezone || undefined,
+          locale: locale || undefined,
+        })
+      : null
+  const hostRuntime = isHostRuntime(prev)
   const next = {
     id: prev.id,
     name: prev.name,
     status: 'stopped',
-    kernel: prev.kernel || 'ubuntu-24.04',
+    ...(hostRuntime ? (prev.kernel ? { kernel: prev.kernel } : {}) : { kernel: prev.kernel || 'ubuntu-24.04' }),
     timezone,
     timezone_source: prev.timezone_source || 'auto',
     locale,
@@ -231,18 +275,43 @@ export function buildRecreatedVmRecord(prev, generated, { mode = 'traits' } = {}
       ...(activeHours ? { active_hours: activeHours } : {}),
     },
     claude: account.claude,
-    fingerprint: keep
-      ? { ...pack, timezone, locale }
-      : applyGeneratedFingerprint({}, { ...pack, timezone, locale, reset_at: now }),
+    ...(had3OsProfile ? { machine_profile_opt_in: true } : {}),
+    ...(nextGeneration > 0 ? { profile_generation: nextGeneration } : {}),
+    ...(nextReseedNonce ? { profile_reseed_nonce: nextReseedNonce } : {}),
+    ...(nextSlotEpoch > 0 ? { slot_epoch: nextSlotEpoch } : {}),
+    ...(keep && !isCodexVm(prev) && prev?.machine_profile && typeof prev.machine_profile === 'object'
+      ? { machine_profile: structuredClone(prev.machine_profile) }
+      : rotatedMachineProfile
+        ? { machine_profile: rotatedMachineProfile }
+        : {}),
+    fingerprint: (() => {
+      if (!keep) {
+        const freshFp = applyGeneratedFingerprint({}, { ...pack, timezone, locale, reset_at: now })
+        if (rotatedMachineProfile) {
+          return projectProfileToVmFingerprint(rotatedMachineProfile, freshFp)
+        }
+        return freshFp
+      }
+      const projected =
+        !isCodexVm(prev) && prev?.machine_profile && typeof prev.machine_profile === 'object'
+          ? projectProfileToVmFingerprint(prev.machine_profile, { ...pack, timezone, locale })
+          : { ...pack, timezone, locale }
+      if (prev?.fingerprint?.guest_machine_id) {
+        projected.guest_machine_id = prev.fingerprint.guest_machine_id
+      }
+      return projected
+    })(),
     stats: keep && prev.stats && typeof prev.stats === 'object' ? prev.stats : {},
     created_at: prev.created_at || now,
     updated_at: now,
     proxy_cli_enabled: hasBoundExit(prev.proxy),
     seed_policy: defaultSeedPolicy(prev.seed_policy || {}),
-    runtime: {
-      type: prev.runtime?.type === 'kvm' ? 'kvm' : 'docker',
-      ...(prev.runtime?.arch ? { arch: prev.runtime.arch } : {}),
-    },
+    runtime: hostRuntime
+      ? { type: RUNTIME_HOST }
+      : {
+          type: prev.runtime?.type === 'kvm' ? 'kvm' : 'docker',
+          ...(prev.runtime?.arch ? { arch: prev.runtime.arch } : {}),
+        },
     // Sizing survives a reset; traits draws a new MAC / SMBIOS / disk serial. KVM cannot boot without them.
     ...recreatedMachine(prev, keep),
     proxy_required: prev.proxy_required,
@@ -253,9 +322,16 @@ export function buildRecreatedVmRecord(prev, generated, { mode = 'traits' } = {}
     ...(prev.node_id ? { node_id: prev.node_id } : {}),
     ...(prev.owner_user_id ? { owner_user_id: prev.owner_user_id } : {}),
     ...(prev.origin ? { origin: prev.origin } : {}),
+    ...(keep && prev.subscription_expires_at ? { subscription_expires_at: prev.subscription_expires_at } : {}),
+    ...(keep && prev.subscription_expires_at && prev.subscription_expires_account
+      ? { subscription_expires_account: prev.subscription_expires_account }
+      : {}),
   }
   // Keep mode carries the operator switch and any 不可调度 over; a fresh slot has no ticket.
-  if (keep && prev?.claude?.has_access) Object.assign(next, pickScheduleFields(prev))
+  const hasKeptCredential = isCodexVm(prev)
+    ? Boolean(prev?.codex?.has_access || prev?.codex?.has_refresh || prev?.has_token)
+    : Boolean(prev?.claude?.has_access)
+  if (keep && hasKeptCredential) Object.assign(next, pickScheduleFields(prev))
   else applyUnschedulable(next, 'no_credential')
   deriveScheduleFields(next)
   stampVmKind(next, prev)
@@ -267,16 +343,33 @@ export function buildRecreatedVmRecord(prev, generated, { mode = 'traits' } = {}
 export function recreateVmFiles(projectRoot, prev, { mode = 'traits', ...runtimeOptions } = {}) {
   if (!projectRoot || !prev?.id) throw new Error('projectRoot and vm id required')
   const keep = mode === 'keep'
+  const hostRuntime = isHostRuntime(prev)
   wipeSlotHome(projectRoot, prev.id, { keepData: keep })
-  const generated = keep
-    ? null
-    : assignComputerFingerprint(projectRoot, prev, {
-        taken: takenFingerprintKeys(listVms(projectRoot), { exceptId: prev.id }),
-      })
+  const generated =
+    keep || hostRuntime
+      ? null
+      : assignComputerFingerprint(projectRoot, prev, {
+          taken: takenFingerprintKeys(listVms(projectRoot), { exceptId: prev.id }),
+        })
   const vm = buildRecreatedVmRecord(prev, generated, { mode: keep ? 'keep' : 'traits' })
+  if (!keep) {
+    resetSlotSessionState({
+      vmId: prev.id,
+      accountId: prev?.claude?.account_uuid || prev?.account_uuid || null,
+      vmEpoch: vm.slot_epoch,
+    })
+  }
   const vmPath = path.join(projectRoot, 'vms', `${prev.id}.json`)
   atomicWriteJson(vmPath, vm, { mode: 0o600 })
-  if (vm.fingerprint?.guest_machine_id) writeGuestMachineIdFile(projectRoot, vm.id, vm.fingerprint.guest_machine_id)
-  seedFreshCliHome(projectRoot, vm, runtimeOptions)
+  if (!hostRuntime) {
+    const machineIdPath = path.join(projectRoot, 'vms', prev.id, 'machine-id')
+    const physicalMachineId = keep
+      ? prev?.fingerprint?.guest_machine_id || vm.fingerprint?.guest_machine_id
+      : vm.fingerprint?.guest_machine_id
+    if (physicalMachineId && (!keep || !fs.existsSync(machineIdPath))) {
+      writeGuestMachineIdFile(projectRoot, vm.id, physicalMachineId)
+    }
+    seedFreshCliHome(projectRoot, vm, runtimeOptions)
+  }
   return { vm, vmPath, mode: keep ? 'keep' : 'traits' }
 }

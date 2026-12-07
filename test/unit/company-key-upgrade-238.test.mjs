@@ -4,32 +4,25 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { fileURLToPath } from 'node:url'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
 import { keyScopeFromRequest, resolvePoolAccessForKey } from '../../src/lib/admin/key-scope.mjs'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import { ownerScopeFromRequest } from '../../src/lib/admin/resource-owner.mjs'
-import { applyMigrations, createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
 import { listVms } from '../../src/lib/vm/vm-registry.mjs'
 import { UsersRepo } from '../../src/lib/db/repos/users-repo.mjs'
 import { createSchedulerRuntime, VIRTUAL_POOL_IDS } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import { projectCandidateAccounts } from '../../src/lib/protocol/unified-pre-dispatch.mjs'
 
-const migrations = fileURLToPath(new URL('../../src/lib/db/migrations/', import.meta.url))
 const legacyToken = (id) => 'fixture-offline-legacy-' + id
 const nativeScheduler = process.env.KIN_SCHEDULER_BIN
 
-function fixture(t) {
+async function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'company-key-upgrade-'))
-  const oldDir = path.join(root, '067')
-  fs.mkdirSync(oldDir)
-  for (const f of fs.readdirSync(migrations).filter((f) => /^\d+.*\.sql$/.test(f) && f < '068')) {
-    fs.copyFileSync(path.join(migrations, f), path.join(oldDir, f))
-  }
-  const db = createDatabase({ dbPath: path.join(root, 'kin.db'), migrationsDir: oldDir })
-  t.after(() => {
-    db.close()
+  const { db, close } = await openTestDatabase({ prefix: 'company_key_grants', global: true })
+  t.after(async () => {
+    await close()
     fs.rmSync(root, { recursive: true, force: true })
   })
   const users = new UsersRepo(db)
@@ -50,11 +43,6 @@ function fixture(t) {
     ['ops', 'ops', 'all', []],
   ])
     insert.run(id, id, legacyToken(id), owner, group, JSON.stringify(pins), 12)
-  assert.deepEqual(
-    applyMigrations(db).map((f) => f.slice(0, 3)),
-    ['068', '069', '070', '071', '072', '073', '074'],
-  )
-  assert.deepEqual(applyMigrations(db), [])
   const store = new ApiKeyStore({ db })
   function vm(id, owner, platform = 'openai') {
     const dir = path.join(root, 'vms', id)
@@ -173,10 +161,10 @@ function fixture(t) {
   return { root, db, store, vm, scopes, candidates, projected, panel, create }
 }
 
-test('067 tenant pins apply through Rust after upgrade, expansion, continuation and transfer', {
+test('PG tenant legacy pins apply through Rust after expansion, continuation and transfer', {
   skip: !nativeScheduler,
 }, async (t) => {
-  const { vm, candidates } = fixture(t)
+  const { vm, candidates } = await fixture(t)
   const sticky = {
     body: { previous_response_id: 'synthetic-response' },
     stickyRouter: { extractPoolKey: () => 'synthetic-session', resolve: () => ({ vmId: 'vm-a1' }) },
@@ -196,10 +184,10 @@ test('067 tenant pins apply through Rust after upgrade, expansion, continuation 
   }
 })
 
-test('067 unpinned tenant keys retain their original owner-wide grant without rewriting its shape', {
+test('PG legacy unpinned tenant keys retain their original owner-wide grant without rewriting its shape', {
   skip: !nativeScheduler,
 }, async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const token = legacyToken('alice-legacy-empty')
   assert.deepEqual(await f.candidates(token), ['vm-a1'])
   f.vm('vm-a2', 'alice')
@@ -209,10 +197,10 @@ test('067 unpinned tenant keys retain their original owner-wide grant without re
   assert.deepEqual(JSON.parse(f.store.getById('alice-legacy-empty').allowed_vms), [])
 })
 
-test('067 managed administrator and new resource keys stay in platform domain and respect VM pins', {
+test('PG legacy managed administrator and new resource keys stay in platform domain and respect VM pins', {
   skip: !nativeScheduler,
 }, async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   assert.deepEqual(await f.candidates(legacyToken('ops')), ['vm-p1', 'vm-p2'])
   const pinned = await f.create('ops', {
     name: 'one',
@@ -231,7 +219,7 @@ test('067 managed administrator and new resource keys stay in platform domain an
 })
 
 test('administrator cannot choose another tenant ownership domain on create or update', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const mine = await f.create('ops', { name: 'mine' })
   for (const [method, route] of [
     ['POST', '/api/panel/api-keys'],
@@ -243,7 +231,7 @@ test('administrator cannot choose another tenant ownership domain on create or u
 })
 
 test('mixed-platform tenant keys snapshot resources and capacity independently on each issue', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   f.vm('vm-claude', 'alice', 'anthropic')
   const first = await f.create('alice', { name: 'old' })
   assert.deepEqual(f.projected(first.key), ['vm-a1', 'vm-claude'])
@@ -259,7 +247,7 @@ test('mixed-platform tenant keys snapshot resources and capacity independently o
 test('endpoint-only and Gemini-only resource keys cannot acquire any OAuth VM', {
   skip: !nativeScheduler,
 }, async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   for (const grant of [{ allowed_endpoints: ['synthetic-endpoint'] }, { allowed_gemini_envs: ['synthetic-env'] }]) {
     const item = f.store.create({
       name: 'external-only',
@@ -274,8 +262,8 @@ test('endpoint-only and Gemini-only resource keys cannot acquire any OAuth VM', 
   }
 })
 
-test('071 default and trusted downgrade pools intersect the original VM grant and current owner', (t) => {
-  const f = fixture(t)
+test('071 default and trusted downgrade pools intersect the original VM grant and current owner', async (t) => {
+  const f = await fixture(t)
   f.vm('vm-a2', 'alice')
   const repo = new SchedulerPoolsRepo(f.db)
   const main = repo.insert({ name: 'primary', provider_scope: 'openai' })
@@ -310,10 +298,12 @@ test('071 default and trusted downgrade pools intersect the original VM grant an
 })
 
 test('pool management cannot rewrite a different key owner’s frozen grant', async (t) => {
-  const f = fixture(t)
+  const f = await fixture(t)
   const repo = new SchedulerPoolsRepo(f.db)
   const legacy = await f.panel('ops', 'POST', '/api/panel/vm-pools', { name: 'restricted', vm_ids: ['vm-p1'] })
   assert.equal(legacy.status, 201)
+  const poolList = await f.panel('ops', 'GET', '/api/panel/pools')
+  assert.equal(poolList.status, 200, JSON.stringify(poolList))
   const pool = legacy.data.pool
   const foreign = await f.create('alice', { name: 'tenant-client' })
   const keyRoute = '/api/panel/pools/' + pool.id + '/keys'

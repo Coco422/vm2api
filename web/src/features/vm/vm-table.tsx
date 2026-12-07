@@ -3,39 +3,56 @@ import type { Vm } from '@/types/panel-vm'
 import { credTypeLabel, credTypeOf } from '@/lib/cred-type'
 import { usedPctOf } from '@/lib/format'
 import { windowProbed } from '@/lib/pool-quota'
-import { isCodexVm, platformLabel } from '@/lib/vm-kind'
-import { claudeTier, fleetGroup, vmCredDead, vmFailedAt } from '@/lib/vm-status'
+import { subscriptionSortKey } from '@/lib/subscription-expiry'
+import {
+  compareSlotOrder,
+  isCodexVm,
+  platformLabel,
+  slotCodeOf,
+  slotDisplayTitle,
+  slotRawEmail,
+} from '@/lib/vm-kind'
+import {
+  availabilityStateOf,
+  claudeTier,
+  isRestrictedSchedule,
+  mainPoolCounts,
+  vmCredDead,
+  vmFailedAt,
+} from '@/lib/vm-status'
 import { vmCacheHitPct, vmTotalCost, vmWindowCosts } from '@/lib/vm-usage'
 import { Button } from '@/components/ui/button'
 import { PlatformChip } from '@/components/platform-chip'
 import { zoneOf, type VmZoneFilter } from '@/features/vm/vm-rack-model'
 
-export { VmTable } from './vm-list-table'
+export { VmOpsSummaryStrip, VmTable } from './vm-list-table'
 
 export type VmSortKey =
-  'name' | 'today' | 'cache' | 'remain' | 'status' | 'cost7' | 'total'
+  | 'slot'
+  | 'name'
+  | 'expiry'
+  | 'today'
+  | 'cache'
+  | 'remain'
+  | 'status'
+  | 'cost7'
+  | 'total'
 
 /**
- * 状态优先级：在池 → 受限 → 关闭调用 → 未使用 → 无效凭证 → revoke。
- * cool / quota 是受限，不与在池同级。
- * Gemini 的推理证据单独排列，不参与在池或坏凭证的排序口径。
+ * 二态状态排序：可用（未受限优先，受限自动沉底）→ 不可用（按失效与关闭归底）。
+ * 同子组内按调度优先级（高优先在前）排列。
  */
 function statusRank(vm: Vm): number {
-  return (
-    {
-      pool: 0,
-      host_verified: 0.25,
-      quota_exhausted: 1.25,
-      pending: 0.5,
-      restricted: 1,
-      host_failed: 1.5,
-      off: 2,
-      none: 3,
-      unschedulable: 4,
-      bad: 4,
-      revoke: 5,
-    }[fleetGroup(vm)] ?? 6
-  )
+  if (availabilityStateOf(vm) === 'unavailable') {
+    return vmCredDead(vm) ? 3 : 2
+  }
+  const restrictedPenalty = isRestrictedSchedule(vm) ? 1 : 0
+  const level = Number(vm.schedule_level)
+  const tierOffset =
+    Number.isInteger(level) && level >= 1 && level <= 10
+      ? (10 - level) / 100
+      : 0.05
+  return restrictedPenalty + tierOffset
 }
 
 /**
@@ -47,24 +64,7 @@ function statusRank(vm: Vm): number {
 function deadCmp(a: Vm, b: Vm): number {
   const d = vmFailedAt(b) - vmFailedAt(a)
   if (d) return d
-  return String(a.name || a.id || '')
-    .toLowerCase()
-    .localeCompare(String(b.name || b.id || '').toLowerCase())
-}
-
-/**
- * 按状态优先级排序，同级内按名称（无效凭证组例外，见 `deadCmp`）。
- * 默认顺序让运维先看到还能用的槽位，坏的沉到底部。
- */
-export function sortVmsByStatus(vms: Vm[]): Vm[] {
-  return vms.slice().sort((a, b) => {
-    const d = statusRank(a) - statusRank(b)
-    if (d) return d
-    if (vmCredDead(a) && vmCredDead(b)) return deadCmp(a, b)
-    return String(a.name || a.id || '')
-      .toLowerCase()
-      .localeCompare(String(b.name || b.id || '').toLowerCase())
-  })
+  return compareSlotOrder(a, b)
 }
 
 export function sortVms(
@@ -90,17 +90,37 @@ export function sortVms(
       case 'status':
         return statusRank(vm)
       default:
-        return String(vm.name || vm.id || '').toLowerCase()
+        return slotDisplayTitle(vm).toLowerCase()
     }
   }
   return vms.slice().sort((a, b) => {
-    // 无效凭证恒后置，不受排序键与方向影响。按「今日花费 · 北京时间」倒序时一台已吊销
-    // 的高消耗槽本来会窜到第一行 —— 它已经不能用了，占着头部只会误导。
-    // 组内按失效时间排（最近坏的在前），同样不看排序键。
-    const da = vmCredDead(a)
-    const db = vmCredDead(b)
-    if (da !== db) return da ? 1 : -1
-    if (da && db) return deadCmp(a, b)
+    // 二态强顺序不变量：
+    // 1. 「可用」永远排在「不可用」之前（不可用中失效凭证按最近失效优先便于排障）。
+    // 2. 「可用」内未受限永远在前，受限槽位自动沉到可用底部（不受排序键干扰）。
+    const uaAvail = availabilityStateOf(a) === 'unavailable'
+    const ubAvail = availabilityStateOf(b) === 'unavailable'
+    if (uaAvail !== ubAvail) return uaAvail ? 1 : -1
+    if (uaAvail && ubAvail) {
+      const da = vmCredDead(a)
+      const db = vmCredDead(b)
+      if (da !== db) return da ? 1 : -1
+      if (da && db) return deadCmp(a, b)
+    } else {
+      const ra = isRestrictedSchedule(a)
+      const rb = isRestrictedSchedule(b)
+      if (ra !== rb) return ra ? 1 : -1
+    }
+    if (key === 'expiry') {
+      const ea = subscriptionSortKey(a)
+      const eb = subscriptionSortKey(b)
+      if ((ea == null) !== (eb == null)) return ea == null ? 1 : -1
+      if (ea == null && eb == null) return deadCmp(a, b)
+      if (ea !== eb) return sign * ((ea ?? 0) - (eb ?? 0))
+      return deadCmp(a, b)
+    }
+    if (key === 'slot') {
+      return sign * compareSlotOrder(a, b)
+    }
     if (key === 'remain') {
       const ua = Boolean(a.gemini && !windowProbed(a, '5h'))
       const ub = Boolean(b.gemini && !windowProbed(b, '5h'))
@@ -110,9 +130,13 @@ export function sortVms(
     const av = val(a)
     const bv = val(b)
     if (typeof av === 'string' || typeof bv === 'string') {
-      return sign * String(av).localeCompare(String(bv))
+      const cmp = String(av).localeCompare(String(bv), undefined, {
+        numeric: true,
+      })
+      return cmp ? sign * cmp : compareSlotOrder(a, b)
     }
-    return sign * (av - bv)
+    const diff = av - bv
+    return diff ? sign * diff : compareSlotOrder(a, b)
   })
 }
 
@@ -140,36 +164,51 @@ export function KindFilterChips({
   onChange: (kind: VmKindFilter) => void
   showGemini?: boolean
 }) {
-  let claude = 0
-  let openai = 0
-  let gemini = 0
-  for (const vm of vms) {
-    if (vm.gemini) gemini += 1
-    else if (isCodexVm(vm)) openai += 1
-    else claude += 1
-  }
+  const pools = mainPoolCounts(vms)
+  const formatPoolTip = (name: string, stat: (typeof pools)['anthropic']) =>
+    `${name} 池：可用 ${stat.available}${stat.restricted > 0 ? `（含受限 ${stat.restricted}）` : ''} / 总计 ${stat.total}（不可用 ${stat.unavailable}）`
   const chips = [
-    ['claude', 'claude', claude, '筛选 Claude'],
-    ['gpt', 'codex', openai, '筛选 OpenAI'],
-    ['gemini', 'gemini', gemini, '筛选 Gemini'],
+    [
+      'claude',
+      'claude',
+      'Anthropic',
+      pools.anthropic,
+      formatPoolTip('Anthropic', pools.anthropic),
+    ],
+    [
+      'gpt',
+      'codex',
+      'OpenAI',
+      pools.openai,
+      formatPoolTip('OpenAI', pools.openai),
+    ],
+    [
+      'gemini',
+      'gemini',
+      'Google',
+      pools.google,
+      formatPoolTip('Google', pools.google),
+    ],
   ] as const
   return (
     <>
       {chips
         .filter(([key]) => key !== 'gemini' || showGemini)
-        .map(([key, chipKind, n, label]) => (
+        .map(([key, chipKind, poolTitle, stat, tip]) => (
           <Button
             key={key}
             size='sm'
             variant={kind === key ? 'default' : 'outline'}
             aria-pressed={kind === key}
-            aria-label={label}
-            title={label}
+            aria-label={`筛选 ${poolTitle} 池`}
+            title={tip}
             className='cursor-pointer gap-1.5 transition-colors duration-200'
             onClick={() => onChange(kind === key ? 'all' : key)}
           >
             <PlatformChip kind={chipKind} />
-            <span className='tabular-nums'>{n}</span>
+            <span className='tabular-nums'>
+              {stat.available}/{stat.total}
+            </span>
           </Button>
         ))}
     </>
@@ -188,6 +227,8 @@ export function filterVms(
     if (filter !== 'all' && zoneOf(vm) !== filter) return false
     if (!needle) return true
     const hay = [
+      slotCodeOf(vm),
+      slotRawEmail(vm),
       vm.name,
       vm.id,
       vm.email,
@@ -199,8 +240,10 @@ export function filterVms(
       vm.supplier_name,
       vm.supplier?.supplier_email,
       vm.supplier?.supplier_tier,
+      vm.subscription_expires_at,
+      vm.chatgpt_subscription_active_until,
       claudeTier(vm).label,
-      vm.gemini ? 'Gemini Google craganti' : platformLabel(vm),
+      vm.gemini ? 'Gemini Google CRAGGemini craganti' : platformLabel(vm),
       credTypeLabel(credTypeOf(vm)),
     ]
       .map((x) => String(x || '').toLowerCase())

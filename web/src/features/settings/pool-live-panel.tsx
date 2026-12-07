@@ -1,11 +1,19 @@
 import { useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
+import type { MainPoolKind, MainPoolLiveSummary } from '@/types/panel-pools'
 import type { Vm } from '@/types/panel-vm'
 import { Activity, Eye, Radio } from 'lucide-react'
-import { usedPctOf } from '@/lib/format'
 import { cn } from '@/lib/utils'
-import { scheduleStateLabel, seatTitle } from '@/lib/vm-status'
+import {
+  MAIN_POOL_LABELS,
+  MAIN_POOL_ORDER,
+  availabilityStateOf,
+  isRestrictedSchedule,
+  mainPoolCounts,
+  restrictionBadgeText,
+  seatTitle,
+} from '@/lib/vm-status'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -24,71 +32,98 @@ import { PaneSection } from './scheduler-controls'
 type SeatRow = {
   vm: Vm
   used: number
-  grace: number
   max: number
   queued: number
-  concWaiting: number
-  /** 开新席位的预估名次；null = 满了或不在池。 */
+  /** Rust 调度器实时排序名次；null = 未入池或已排除。 */
   rank: number | null
   why: string | null
 }
 
-/** min(5h 闸 − 已用, 7d 闸 − 已用)，与后端 budgetHeadroom 同口径；没有闸配置时视为未知。 */
-function headroomOf(vm: Vm): number | null {
-  const policy = vm.quota_policy
-  if (!policy) return null
-  return Math.min(
-    policy.limit_5h * 100 - usedPctOf(vm, '5h'),
-    policy.limit_7d * 100 - usedPctOf(vm, '7d')
-  )
+const RANK_REASON_LABELS: Record<string, string> = {
+  not_schedulable: '不可调度',
+  unschedulable: '不可调度',
+  permanent_unschedulable: '不可调度',
+  node_cooldown: '冷却中',
+  cooldown: '冷却中',
+  concurrency_full: '并发已满',
+  sessions_full: '并发位已满',
+  busy: '已满',
+  proxy_not_ready: '代理未就绪',
+  off_hours: '休眠时段',
+  outside_active_hours: '休眠时段',
+  host_memory_pressure: '内存告急',
+  crag_license_blocked: '授权受限',
 }
 
-/**
- * 按草稿策略复现 rankSeatCandidates 的顺序：调度等级降序 → 占用比例
- * （平衡升序 / 填充降序）→ 余量降序 → id。并发、RPM 和预算闸不在这里判，
- * 所以只是预估。
- */
-export function predictSeatOrder(vms: Vm[], strategy: string): SeatRow[] {
-  const fill = strategy === 'fill'
+const STRATEGY_LABELS: Record<string, string> = {
+  balanced: '平衡',
+  fill: '填充',
+  cache_first: '缓存优先',
+  least_inflight_swrr: '平衡',
+  round_robin: '平衡',
+  ordered: '顺序',
+}
+
+function rankReasonText(
+  vm: Vm,
+  used: number,
+  max: number,
+  rank: number | null
+): string | null {
+  if (availabilityStateOf(vm) === 'unavailable') {
+    const raw = vm.schedule_rank_reason
+    if (raw && raw !== 'eligible') return RANK_REASON_LABELS[raw] || raw
+    return '不可用'
+  }
+  if (isRestrictedSchedule(vm)) {
+    const reason = restrictionBadgeText(vm)
+    if (reason) return `受限 · ${reason}`
+  }
+  const raw = vm.schedule_rank_reason
+  if (raw && raw !== 'eligible') {
+    return RANK_REASON_LABELS[raw] || raw
+  }
+  if (rank != null) return null
+  if (max > 0 && used >= max) return '受限 · 并发位已满'
+  return null
+}
+
+/** 按 Rust `/internal/v1/live` 返回的真实排序构建二态实时视图行（可用含受限沉底，不可用在末尾）。 */
+function liveSeatRows(vms: Vm[]): SeatRow[] {
   const rows: SeatRow[] = vms
     .filter((vm) => vm.seats_max != null)
     .map((vm) => {
       const used = Number(vm.seats_used) || 0
       const max = Number(vm.seats_max) || 0
-      const inPool = scheduleStateLabel(vm) === '开'
-      const full = used >= max
+      const rank =
+        typeof vm.schedule_rank === 'number' &&
+        Number.isFinite(vm.schedule_rank)
+          ? vm.schedule_rank
+          : null
       return {
         vm,
         used,
-        grace: Number(vm.seats_grace) || 0,
         max,
         queued: Number(vm.queue_depth) || 0,
-        concWaiting: Number(vm.conc_waiting) || 0,
-        rank: null,
-        why: !inPool ? `调度${scheduleStateLabel(vm)}` : full ? '已满' : null,
+        rank,
+        why: rankReasonText(vm, used, max, rank),
       }
     })
-  const open = rows
-    .filter((row) => row.why == null)
-    .sort((a, b) => {
-      const priority =
-        (Number(b.vm.schedule_level) || 0) - (Number(a.vm.schedule_level) || 0)
-      if (priority) return priority
-      const occ = a.used / a.max - b.used / b.max
-      if (occ) return fill ? -occ : occ
-      const room =
-        (headroomOf(b.vm) ?? Number.POSITIVE_INFINITY) -
-        (headroomOf(a.vm) ?? Number.POSITIVE_INFINITY)
-      if (room && Number.isFinite(room)) return room
-      return a.vm.id.localeCompare(b.vm.id)
-    })
-  open.forEach((row, i) => {
-    row.rank = i + 1
+  return rows.sort((a, b) => {
+    const ua = availabilityStateOf(a.vm) === 'unavailable'
+    const ub = availabilityStateOf(b.vm) === 'unavailable'
+    if (ua !== ub) return ua ? 1 : -1
+    if (!ua && !ub) {
+      const ra = isRestrictedSchedule(a.vm)
+      const rb = isRestrictedSchedule(b.vm)
+      if (ra !== rb) return ra ? 1 : -1
+    }
+    if (a.rank != null && b.rank != null)
+      return a.rank - b.rank || a.vm.id.localeCompare(b.vm.id)
+    if (a.rank != null) return -1
+    if (b.rank != null) return 1
+    return a.vm.id.localeCompare(b.vm.id)
   })
-  const rest = rows
-    .filter((row) => row.why != null)
-    .sort((a, b) => a.vm.id.localeCompare(b.vm.id))
-  return [...open, ...rest]
 }
 
 function Kpi({
@@ -126,36 +161,46 @@ function Kpi({
   )
 }
 
-/** 实时态势：席位、排队与「下一席位落点」。数据来自 VM 列表 + 席位 SSE。 */
+/** 实时态势：并发位、排队与 Rust 调度器排序落点。数据来自实例列表 + 并发位 SSE。 */
 export function PoolLivePanel({
   strategy,
   queueMax,
 }: {
-  /** 草稿策略，用来预估开席顺序。 */
-  strategy: string
+  strategy?: string
   /** 草稿 queue_max；与运行值不同时提示保存后生效。 */
   queueMax: number
 }) {
   const list = useQuery(vmsListQueryOptions(5000))
   usePoolSeatStream()
-  const rows = useMemo(
-    () => predictSeatOrder(list.data?.items || [], strategy),
-    [list.data?.items, strategy]
-  )
+  const items = useMemo(() => list.data?.items || [], [list.data?.items])
+  const rows = useMemo(() => liveSeatRows(items), [items])
+  const mainPools:
+    Partial<Record<MainPoolKind, MainPoolLiveSummary>> | undefined =
+    list.data?.main_pools
+  const fallbackPoolCounts = useMemo(() => mainPoolCounts(items), [items])
   const poolQueue = list.data?.pool_queue
   const totals = rows.reduce(
     (acc, row) => ({
       used: acc.used + row.used,
-      grace: acc.grace + row.grace,
       max: acc.max + row.max,
       queued: acc.queued + row.queued,
-      conc: acc.conc + row.concWaiting,
     }),
-    { used: 0, grace: 0, max: 0, queued: 0, conc: 0 }
+    { used: 0, max: 0, queued: 0 }
   )
-  const outOfPool = rows.filter((row) => row.why !== null && row.why !== '已满')
-  const globalDepth = poolQueue?.global_queue_depth ?? 0
-  const runningMax = poolQueue?.queue_max ?? 0
+  const availableRows = rows.filter(
+    (row) => availabilityStateOf(row.vm) === 'available'
+  )
+  const restrictedRows = availableRows.filter((row) =>
+    isRestrictedSchedule(row.vm)
+  )
+  const effectiveStrategy = strategy || mainPools?.anthropic?.strategy
+  const strategyLabel = effectiveStrategy
+    ? STRATEGY_LABELS[effectiveStrategy] || effectiveStrategy
+    : null
+  const globalDepth =
+    mainPools?.anthropic?.queue_depth ?? poolQueue?.global_queue_depth ?? 0
+  const runningMax =
+    mainPools?.anthropic?.queue_max ?? poolQueue?.queue_max ?? 0
   const queuedAll = totals.queued + globalDepth
   const queueFill = runningMax
     ? Math.min(100, (queuedAll / runningMax) * 100)
@@ -163,11 +208,28 @@ export function PoolLivePanel({
   const seatFill = totals.max ? (totals.used / totals.max) * 100 : 0
   const [detailsOpen, setDetailsOpen] = useState(false)
 
+  const mainPoolSummaries = MAIN_POOL_ORDER.map((pool) => {
+    const live = mainPools?.[pool]
+    const fb = fallbackPoolCounts[pool]
+    return {
+      pool,
+      label: MAIN_POOL_LABELS[pool],
+      available: live?.available_count ?? fb.available,
+      restricted: live?.restricted_count ?? fb.restricted,
+      unavailable: live?.unavailable_count ?? fb.unavailable,
+      queueDepth: live?.queue_depth ?? null,
+      queueMax: live?.queue_max ?? null,
+      strategyLabel: live?.strategy
+        ? STRATEGY_LABELS[live.strategy] || live.strategy
+        : null,
+    }
+  })
+
   return (
     <PaneSection
       icon={Activity}
       title='实时态势'
-      desc='Claude 预调度：一个 client session 在请求进行中占一个席位，对话结束即释放；粘性 TTL 只记住用过的 VM，不占席位。同 session 的并发请求共用席位。席位满了按到达顺序排队。'
+      desc='Anthropic / Claude 实时调度：每个活跃会话在请求处理期间占用 1 个并发位，请求结束后立即释放；同一会话的并发请求复用该并发位，粘性只记录偏好账号而不占并发位，并发位占满后按到达顺序排队。'
       aside={
         <span className='inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] text-muted-foreground'>
           <Radio
@@ -181,7 +243,7 @@ export function PoolLivePanel({
       <div className='flex flex-wrap items-center justify-between gap-3'>
         <div className='flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-xs'>
           <span className='font-medium'>
-            席位 {totals.used}/{totals.max}
+            并发位 {totals.used}/{totals.max}
           </span>
           <span
             className={cn(
@@ -191,8 +253,16 @@ export function PoolLivePanel({
             排队 {queuedAll}/{runningMax || '—'}
           </span>
           <span className='text-muted-foreground'>
-            在池 {rows.length - outOfPool.length}/{rows.length} 台
+            可用 {availableRows.length}/{rows.length} 台
+            {restrictedRows.length > 0
+              ? `（含受限 ${restrictedRows.length}）`
+              : ''}
           </span>
+          {strategyLabel ? (
+            <span className='rounded-md border bg-muted/40 px-1.5 py-0.5 text-[11px] text-muted-foreground'>
+              策略：{strategyLabel}
+            </span>
+          ) : null}
         </div>
         <Dialog open={detailsOpen} onOpenChange={setDetailsOpen}>
           <DialogTrigger asChild>
@@ -203,7 +273,7 @@ export function PoolLivePanel({
           </DialogTrigger>
           <DialogContent className='flex max-h-[90dvh] max-w-5xl flex-col overflow-hidden'>
             <DialogHeader>
-              <DialogTitle>实时席位与排队</DialogTitle>
+              <DialogTitle>实时并发位与排队</DialogTitle>
               <DialogDescription>
                 这是当前运行态势；页面中的设置草稿只会在全局保存后生效。
               </DialogDescription>
@@ -211,7 +281,7 @@ export function PoolLivePanel({
             <div className='min-h-0 flex-1 space-y-4 overflow-y-auto pr-1'>
               <div className='grid grid-cols-2 gap-2 sm:grid-cols-4'>
                 <Kpi
-                  label='席位占用'
+                  label='并发位占用'
                   value={
                     <>
                       {totals.used}
@@ -220,7 +290,7 @@ export function PoolLivePanel({
                       </span>
                     </>
                   }
-                  hint={`交接 ${totals.grace} · 在池 ${rows.length - outOfPool.length}/${rows.length} 台`}
+                  hint={`可用 ${availableRows.length}/${rows.length} 台`}
                 >
                   <div className='mt-1.5 h-1.5 overflow-hidden rounded-full bg-muted'>
                     <div
@@ -233,13 +303,13 @@ export function PoolLivePanel({
                   label='VM 上排队'
                   value={totals.queued}
                   tone={totals.queued ? 'warn' : undefined}
-                  hint={`其中已有席位、只等并发 ${totals.conc}`}
+                  hint='在队列中等待并发位或并发额度'
                 />
                 <Kpi
                   label='全局排队'
                   value={globalDepth}
                   tone={globalDepth ? 'warn' : undefined}
-                  hint='还没落到任何 VM、在等新席位的设备'
+                  hint='尚未分配到具体账号、正在等待空闲并发位的请求'
                 />
                 <Kpi
                   label='排队总量 / 上限'
@@ -263,7 +333,7 @@ export function PoolLivePanel({
                       ? '运行上限读取中'
                       : runningMax !== queueMax
                         ? `运行上限 ${runningMax} · 保存后改为 ${queueMax}`
-                        : '满了新请求直接 529'
+                        : '队列满时新请求将返回 529 过载保护'
                   }
                 >
                   <div className='mt-1.5 h-1.5 overflow-hidden rounded-full bg-muted'>
@@ -281,7 +351,7 @@ export function PoolLivePanel({
               </div>
               <div className='space-y-2'>
                 <div className='flex flex-wrap items-center justify-between gap-2'>
-                  <div className='text-xs font-medium'>各 VM 席位</div>
+                  <div className='text-xs font-medium'>各实例并发位</div>
                   <SeatLegend />
                 </div>
                 {list.isError ? (
@@ -298,7 +368,8 @@ export function PoolLivePanel({
                           title={seatTitle(row.vm)}
                           className={cn(
                             'flex h-full items-center gap-3 rounded-lg border px-3 py-2 hover:border-primary/50 hover:bg-accent/40',
-                            row.why && row.why !== '已满' && 'opacity-60'
+                            availabilityStateOf(row.vm) === 'unavailable' &&
+                              'opacity-60'
                           )}
                         >
                           <span className='grid size-6 shrink-0 place-items-center rounded-full bg-muted text-[11px] font-semibold tabular-nums'>
@@ -317,7 +388,6 @@ export function PoolLivePanel({
                             </div>
                             <SeatCells
                               used={row.used}
-                              grace={row.grace}
                               max={row.max}
                               next={row.rank === 1}
                               size='sm'
@@ -346,6 +416,40 @@ export function PoolLivePanel({
             </DialogFooter>
           </DialogContent>
         </Dialog>
+      </div>
+      <div
+        className='mt-2.5 flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground'
+        aria-label='三主池实时汇总'
+      >
+        {mainPoolSummaries.map((item) => (
+          <span
+            key={item.pool}
+            className='inline-flex items-center gap-1.5 rounded-md border bg-muted/30 px-2 py-0.5 tabular-nums'
+          >
+            <span className='font-medium text-foreground'>{item.label}</span>
+            <span className='text-[color:var(--status-ok)]'>
+              可用 {item.available}
+              {item.restricted > 0 ? `（含受限 ${item.restricted}）` : ''}
+            </span>
+            <span>·</span>
+            <span>不可用 {item.unavailable}</span>
+            {item.strategyLabel ? (
+              <>
+                <span>·</span>
+                <span>{item.strategyLabel}</span>
+              </>
+            ) : null}
+            {item.queueDepth != null && item.queueDepth > 0 ? (
+              <>
+                <span>·</span>
+                <span className='text-[color:var(--status-warn)]'>
+                  排队 {item.queueDepth}
+                  {item.queueMax ? `/${item.queueMax}` : ''}
+                </span>
+              </>
+            ) : null}
+          </span>
+        ))}
       </div>
     </PaneSection>
   )

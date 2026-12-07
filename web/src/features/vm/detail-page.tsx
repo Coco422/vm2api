@@ -13,7 +13,6 @@ import type {
   VmSeedSettings,
 } from '@/types/panel-vm'
 import { toast } from 'sonner'
-import { VmRecoveryDialog } from '@/features/vm/vm-recovery-dialog'
 import { api, isApiError } from '@/lib/api'
 import {
   canRefreshCredential,
@@ -28,7 +27,7 @@ import {
   weeklySplitInfo,
 } from '@/lib/fable-status'
 import { usedPctOf } from '@/lib/format'
-import { isCodexVm, slotDisplayTitle } from '@/lib/vm-kind'
+import { isCodexVm, slotCodeOf, slotDisplayTitle } from '@/lib/vm-kind'
 import {
   accountStatus,
   claudeTier,
@@ -73,6 +72,7 @@ import {
   type DeleteActiveVmPlan,
 } from '@/features/vm/active-vm'
 import { ActiveVmBadge } from '@/features/vm/active-vm-badge'
+import { AutoStopBadge } from '@/features/vm/auto-stop-badge'
 import {
   DeleteActiveVmHint,
   NodeGoneDeleteOption,
@@ -115,8 +115,11 @@ import {
   visibleTab,
   vmDetailTabs,
 } from '@/features/vm/vm-perms'
+import { VmRecoveryDialog } from '@/features/vm/vm-recovery-dialog'
 import { VmTestSchedule } from '@/features/vm/vm-test-schedule'
 import { resetNotice } from './reset-start-copy'
+
+const EMPTY_DASH = { data: undefined }
 
 function postVm<T = unknown>(id: string, path: string, body?: unknown) {
   return api<T>(`/api/panel/vms/${encodeURIComponent(id)}${path}`, {
@@ -152,14 +155,9 @@ function VmDetailBody({
   const [recoveryOpen, setRecoveryOpen] = useState(false)
   const qc = useQueryClient()
   const perms = useVmPerms()
-  const dash = useQuery({
-    ...dashboardQueryOptions(5000),
-    enabled: perms.dashboard,
-  })
-  // 租户读不了 dashboard，槽位下拉改用自己能看到的列表。
   const slots = useQuery({
     ...vmsListQueryOptions(),
-    enabled: perms.known && !perms.dashboard,
+    enabled: perms.known,
   })
   const proxies = useQuery({ ...proxiesQueryOptions(), enabled: perms.admin })
   const schedulerPools = useQuery({
@@ -203,8 +201,7 @@ function VmDetailBody({
   const [resetMode, setResetMode] = useState<'keep' | 'traits'>('keep')
   const [resetInput, setResetInput] = useState('')
   const data = detail.data || {}
-  const slotList: Vm[] =
-    (perms.dashboard ? dash.data?.vms : slots.data?.items) || []
+  const slotList: Vm[] = slots.data?.items || []
   const listVm = slotList.find((v) => v.id === id)
   const detailVm = data.vm as Vm | undefined
   const rawVm = useMemo(
@@ -426,7 +423,7 @@ function VmDetailBody({
   const split = weeklySplitInfo(
     (acc.weekly_split ? acc : vm) as Record<string, unknown>
   )
-  const conc = concInfo(vm, dash.data?.routing?.tiers, fableCap(dash.data))
+  const conc = concInfo(vm, undefined, fableCap(undefined))
   const rpm = rpmInfo(vm, acc)
   const todayReadCache = Number(
     acc.today_cache_read_tokens ?? vm.today_cache_read_tokens ?? 0
@@ -462,7 +459,7 @@ function VmDetailBody({
         error={detail.error}
         skeleton={<VmDetailSkeleton />}
       >
-        <div className='mb-4 flex flex-wrap items-center gap-2'>
+        <div className='mb-4 flex min-w-0 flex-wrap items-center gap-2'>
           <Button variant='ghost' size='sm' asChild>
             <Link to='/vm'>列表</Link>
           </Button>
@@ -473,24 +470,34 @@ function VmDetailBody({
                 navigate({ to: '/vm/$id', params: { id: next } })
               }
             >
-              <SelectTrigger className='h-8 w-[220px]' aria-label='切换节点'>
+              <SelectTrigger
+                className='h-8 w-full min-w-0 sm:w-[220px]'
+                aria-label='切换节点'
+              >
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
                 {slotList.map((v) => (
                   <SelectItem key={v.id} value={v.id} className='max-w-[280px]'>
-                    <SlotIdentity vm={v} compact />
+                    <SlotIdentity vm={v} compact showSlotCode />
                   </SelectItem>
                 ))}
               </SelectContent>
             </Select>
+          ) : null}
+          {slotCodeOf(vm) ? (
+            <span className='rounded border border-border/70 bg-muted/60 px-1.5 py-0.5 font-mono text-xs font-medium text-muted-foreground tabular-nums'>
+              {slotCodeOf(vm)}
+            </span>
           ) : null}
           <PlatformChip vm={vm} />
           <ActiveVmBadge vm={vm} className='text-[11px]' />
           <RuntimeChip vm={vm} className='text-[11px]' />
           <NodeChip nodeId={vm.node_id} className='text-[11px]' />
           <NodePoolBadges pools={vm.pools} maxVisible={4} />
-          {overload ? null : <StatusMark tone={accountStatus(vm)} variant='pill' />}
+          {overload ? null : (
+            <StatusMark tone={accountStatus(vm)} variant='pill' />
+          )}
           {claudeTier(vm).key !== 'none' ? (
             <StatusMark tone={claudeTier(vm)} variant='pill' />
           ) : null}
@@ -510,12 +517,16 @@ function VmDetailBody({
             <SchedulableSwitch {...vmSchedulableProps(vm)} />
           </div>
           {perms.recovery ? (
-            <Button size='sm' variant='outline' onClick={() => setRecoveryOpen(true)}>
+            <Button
+              size='sm'
+              variant='outline'
+              onClick={() => setRecoveryOpen(true)}
+            >
               诊断与恢复
             </Button>
           ) : null}
           {perms.power ? (
-            <div className='ms-auto flex flex-wrap gap-2'>
+            <div className='flex flex-wrap gap-2 sm:ms-auto'>
               {vmRunning(vm) ? (
                 <Tooltip>
                   <TooltipTrigger asChild>
@@ -561,6 +572,16 @@ function VmDetailBody({
             </div>
           ) : null}
         </div>
+        {vm.auto_stop?.state === 'pending' ||
+        vm.auto_stop?.state === 'completed' ? (
+          <AutoStopBadge
+            vmId={vm.id}
+            isGemini={Boolean(vm.gemini)}
+            autoStop={vm.auto_stop}
+            canCancel={Boolean(perms.power || perms.admin)}
+            className='mb-3'
+          />
+        ) : null}
         <VmNameField
           vm={vm}
           canEdit={perms.admin}
@@ -570,10 +591,14 @@ function VmDetailBody({
           onSaveId={(nextId) => saveId.mutate(nextId)}
         />
         {recoveryOpen ? (
-          <VmRecoveryDialog vm={vm} open={recoveryOpen} onOpenChange={setRecoveryOpen} />
+          <VmRecoveryDialog
+            vm={vm}
+            open={recoveryOpen}
+            onOpenChange={setRecoveryOpen}
+          />
         ) : null}
-        <Tabs value={tab} onValueChange={onTabChange}>
-          <TabsList>
+        <Tabs value={tab} onValueChange={onTabChange} className='min-w-0'>
+          <TabsList className='w-full justify-start sm:w-fit'>
             <TabsTrigger value='overview'>概览</TabsTrigger>
             {tabs.includes('account') ? (
               <TabsTrigger value='account'>账号</TabsTrigger>
@@ -599,7 +624,7 @@ function VmDetailBody({
             vm={vm}
             acc={acc}
             proxy={proxy}
-            dash={dash}
+            dash={EMPTY_DASH}
             u5={u5}
             u7={u7}
             now={now}
@@ -616,7 +641,7 @@ function VmDetailBody({
             id={id}
             vm={vm}
             acc={acc}
-            dash={dash}
+            dash={EMPTY_DASH}
             credType={credType}
             officialCc={officialCc}
             u5={u5}
@@ -626,6 +651,9 @@ function VmDetailBody({
             todayWriteCache={todayWriteCache}
             todayHit={todayHit}
             today={today}
+            lifecycle={data.credential_lifecycle ?? vm.credential_lifecycle}
+            aggregate={data.credential_aggregate ?? vm.credential_aggregate}
+            history={data.credential_history ?? vm.credential_history}
             canRefresh={canRefresh}
             refreshBlocked={refreshBlocked}
             busy={busy}
@@ -709,7 +737,7 @@ function VmDetailBody({
               isCodex={isCodexVm(vm)}
               dataplane={vm.resolved_dataplane}
               cragKernelVersion={vm.resolved_crag_kernel_version}
-                            schedule={
+              schedule={
                 perms.admin ? (
                   <VmTestSchedule key={vm.id} vm={vm} {...test} />
                 ) : undefined

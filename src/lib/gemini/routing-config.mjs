@@ -4,13 +4,34 @@
  */
 
 import {
+  DEFAULT_GEMINI_ACP_OVERRIDES,
+  mergeGeminiAcpOverrides,
+  normalizeGeminiAcpOverrides,
+  validateGeminiAcpOverridesPatch,
+} from './agy-acp-spec.mjs'
+import {
   DEFAULT_GEMINI_TOOL_DESCRIPTION_RULES,
   mergeGeminiToolDescriptionRules,
   normalizeGeminiToolDescriptionRules,
   validateGeminiToolDescriptionRulesPatch,
 } from './tool-description-rules.mjs'
+import {
+  DEFAULT_GEMINI_WAF_SANITIZER_CONFIG,
+  mergeGeminiWafSanitizerConfig,
+  normalizeGeminiWafSanitizerConfig,
+  validateGeminiWafSanitizerPatch,
+} from './waf-prompt-sanitizer.mjs'
 
-export const GEMINI_STRATEGIES = Object.freeze(['balanced', 'fill', 'round_robin'])
+export const GEMINI_STRATEGIES = Object.freeze(['balanced', 'fill', 'cache_first'])
+const LEGACY_GEMINI_STRATEGIES = new Set(['round_robin', 'least_inflight_swrr'])
+
+export function normalizeGeminiPoolStrategy(raw, fallback = 'balanced') {
+  const value = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+  if (value === 'fill') return 'fill'
+  if (value === 'cache_first') return 'cache_first'
+  if (value === 'balanced' || LEGACY_GEMINI_STRATEGIES.has(value)) return 'balanced'
+  return fallback
+}
 
 export const DEFAULT_GEMINI_ROUTING = Object.freeze({
   enabled: true,
@@ -35,10 +56,14 @@ export const DEFAULT_GEMINI_ROUTING = Object.freeze({
     timeout_ms: 300_000,
     first_byte_timeout_ms: 90_000,
     idle_timeout_ms: 180_000,
-    circuit_failure_threshold: 3,
+    circuit_failure_threshold: 0,
     circuit_open_ms: 30_000,
     eligibility_probe_interval_secs: 180,
     account_check_interval_secs: 300,
+    usage_probe_interval_secs: 60,
+    usage_probe_concurrency: 2,
+    usage_probe_timeout_ms: 20_000,
+    usage_probe_account_ids: Object.freeze([]),
   }),
   sticky: Object.freeze({
     enabled: true,
@@ -47,7 +72,6 @@ export const DEFAULT_GEMINI_ROUTING = Object.freeze({
   failover: Object.freeze({
     max_account_switches: 3,
     quota_cooldown_ms: 60_000,
-    account_cooldown_ms: 300_000,
     unschedulable_on_502: false,
   }),
   shm: Object.freeze({
@@ -56,9 +80,24 @@ export const DEFAULT_GEMINI_ROUTING = Object.freeze({
     response_mb: 16,
   }),
   tool_description_rules: DEFAULT_GEMINI_TOOL_DESCRIPTION_RULES,
+  acp_overrides: DEFAULT_GEMINI_ACP_OVERRIDES,
+  waf_sanitizer: DEFAULT_GEMINI_WAF_SANITIZER_CONFIG,
 })
 
+export const DEFAULT_MATERIALIZE_REMOTE_IMAGES = true
+
+/**
+ * SSOT reader for `compatibility.materialize_remote_images` (matches Rust `gateway-upstream/src/unified.rs`).
+ * Defaults to `true`; set `compatibility.materialize_remote_images: false` to disable remote image fetching.
+ */
+export function resolveMaterializeRemoteImages(routing) {
+  return routing?.compatibility?.materialize_remote_images !== false
+}
+
 const PROTOCOL_KEYS = Object.freeze(Object.keys(DEFAULT_GEMINI_ROUTING.protocols))
+// Legacy routing.json & panel defaults that caused 15s mid-stream idle timeouts on thinking/tool turns.
+const LEGACY_DEFAULT_IDLE_TIMEOUT_MS = 15_000
+const LEGACY_DEFAULT_TIMEOUT_MS = 120_000
 
 function typedError(message, code) {
   const error = new TypeError(message)
@@ -74,6 +113,21 @@ function clampInt(raw, min, max, fallback) {
   const n = Number(raw)
   if (!Number.isFinite(n)) return fallback
   return Math.max(min, Math.min(max, Math.round(n)))
+}
+
+function normalizeUsageProbeAccountIds(raw) {
+  if (!Array.isArray(raw)) return []
+  const seen = new Set()
+  const out = []
+  for (const item of raw) {
+    if (typeof item !== 'string') continue
+    const trimmed = item.trim().slice(0, 128)
+    if (!trimmed || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    out.push(trimmed)
+    if (out.length >= 512) break
+  }
+  return out
 }
 
 function validateIntRange(obj, key, min, max, path, code) {
@@ -122,13 +176,18 @@ export function validateGeminiRoutingPatch(body = {}) {
   if (Object.hasOwn(gem, 'pool') && gem.pool !== undefined) {
     const pool = asObject(gem.pool)
     if (!pool) throw typedError('gemini.pool 必须是对象', 'invalid_gemini_pool')
-    if (Object.hasOwn(pool, 'strategy') && pool.strategy !== undefined && !GEMINI_STRATEGIES.includes(pool.strategy)) {
-      throw typedError('gemini.pool.strategy 必须是 balanced、fill 或 round_robin', 'invalid_gemini_pool')
+    if (
+      Object.hasOwn(pool, 'strategy') &&
+      pool.strategy !== undefined &&
+      !GEMINI_STRATEGIES.includes(pool.strategy) &&
+      !LEGACY_GEMINI_STRATEGIES.has(pool.strategy)
+    ) {
+      throw typedError('gemini.pool.strategy 必须是 balanced、fill 或 cache_first', 'invalid_gemini_pool')
     }
     validateIntRange(pool, 'accounts_per_daemon', 1, 256, 'gemini.pool', 'invalid_gemini_pool')
     validateBoolean(pool, 'daemon_fault_isolation', 'gemini.pool', 'invalid_gemini_pool')
     validateIntRange(pool, 'max_concurrency_per_account', 1, 64, 'gemini.pool', 'invalid_gemini_pool')
-    validateIntRange(pool, 'max_sessions_per_account', 1, 64, 'gemini.pool', 'invalid_gemini_pool')
+    validateIntRange(pool, 'max_sessions_per_account', 1, 256, 'gemini.pool', 'invalid_gemini_pool')
     validateIntRange(pool, 'min_warm_slots', 0, 16, 'gemini.pool', 'invalid_gemini_pool')
     if (
       Object.hasOwn(pool, 'min_warm_slots') &&
@@ -169,6 +228,32 @@ export function validateGeminiRoutingPatch(body = {}) {
         )
       }
     }
+    if (Object.hasOwn(pool, 'usage_probe_interval_secs') && pool.usage_probe_interval_secs !== undefined) {
+      const interval = pool.usage_probe_interval_secs
+      if (
+        typeof interval !== 'number' ||
+        !Number.isInteger(interval) ||
+        (interval !== 0 && (interval < 15 || interval > 3_600))
+      ) {
+        throw typedError(
+          'gemini.pool.usage_probe_interval_secs 必须是 0 或 15 到 3600 之间的整数',
+          'invalid_gemini_pool',
+        )
+      }
+    }
+    validateIntRange(pool, 'usage_probe_concurrency', 1, 8, 'gemini.pool', 'invalid_gemini_pool')
+    validateIntRange(pool, 'usage_probe_timeout_ms', 5_000, 60_000, 'gemini.pool', 'invalid_gemini_pool')
+    if (Object.hasOwn(pool, 'usage_probe_account_ids') && pool.usage_probe_account_ids !== undefined) {
+      const ids = pool.usage_probe_account_ids
+      if (!Array.isArray(ids) || ids.length > 512) {
+        throw typedError('gemini.pool.usage_probe_account_ids 必须是长度不超过 512 的字符串数组', 'invalid_gemini_pool')
+      }
+      for (const item of ids) {
+        if (typeof item !== 'string' || !item.trim() || item.trim().length > 128) {
+          throw typedError('gemini.pool.usage_probe_account_ids 仅允许非空字符串账号 ID', 'invalid_gemini_pool')
+        }
+      }
+    }
     validateIntRange(pool, 'max_queue', 0, 64, 'gemini.pool', 'invalid_gemini_pool')
     validateIntRange(pool, 'queue_timeout_ms', 100, 600_000, 'gemini.pool', 'invalid_gemini_pool')
     validateIntRange(pool, 'timeout_ms', 100, 600_000, 'gemini.pool', 'invalid_gemini_pool')
@@ -190,7 +275,6 @@ export function validateGeminiRoutingPatch(body = {}) {
     if (!failover) throw typedError('gemini.failover 必须是对象', 'invalid_gemini_failover')
     validateIntRange(failover, 'max_account_switches', 0, 20, 'gemini.failover', 'invalid_gemini_failover')
     validateIntRange(failover, 'quota_cooldown_ms', 5_000, 3_600_000, 'gemini.failover', 'invalid_gemini_failover')
-    validateIntRange(failover, 'account_cooldown_ms', 10_000, 3_600_000, 'gemini.failover', 'invalid_gemini_failover')
     validateBoolean(failover, 'unschedulable_on_502', 'gemini.failover', 'invalid_gemini_failover')
   }
 
@@ -204,6 +288,14 @@ export function validateGeminiRoutingPatch(body = {}) {
 
   if (Object.hasOwn(gem, 'tool_description_rules') && gem.tool_description_rules !== undefined) {
     validateGeminiToolDescriptionRulesPatch(gem.tool_description_rules, 'gemini.tool_description_rules')
+  }
+
+  if (Object.hasOwn(gem, 'acp_overrides') && gem.acp_overrides !== undefined) {
+    validateGeminiAcpOverridesPatch(gem.acp_overrides, 'gemini.acp_overrides')
+  }
+
+  if (Object.hasOwn(gem, 'waf_sanitizer') && gem.waf_sanitizer !== undefined) {
+    validateGeminiWafSanitizerPatch(gem.waf_sanitizer, 'gemini.waf_sanitizer')
   }
 }
 
@@ -227,6 +319,8 @@ export function mergeGeminiRouting(previous = {}, patch = {}) {
     failover: { ...prev.failover, ...(asObject(src.failover) || {}) },
     shm: { ...prev.shm, ...(asObject(src.shm) || {}) },
     tool_description_rules: mergeGeminiToolDescriptionRules(prev.tool_description_rules, src.tool_description_rules),
+    acp_overrides: mergeGeminiAcpOverrides(prev.acp_overrides, src.acp_overrides),
+    waf_sanitizer: mergeGeminiWafSanitizerConfig(prev.waf_sanitizer, src.waf_sanitizer),
   })
 }
 
@@ -245,7 +339,7 @@ export function normalizeGeminiRouting(raw = {}) {
   const rawPool = asObject(src.pool) || {}
   const defPool = DEFAULT_GEMINI_ROUTING.pool
   const maxConc = clampInt(rawPool.max_concurrency_per_account, 1, 64, defPool.max_concurrency_per_account)
-  const maxSessions = clampInt(rawPool.max_sessions_per_account, 1, 64, defPool.max_sessions_per_account)
+  const maxSessions = clampInt(rawPool.max_sessions_per_account, 1, 256, defPool.max_sessions_per_account)
   const minWarm = Math.min(maxConc, clampInt(rawPool.min_warm_slots, 0, 16, defPool.min_warm_slots))
   const rawTtl = rawPool.session_idle_ttl_secs
   const idleTtl = rawTtl === 0 ? 0 : clampInt(rawTtl, 10, 86_400, defPool.session_idle_ttl_secs)
@@ -257,8 +351,17 @@ export function normalizeGeminiRouting(raw = {}) {
     rawAccountCheckInterval === 0
       ? 0
       : clampInt(rawAccountCheckInterval, 60, 3_600, defPool.account_check_interval_secs)
+  const rawUsageProbeInterval = rawPool.usage_probe_interval_secs
+  const usageProbeInterval =
+    rawUsageProbeInterval === 0 ? 0 : clampInt(rawUsageProbeInterval, 15, 3_600, defPool.usage_probe_interval_secs)
+  const rawIdleTimeout = Number(rawPool.idle_timeout_ms)
+  const isLegacyIdleDefault =
+    Number.isFinite(rawIdleTimeout) && Math.round(rawIdleTimeout) === LEGACY_DEFAULT_IDLE_TIMEOUT_MS
+  const rawTurnTimeout = Number(rawPool.timeout_ms)
+  const isLegacyTimeoutPair =
+    isLegacyIdleDefault && Number.isFinite(rawTurnTimeout) && Math.round(rawTurnTimeout) === LEGACY_DEFAULT_TIMEOUT_MS
   const pool = {
-    strategy: GEMINI_STRATEGIES.includes(rawPool.strategy) ? rawPool.strategy : defPool.strategy,
+    strategy: normalizeGeminiPoolStrategy(rawPool.strategy, defPool.strategy),
     accounts_per_daemon: clampInt(rawPool.accounts_per_daemon, 1, 256, defPool.accounts_per_daemon),
     daemon_fault_isolation: rawPool.daemon_fault_isolation !== false,
     max_concurrency_per_account: maxConc,
@@ -267,13 +370,21 @@ export function normalizeGeminiRouting(raw = {}) {
     session_idle_ttl_secs: idleTtl,
     max_queue: clampInt(rawPool.max_queue, 0, 64, defPool.max_queue),
     queue_timeout_ms: clampInt(rawPool.queue_timeout_ms, 100, 600_000, defPool.queue_timeout_ms),
-    timeout_ms: clampInt(rawPool.timeout_ms, 100, 600_000, defPool.timeout_ms),
+    timeout_ms: isLegacyTimeoutPair
+      ? defPool.timeout_ms
+      : clampInt(rawPool.timeout_ms, 100, 600_000, defPool.timeout_ms),
     first_byte_timeout_ms: clampInt(rawPool.first_byte_timeout_ms, 100, 600_000, defPool.first_byte_timeout_ms),
-    idle_timeout_ms: clampInt(rawPool.idle_timeout_ms, 100, 600_000, defPool.idle_timeout_ms),
+    idle_timeout_ms: isLegacyIdleDefault
+      ? defPool.idle_timeout_ms
+      : clampInt(rawPool.idle_timeout_ms, 100, 600_000, defPool.idle_timeout_ms),
     circuit_failure_threshold: clampInt(rawPool.circuit_failure_threshold, 0, 20, defPool.circuit_failure_threshold),
     circuit_open_ms: clampInt(rawPool.circuit_open_ms, 1_000, 600_000, defPool.circuit_open_ms),
     eligibility_probe_interval_secs: eligibilityProbeInterval,
     account_check_interval_secs: accountCheckInterval,
+    usage_probe_interval_secs: usageProbeInterval,
+    usage_probe_concurrency: clampInt(rawPool.usage_probe_concurrency, 1, 8, defPool.usage_probe_concurrency),
+    usage_probe_timeout_ms: clampInt(rawPool.usage_probe_timeout_ms, 5_000, 60_000, defPool.usage_probe_timeout_ms),
+    usage_probe_account_ids: normalizeUsageProbeAccountIds(rawPool.usage_probe_account_ids),
   }
 
   const rawSticky = asObject(src.sticky) || {}
@@ -288,7 +399,6 @@ export function normalizeGeminiRouting(raw = {}) {
   const failover = {
     max_account_switches: clampInt(rawFailover.max_account_switches, 0, 20, defFailover.max_account_switches),
     quota_cooldown_ms: clampInt(rawFailover.quota_cooldown_ms, 5_000, 3_600_000, defFailover.quota_cooldown_ms),
-    account_cooldown_ms: clampInt(rawFailover.account_cooldown_ms, 10_000, 3_600_000, defFailover.account_cooldown_ms),
     unschedulable_on_502:
       rawFailover.unschedulable_on_502 !== undefined
         ? rawFailover.unschedulable_on_502 !== false
@@ -312,6 +422,8 @@ export function normalizeGeminiRouting(raw = {}) {
     failover,
     shm,
     tool_description_rules: normalizeGeminiToolDescriptionRules(src.tool_description_rules),
+    acp_overrides: normalizeGeminiAcpOverrides(src.acp_overrides),
+    waf_sanitizer: normalizeGeminiWafSanitizerConfig(src.waf_sanitizer),
   }
 }
 

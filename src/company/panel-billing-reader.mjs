@@ -22,6 +22,8 @@ export function panelQuotaSnapshot(accountQuota) {
 export function createPanelBillingReader({ enabled = usagePoolEnabled, read = usageRead, now = Date.now } = {}) {
   const scopes = new WeakMap()
   return async function readBilling(requestLog, accountWindows) {
+    if (typeof requestLog?.billingStatsAsync === 'function')
+      return structuredClone(await requestLog.billingStatsAsync({ accountWindows }))
     if (!requestLog?.billingStats) return null
     if (!enabled()) return requestLog.billingStats({ accountWindows })
     let cache = scopes.get(requestLog)

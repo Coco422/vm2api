@@ -32,13 +32,7 @@ import {
   validateInferenceRoutingPatch,
 } from '../../src/lib/vm/slot-engine.mjs'
 
-import {
-  getVm,
-  listVms,
-  persistSlotEnginePolicy,
-  persistSlotEnginePolicyMany,
-  summarizeVm,
-} from '../../src/lib/vm/vm-registry.mjs'
+import { getVm, listVms, persistSlotEnginePolicy, summarizeVm } from '../../src/lib/vm/vm-registry.mjs'
 
 test('session slots default to native capacity and clamp persisted values', () => {
   assert.equal(KERNEL_NATIVE_SLOT_COUNT, 20)
@@ -239,18 +233,6 @@ test('persisted CRAG pin survives summary projection and overrides conflicting g
   assert.equal(resolveKernelDataplane(wrapped, { inference: { dataplane: 'crag' } }), 'wrap')
 })
 
-test('persistSlotEnginePolicyMany updates listed ids only', () => {
-  const root = makeRoot()
-  writeVm(root, 'vm-01')
-  writeVm(root, 'vm-02')
-  const report = persistSlotEnginePolicyMany(root, ['vm-01'], { inference_engine: 'rust' })
-  assert.equal(report.updated, 1)
-  assert.equal(report.items[0].inference_engine, 'rust')
-  const two = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-02.json'), 'utf8'))
-  assert.equal(two.inference_engine, undefined)
-  fs.rmSync(root, { recursive: true, force: true })
-})
-
 test('patch parsers reject unknown values', () => {
   assert.equal(parseSlotEnginePolicyPatch({}).ok, false)
   assert.equal(parseSlotEnginePolicyPatch({ inference_engine: 'kvm' }).ok, false)
@@ -379,4 +361,24 @@ test('CRAG shm_profile defaults to native_multisession and supports explicit co_
   const cleared = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-ms.json'), 'utf8'))
   assert.equal(cleared.shm_profile, undefined)
   assert.equal(summarizeVm(cleared).shm_profile, undefined)
+})
+
+test('mode_b_builder_profile and mode_b_max_builders normalize and validate strictly', () => {
+  assert.equal(normalizeInferenceConfig({}).mode_b_builder_profile, 'auto')
+  assert.equal(normalizeInferenceConfig({}).mode_b_max_builders, null)
+  for (const profile of ['auto', 'eco', 'balanced', 'performance']) {
+    assert.equal(normalizeInferenceConfig({ mode_b_builder_profile: profile }).mode_b_builder_profile, profile)
+    assert.deepEqual(validateInferenceRoutingPatch({ inference: { mode_b_builder_profile: profile } }), [])
+  }
+  assert.equal(normalizeInferenceConfig({ mode_b_builder_profile: 'bogus' }).mode_b_builder_profile, 'auto')
+  assert.ok(validateInferenceRoutingPatch({ inference: { mode_b_builder_profile: 'turbo' } }).length > 0)
+  assert.ok(validateInferenceRoutingPatch({ inference: { mode_b_builder_profile: 123 } }).length > 0)
+
+  assert.equal(normalizeInferenceConfig({ mode_b_max_builders: 4 }).mode_b_max_builders, 4)
+  assert.equal(normalizeInferenceConfig({ mode_b_max_builders: 99 }).mode_b_max_builders, null)
+  assert.deepEqual(validateInferenceRoutingPatch({ inference: { mode_b_max_builders: null } }), [])
+  assert.deepEqual(validateInferenceRoutingPatch({ inference: { mode_b_max_builders: 6 } }), [])
+  assert.ok(validateInferenceRoutingPatch({ inference: { mode_b_max_builders: 0 } }).length > 0)
+  assert.ok(validateInferenceRoutingPatch({ inference: { mode_b_max_builders: 21 } }).length > 0)
+  assert.ok(validateInferenceRoutingPatch({ inference: { mode_b_max_builders: '4' } }).length > 0)
 })

@@ -77,6 +77,8 @@ export const ROUTE_VIEWS = {
   '/logs': 'logs',
   '/cluster': 'cluster',
   '/vm': 'vm',
+  // Lifecycle administration follows the tenant management allowlist.
+  '/lifecycles': 'users',
   '/import': 'import',
   '/pools': 'pools',
   '/specs': 'specs',

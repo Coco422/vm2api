@@ -1,3 +1,4 @@
+import { configureSlotCapacity } from '../../src/lib/vm/slot-capacity.mjs'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -6,32 +7,33 @@ import test, { after, before } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
 import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import {
   FailoverRunner,
   adoptProviderResponseHeaders,
   opaque429Tracker,
   poolOverloadedError,
-  sessionCircuitDedupe,
   vmTimeoutTracker,
 } from '../../src/lib/pool/failover-runner.mjs'
 import {
   PoolScheduler,
   accountIdOf,
   familyLimitsOf,
-  filterByHostMemory,
   formatPoolSelectionSummary,
   normalizePoolRouting,
   quotaGuardConfigOf,
   quotaGuardLevel,
-  seatHomes,
+  seatCapOf,
   validateQuotaRoutingPatch,
 } from '../../src/lib/pool/pool-scheduler.mjs'
 import {
   SchedulerUnavailableError,
+  VIRTUAL_POOL_IDS,
   createSchedulerRuntime,
   formatNodeKey,
 } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import { listVms } from '../../src/lib/vm/vm-registry.mjs'
+import { shouldGateSchedulerLease } from '../../src/lib/pool/daily-session-gate.mjs'
 import { atomicWriteJson, setVmWriteHook } from '../../src/lib/vm/vm-file.mjs'
 import {
   flushVmDbSyncAsync,
@@ -188,6 +190,32 @@ test('normalizePoolRouting and PoolScheduler.reloadConfig clamp timeouts and rep
   assert.equal(pool.config.fallback_wait_timeout_ms, 120000)
   assert.equal(pool.config.queue_max, 999)
   assert.equal(pool.snapshot().engine, 'rust')
+  assert.equal(pool.planner, undefined, 'legacy SeatPlanner must remain removed')
+  assert.equal(pool.kernelLeaseStats, undefined, 'legacy KernelLeaseStats must remain removed')
+
+  for (const legacy of ['weighted-round-robin', 'round-robin', 'lru', 'fill-first', 'nope']) {
+    assert.equal(normalizePoolRouting({ strategy: legacy }).strategy, 'balanced')
+  }
+  const deadStored = normalizePoolRouting({
+    max_waiters_per_account: 100,
+    seat_grace_ms: 999999,
+    seat_budget_reserve_pct: 0.9,
+    kernel_lease_queue_grace_ms: 999999,
+    kernel_lease: 'observe',
+  })
+  assert.equal(Object.hasOwn(deadStored, 'max_waiters_per_account'), false)
+  assert.equal(deadStored.seat_grace_ms, 999999)
+  assert.equal(deadStored.seat_budget_reserve_pct, 0.9)
+  assert.equal(deadStored.kernel_lease_queue_grace_ms, 999999)
+  assert.equal(deadStored.kernel_lease, 'observe')
+  for (const deadDefault of [
+    'seat_grace_ms',
+    'seat_budget_reserve_pct',
+    'kernel_lease_queue_grace_ms',
+    'kernel_lease',
+  ]) {
+    assert.equal(Object.hasOwn(normalizePoolRouting({}), deadDefault), false)
+  }
 
   pool.reloadConfig({ fallback_wait_timeout_ms: null, strategy: 'fill' })
   assert.equal(Object.hasOwn(pool.config, 'sticky_wait_timeout_ms'), false)
@@ -200,7 +228,7 @@ test('normalizePoolRouting and PoolScheduler.reloadConfig clamp timeouts and rep
   assert.equal(norm.max_subagents_per_session, 2)
 })
 
-test('formatPoolSelectionSummary, seatHomes, filterByHostMemory, quotaGuardLevel, and familyLimitsOf', () => {
+test('formatPoolSelectionSummary, quotaGuardLevel, and familyLimitsOf', () => {
   assert.equal(formatPoolSelectionSummary({}), '')
   assert.equal(
     formatPoolSelectionSummary({
@@ -213,27 +241,6 @@ test('formatPoolSelectionSummary, seatHomes, filterByHostMemory, quotaGuardLevel
   assert.equal(
     formatPoolSelectionSummary({ reason: 'no_eligible_accounts', eligible: 0 }),
     'no_eligible_accounts eligible=0',
-  )
-
-  assert.deepEqual(seatHomes({ deviceVm: 'vm-1', familyVm: 'vm-2', familyFirst: false }), [
-    { vmId: 'vm-1', reason: 'device-affinity' },
-    { vmId: 'vm-2', reason: 'family-affinity' },
-  ])
-  assert.deepEqual(seatHomes({ deviceVm: 'vm-1', familyVm: 'vm-1', familyFirst: true }), [
-    { vmId: 'vm-1', reason: 'family-affinity' },
-  ])
-
-  const filtered = filterByHostMemory(
-    [
-      { vmId: 'vm-ok', hostPressure: 'ok' },
-      { vmId: 'vm-warn', hostPressure: 'warning' },
-      { vmId: 'vm-crit', hostPressure: 'critical' },
-    ],
-    'vm-crit',
-  )
-  assert.deepEqual(
-    filtered.map((c) => c.vmId),
-    ['vm-ok', 'vm-crit'],
   )
 
   assert.throws(
@@ -281,7 +288,6 @@ test('FailoverRunner helper exports remain intact and legacy sessionTails is per
 
   assert.equal(typeof vmTimeoutTracker.recordTimeout, 'function')
   assert.equal(typeof opaque429Tracker.record, 'function')
-  assert.equal(typeof sessionCircuitDedupe.clear, 'function')
 })
 
 // ---------------------------------------------------------------------------
@@ -349,6 +355,7 @@ test('PoolScheduler.selectAndReserve, peekAccount, weight tier priority, exclude
   assert.equal(first.ok, true)
   assert.equal(first.vmId, 'vm-high')
   assert.equal(first.accountId, 'acc-high')
+  assert.equal(first.kernelLease, undefined, 'legacy Node kernelLease field is removed in M3')
   assert.ok(first.leaseId)
   assert.equal(pool.snapshot().inflight['acc-high'], 1)
   first.release()
@@ -530,11 +537,13 @@ test('FailoverRunner enforces admin-only pinVmId and PoolScheduler quota restric
 
   // Tenant / strict pool scope isolation via SchedulerPoolsRepo + real Rust snapshot.
   const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pool-sched-db-'))
-  const keyStore = new ApiKeyStore({ dataDir: dbDir })
-  t.after(() => {
+  const testDb = await openTestDatabase({ dataDir: dbDir, prefix: 'pool_sched' })
+  const keyStore = new ApiKeyStore({ dataDir: dbDir, db: testDb.db })
+  t.after(async () => {
     try {
       keyStore.close?.()
     } catch {}
+    await testDb.close()
     fs.rmSync(dbDir, { recursive: true, force: true })
   })
   const poolsRepo = new SchedulerPoolsRepo(keyStore.db)
@@ -652,8 +661,13 @@ test('vm-db-sync PG mode offloads single-VM writes to async pgPool UNNEST and av
   assert.ok(upsertCall, 'PG vm-db-sync must use async UNNEST upsert')
   assert.deepEqual(upsertCall.params[0], ['vm-01'], 'must only upsert the single changed vmId')
   assert.deepEqual(upsertCall.params[1], ['vm-01-updated'])
-  assert.equal(upsertCall.params[7][0], null, 'access_token column must stay null')
-  const storedJson = JSON.parse(upsertCall.params[18][0])
+  assert.equal(
+    /access_token|refresh_token|session_key/i.test(upsertCall.sql),
+    false,
+    'dead token columns must not be written by PG UNNEST',
+  )
+  assert.equal(upsertCall.params.length, 21)
+  const storedJson = JSON.parse(upsertCall.params[15][0])
   assert.equal(storedJson.claude.access_token, undefined, 'vm_json must strip credential secrets')
   assert.equal(storedJson.claude.has_access, true)
 
@@ -676,4 +690,560 @@ test('vm-db-sync PG mode offloads single-VM writes to async pgPool UNNEST and av
   const watchUpserts = pgQueries.filter((q) => /INSERT INTO vms[\s\S]*UNNEST/i.test(q.sql))
   assert.equal(watchUpserts.length, 1, 'external edit should trigger a single async PG upsert')
   assert.deepEqual(watchUpserts[0].params[0], ['vm-02'], 'fs.watch must sync ONLY changed vm-02, not vm-01 or vm-03')
+})
+
+test('validateQuotaRoutingPatch validates quota.daily_session_gate alongside exhaustion guard', () => {
+  validateQuotaRoutingPatch({
+    quota: {
+      daily_session_gate: {
+        enabled: true,
+        reset_timezone: 'Asia/Shanghai',
+        tier_limits: { default: 10, pro: 20, max_5x: 50, max_20x: 100, team: 80, enterprise: 0 },
+      },
+    },
+  })
+  assert.throws(
+    () => validateQuotaRoutingPatch({ quota: { daily_session_gate: { reset_timezone: 'Bad/Zone' } } }),
+    (err) => err instanceof TypeError && err.code === 'invalid_quota_config',
+  )
+  assert.throws(
+    () => validateQuotaRoutingPatch({ quota: { daily_session_gate: { tier_limits: { pro: -1 } } } }),
+    (err) => err instanceof TypeError && err.code === 'invalid_quota_config',
+  )
+  assert.throws(
+    () => validateQuotaRoutingPatch({ quota: { daily_session_gate: { unknown: 1 } } }),
+    (err) => err instanceof TypeError && err.code === 'invalid_quota_config',
+  )
+})
+
+test('shouldGateSchedulerLease gates new Claude leases (including subagent_follow_parent & short probes) and skips continuing/admin-diagnostic/codex', () => {
+  const baseReq = { session_id: 'sess-new-1' }
+  const claudeRes = (why) => ({
+    selected_node: { node_type: 'claude_vm', node_id: 'vm-01' },
+    explain: { affinity: { why } },
+  })
+
+  // New primary Claude session placements (normal, machine home, busy spill) are gated
+  assert.equal(shouldGateSchedulerLease(baseReq, claudeRes('tier_ranked')), true)
+  assert.equal(shouldGateSchedulerLease(baseReq, claudeRes('machine_home_hit')), true)
+  assert.equal(shouldGateSchedulerLease(baseReq, claudeRes('session_spill_busy')), true)
+
+  // Continuing sessions are NOT gated
+  assert.equal(shouldGateSchedulerLease(baseReq, claudeRes('session_hit')), false)
+  assert.equal(shouldGateSchedulerLease(baseReq, claudeRes('session_hit_after_wait')), false)
+  assert.equal(
+    shouldGateSchedulerLease({ ...baseReq, is_ephemeral_probe: true }, claudeRes('ephemeral_follow_session')),
+    false,
+  )
+
+  // M1 security: caller-supplied parent_session_id MUST NOT exempt new session_ids,
+  // even when Rust returned subagent_follow_parent or ephemeral_follow_session
+  assert.equal(shouldGateSchedulerLease({ ...baseReq, parent_session_id: 'parent-1' }, claudeRes('tier_ranked')), true)
+  assert.equal(
+    shouldGateSchedulerLease({ ...baseReq, parent_session_id: 'parent-1' }, claudeRes('subagent_follow_parent')),
+    true,
+  )
+  assert.equal(
+    shouldGateSchedulerLease(
+      { ...baseReq, is_ephemeral_probe: true, parent_session_id: 'parent-1' },
+      claudeRes('ephemeral_follow_session'),
+    ),
+    true,
+  )
+
+  // Server-minted compaction summary_fork following its parent session is exempted,
+  // while summary_fork landing via tier_ranked (new slot) is still gated.
+  assert.equal(
+    shouldGateSchedulerLease(
+      { ...baseReq, session_id_source: 'summary_fork', is_ephemeral_probe: true, parent_session_id: 'parent-1' },
+      claudeRes('ephemeral_follow_session'),
+    ),
+    false,
+  )
+  assert.equal(
+    shouldGateSchedulerLease(
+      { ...baseReq, session_id_source: 'summary_fork', is_ephemeral_probe: true, parent_session_id: 'parent-1' },
+      claudeRes('tier_ranked'),
+    ),
+    true,
+  )
+
+  // M2 security: arbitrary short prompts (`is_ephemeral_probe`) ARE gated; genuine admin diagnostics are NOT gated
+  assert.equal(shouldGateSchedulerLease({ ...baseReq, is_ephemeral_probe: true }, claudeRes('tier_ranked')), true)
+  assert.equal(
+    shouldGateSchedulerLease(
+      { ...baseReq, is_admin_diagnostic: true, pin_node_key: 'claude_vm:vm-01' },
+      claudeRes('tier_ranked'),
+    ),
+    false,
+  )
+  assert.equal(shouldGateSchedulerLease({ ...baseReq, is_admin_diagnostic: true }, claudeRes('tier_ranked')), false)
+
+  // Missing session_id or non-claude_vm node types (Codex / API endpoint) are NOT gated
+  assert.equal(shouldGateSchedulerLease({ session_id: '' }, claudeRes('tier_ranked')), false)
+  assert.equal(shouldGateSchedulerLease({}, claudeRes('tier_ranked')), false)
+  assert.equal(
+    shouldGateSchedulerLease(baseReq, {
+      selected_node: { node_type: 'codex_vm', node_id: 'vm-codex' },
+      explain: { affinity: { why: 'tier_ranked' } },
+    }),
+    false,
+  )
+})
+
+test('Phase 1 SSOT: stateless StickyRouter, kernel concurrency extraction, seatSnapshot fallback floor, and fail-closed waitForSlotDrain', async (t) => {
+  const { extractKernelMaxConcurrency } = await import('../../src/lib/pool/pool-scheduler.mjs')
+  const { StickyRouter } = await import('../../src/lib/pool/sticky-router.mjs')
+  const { waitForSlotDrain } = await import('../../src/lib/vm/vm-registry.mjs')
+
+  // 1. shouldGateSchedulerLease exempts session_stand_in_hit and handles parent_session_id trimming cleanly
+  assert.equal(
+    shouldGateSchedulerLease(
+      { session_id: 'sess-standin-1' },
+      {
+        selected_node: { node_type: 'claude_vm', node_id: 'vm-02' },
+        explain: { affinity: { why: 'session_stand_in_hit' } },
+      },
+    ),
+    false,
+  )
+  assert.equal(
+    shouldGateSchedulerLease(
+      { session_id: 'sess-ephem-1', parent_session_id: '   ' },
+      {
+        selected_node: { node_type: 'claude_vm', node_id: 'vm-01' },
+        explain: { affinity: { why: 'ephemeral_follow_session' } },
+      },
+    ),
+    false,
+  )
+
+  // 2. StickyRouter({ stateless: true }) performs key extraction with zero DB/L1 writes
+  const statelessSticky = new StickyRouter({ stateless: true })
+  assert.equal(statelessSticky.stateless, true)
+  assert.equal(statelessSticky.db, null)
+  assert.equal(statelessSticky.repo, null)
+  const extracted = statelessSticky.extractKey(
+    { headers: { 'x-session-id': 'sess-stateless-1' }, apiKeyRecord: { id: 7 } },
+    {},
+  )
+  assert.ok(String(extracted).includes('sess-stateless-1'))
+  const poolKeys = statelessSticky.sessionPoolKeys(
+    { headers: {}, apiKeyRecord: { id: 7 } },
+    {},
+    { sessionId: 'sess-canon-1', deviceId: 'dev-1' },
+  )
+  assert.equal(poolKeys.stickyKey, 'sess:sess-canon-1')
+  assert.equal(statelessSticky.bind('sess:sess-canon-1', { accountId: 'acc-1', vmId: 'vm-01' }), false)
+  assert.equal(statelessSticky.resolve('sess:sess-canon-1'), null)
+  assert.equal(await statelessSticky.resolveAsync('sess:sess-canon-1'), null)
+  assert.equal(statelessSticky.rebindFamily('family2:sess-canon-1', { accountId: 'acc-1', vmId: 'vm-01' }), null)
+  assert.equal(statelessSticky.latestParentPoolKey({ apiKeyRecord: { id: 7 } }, { deviceId: 'dev-1' }), null)
+  assert.equal(statelessSticky._l1.size, 0)
+
+  // 3. extractKernelMaxConcurrency & normalizePoolRouting
+  assert.equal(
+    extractKernelMaxConcurrency({
+      mode_b_effective_max_builders: 2.9,
+      effective_max_builders: 5,
+      max_builders: 8,
+      max_concurrency: 10,
+    }),
+    2,
+  )
+  assert.equal(extractKernelMaxConcurrency({ effective_max_builders: '3', max_concurrency: 8 }), 3)
+  assert.equal(extractKernelMaxConcurrency({ max_builders: 4 }), 4)
+  assert.equal(extractKernelMaxConcurrency({ max_concurrency: 6 }), 6)
+  assert.equal(extractKernelMaxConcurrency({ max_concurrency: 0 }), null)
+  assert.equal(extractKernelMaxConcurrency({ max_concurrency: 500 }), null)
+  assert.equal(extractKernelMaxConcurrency(null), null)
+
+  assert.equal(normalizePoolRouting({ unbound_idle_first_window_seconds: 0 }).unbound_idle_first_window_seconds, 0)
+  assert.equal(
+    normalizePoolRouting({ unbound_idle_first_window_seconds: 999999 }).unbound_idle_first_window_seconds,
+    86400,
+  )
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(
+      normalizePoolRouting({ unbound_idle_first_window_seconds: null }),
+      'unbound_idle_first_window_seconds',
+    ),
+    false,
+  )
+
+  // 4. PoolScheduler liveVmInflightMap, totalVmInflight, seatSnapshot fallback floor, and waitForSlotDrain
+  const root = makeProject()
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+
+  let completelyUnavailable = false
+  let authoritativeResult = { ok: false, snapshot: null, reason: 'live_snapshot_unavailable' }
+  const mockRuntime = {
+    isCompletelyUnavailable: () => completelyUnavailable,
+    peekLiveSnapshot: () => null,
+    fetchLiveSnapshot: async () => null,
+    fetchAuthoritativeLiveSnapshot: async () => authoritativeResult,
+  }
+  const sched = new PoolScheduler({
+    projectRoot: root,
+    runtimeRepo: new MemoryRuntimeRepo(),
+    schedulerRuntime: mockRuntime,
+  })
+  sched.bumpVmInflight('vm-01', 1)
+
+  // While Rust sidecar is alive (isCompletelyUnavailable() === false), cold liveSnap NEVER fabricates seats from vmInflight
+  const coldSeats = sched.seatSnapshot(null)
+  assert.deepEqual(coldSeats.seats, {})
+  assert.deepEqual(coldSeats.codex_seats, {})
+
+  // When Rust sidecar is genuinely down (isCompletelyUnavailable() === true), vmInflight floor activates
+  completelyUnavailable = true
+  const fallbackSeats = sched.seatSnapshot(null)
+  assert.equal(fallbackSeats.seats['vm-01']?.inflight, 1)
+  completelyUnavailable = false
+  sched.bumpVmInflight('vm-01', -1)
+  assert.equal(sched.vmInflight.size, 0)
+
+  const liveSnapWithBoth = {
+    ok: true,
+    global_queue_depth: 2,
+    queue_max: 50,
+    nodes: [
+      {
+        node_key: 'claude_vm:vm-01',
+        node_type: 'claude_vm',
+        node_id: 'vm-01',
+        schedulable: true,
+        in_flight: 1,
+        effective_in_flight: 3,
+        max_concurrency: 4,
+        effective_max_concurrency: 2,
+        max_sessions: 2,
+        active_sessions: 1,
+        sessions: [{ session_id: 's-claude-1', inflight: 1, is_primary: true }],
+      },
+      {
+        node_key: 'codex_vm:vm-codex-1',
+        node_type: 'codex_vm',
+        node_id: 'vm-codex-1',
+        schedulable: true,
+        in_flight: 2,
+        effective_in_flight: 2,
+        max_concurrency: 4,
+        effective_max_concurrency: 4,
+        max_sessions: 4,
+        active_sessions: 2,
+        sessions: [{ session_id: 's-codex-1', inflight: 2, is_primary: true }],
+      },
+    ],
+    pools: [],
+  }
+  assert.equal(sched.totalVmInflight('vm-01', liveSnapWithBoth, { includeExternal: false }), 1)
+  assert.equal(sched.totalVmInflight('vm-01', liveSnapWithBoth, { includeExternal: true }), 3)
+  assert.equal(sched.totalVmInflight('vm-codex-1', liveSnapWithBoth), 2)
+  assert.equal(sched.liveVmInflightMap(liveSnapWithBoth).get('vm-codex-1'), 2)
+
+  const richSeats = sched.seatSnapshot(liveSnapWithBoth)
+  assert.equal(richSeats.seats['vm-01']?.seats_used, 1)
+  assert.equal(richSeats.codex_seats['vm-codex-1']?.seats_used, 2)
+  assert.equal(richSeats.codex_seats['vm-codex-1']?.inflight, 2)
+
+  // waitForSlotDrain fails closed when authoritative live snapshot RPC fails even with vmInflight = 0
+  const drainFailed = await waitForSlotDrain(sched, ['vm-codex-1'], { timeoutMs: 50 })
+  assert.equal(drainFailed.ok, false)
+  assert.equal(drainFailed.reason, 'live_snapshot_unavailable')
+
+  // waitForSlotDrain blocks while Rust reports an active codex_vm lease
+  authoritativeResult = { ok: true, snapshot: liveSnapWithBoth, reason: null }
+  const drainBusy = await waitForSlotDrain(sched, ['vm-codex-1'], { timeoutMs: 50 })
+  assert.equal(drainBusy.ok, false)
+  assert.equal(drainBusy.inflight, 2)
+
+  // waitForSlotDrain succeeds once Rust authoritative live snapshot confirms 0 in-flight
+  authoritativeResult = {
+    ok: true,
+    snapshot: {
+      ...liveSnapWithBoth,
+      nodes: liveSnapWithBoth.nodes.map((n) => ({ ...n, in_flight: 0, effective_in_flight: 0 })),
+    },
+    reason: null,
+  }
+  const drainIdle = await waitForSlotDrain(sched, ['vm-codex-1'], { timeoutMs: 50 })
+  assert.equal(drainIdle.ok, true)
+  assert.equal(drainIdle.inflight, 0)
+})
+
+function makeNamedPoolRankNode(id, type = 'claude_vm') {
+  return {
+    node_key: `${type}:${id}`,
+    node_type: type,
+    node_id: id,
+    schedulable: true,
+    in_flight: 1,
+    effective_in_flight: 1,
+    max_concurrency: 4,
+    effective_max_concurrency: 4,
+    max_sessions: 10,
+    active_sessions: 1,
+    sessions: [],
+  }
+}
+
+test('PoolScheduler.seatSnapshot prefers enabled named pools over __virtual_claude__ for queue_depth and schedule_rank (#2792)', () => {
+  const disabledPools = new Set(['pool_disabled'])
+  const sched = new PoolScheduler({
+    schedulerRuntime: {
+      isPoolEnabled: (poolId) => !disabledPools.has(poolId),
+    },
+  })
+
+  const liveSnap = {
+    ok: true,
+    global_queue_depth: 6,
+    queue_max: 50,
+    nodes: [
+      makeNamedPoolRankNode('vm-named-1'),
+      makeNamedPoolRankNode('vm-multi-1'),
+      makeNamedPoolRankNode('vm-virtual-only'),
+      makeNamedPoolRankNode('vm-codex-1', 'codex_vm'),
+    ],
+    pools: [
+      {
+        pool_id: VIRTUAL_POOL_IDS.all,
+        queue_depth: 0,
+        ranked_nodes: [
+          { node_key: 'claude_vm:vm-named-1', rank: 9 },
+          { node_key: 'claude_vm:vm-virtual-only', rank: 8 },
+          { node_key: 'codex_vm:vm-codex-1', rank: 7 },
+        ],
+      },
+      {
+        pool_id: VIRTUAL_POOL_IDS.claude,
+        queue_depth: 0,
+        ranked_nodes: [
+          { node_key: 'claude_vm:vm-named-1', rank: 3 },
+          { node_key: 'claude_vm:vm-multi-1', rank: 4 },
+          { node_key: 'claude_vm:vm-virtual-only', rank: 2 },
+        ],
+      },
+      {
+        pool_id: VIRTUAL_POOL_IDS.codex,
+        queue_depth: 1,
+        ranked_nodes: [{ node_key: 'codex_vm:vm-codex-1', rank: 1 }],
+      },
+      {
+        // Disabled named pool must be ignored even if listed in live snapshot.
+        pool_id: 'pool_disabled',
+        queue_depth: 99,
+        ranked_nodes: [{ node_key: 'claude_vm:vm-virtual-only', rank: 1 }],
+      },
+      {
+        pool_id: 'pool_prod_a',
+        queue_depth: 0,
+        ranked_nodes: [
+          { node_key: 'claude_vm:vm-named-1', rank: 1 },
+          { node_key: 'claude_vm:vm-multi-1', rank: 2 },
+        ],
+      },
+      {
+        pool_id: 'pool_prod_busy',
+        queue_depth: 5,
+        ranked_nodes: [{ node_key: 'claude_vm:vm-multi-1', rank: null, exclude_reason: 'concurrency_full' }],
+      },
+    ],
+  }
+
+  const snap = sched.seatSnapshot(liveSnap)
+
+  // 1. VM in named pool takes rank from named pool instead of __virtual_claude__ (even when queue_depth is 0).
+  assert.equal(snap.seats['vm-named-1'].schedule_rank, 1)
+  assert.equal(snap.seats['vm-named-1'].schedule_rank_reason, 'eligible')
+  assert.equal(snap.seats['vm-named-1'].queue_depth, 0)
+
+  // 2. VM in multiple enabled named pools surfaces the deepest queue and that pool's rank/reason.
+  assert.equal(snap.seats['vm-multi-1'].queue_depth, 5)
+  assert.equal(snap.seats['vm-multi-1'].schedule_rank, null)
+  assert.equal(snap.seats['vm-multi-1'].schedule_rank_reason, 'concurrency_full')
+
+  // 3. VM only in disabled named pool + virtual pools ignores disabled pool and uses __virtual_claude__ (not __virtual_all__).
+  assert.equal(snap.seats['vm-virtual-only'].queue_depth, 0)
+  assert.equal(snap.seats['vm-virtual-only'].schedule_rank, 2)
+
+  // 4. Codex VM falls back to __virtual_codex__ rather than __virtual_all__.
+  assert.equal(snap.codex_seats['vm-codex-1'].queue_depth, 1)
+  assert.equal(snap.codex_seats['vm-codex-1'].schedule_rank, 1)
+})
+
+test('PoolScheduler.seatSnapshot prefers active named-pool membership over disabled membership in another named pool (#2792)', () => {
+  const sched = new PoolScheduler()
+  const snap = sched.seatSnapshot({
+    ok: true,
+    global_queue_depth: 0,
+    queue_max: 50,
+    nodes: [makeNamedPoolRankNode('vm-shared')],
+    pools: [
+      {
+        pool_id: 'pool_where_member_off',
+        queue_depth: 3,
+        ranked_nodes: [{ node_key: 'claude_vm:vm-shared', rank: null, exclude_reason: 'disabled' }],
+      },
+      {
+        pool_id: 'pool_where_member_on',
+        queue_depth: 1,
+        ranked_nodes: [{ node_key: 'claude_vm:vm-shared', rank: 1 }],
+      },
+    ],
+  })
+
+  assert.equal(snap.seats['vm-shared'].queue_depth, 1)
+  assert.equal(snap.seats['vm-shared'].schedule_rank, 1)
+  assert.equal(snap.seats['vm-shared'].schedule_rank_reason, 'eligible')
+})
+
+test('SchedulerRuntime.buildConfigSnapshot inherits global inference.session_slots for unpinned Claude VMs while respecting V4 & wrap bounds (#2857)', (t) => {
+  configureSlotCapacity({ enabled: true })
+  t.after(() => configureSlotCapacity())
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2-sess-2857-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+
+  const oldMax20 = {
+    id: 'vm-old-max20',
+    kernel: 'crag-debian13',
+    dataplane: 'crag',
+    status: 'running',
+    schedulable: true,
+    claude: { has_access: true, account_tier: 'max', rate_limit_tier: 'default_claude_max_20x' },
+    policy: {
+      sessionSlots: 20,
+      sessionSlotsOverride: false,
+      maxSessions: 0,
+      sessionsOverride: false,
+      maxConcurrency: 5,
+      concurrencyOverride: false,
+    },
+  }
+  const newMax20 = {
+    id: 'vm-new-max20',
+    kernel: 'crag-debian13',
+    dataplane: 'crag',
+    status: 'running',
+    schedulable: true,
+    claude: { has_access: true, account_tier: 'max', rate_limit_tier: 'default_claude_max_20x' },
+    policy: {
+      maxSessions: 0,
+      sessionsOverride: false,
+      maxConcurrency: 5,
+      concurrencyOverride: false,
+    },
+  }
+  const newMax5x = {
+    id: 'vm-new-max5x',
+    kernel: 'crag-debian13',
+    dataplane: 'crag',
+    status: 'running',
+    schedulable: true,
+    machine: { memory: '512m', pids_limit: 256 },
+    claude: { has_access: true, account_tier: 'max', rate_limit_tier: 'default_claude_max_5x' },
+    policy: {
+      maxSessions: 0,
+      sessionsOverride: false,
+      maxConcurrency: 5,
+      concurrencyOverride: false,
+    },
+  }
+  const pinnedVm = {
+    id: 'vm-pinned-8',
+    kernel: 'crag-debian13',
+    dataplane: 'crag',
+    status: 'running',
+    schedulable: true,
+    claude: { has_access: true, account_tier: 'max', rate_limit_tier: 'default_claude_max_20x' },
+    policy: {
+      sessionSlots: 8,
+      sessionSlotsOverride: true,
+      maxSessions: 0,
+      sessionsOverride: false,
+      maxConcurrency: 5,
+      concurrencyOverride: false,
+    },
+  }
+  const sizedWrapMax20 = {
+    id: 'vm-wrap-max20',
+    dataplane: 'wrap',
+    status: 'running',
+    schedulable: true,
+    machine: { memory: '8g', pids_limit: 1408 },
+    claude: { has_access: true, account_tier: 'max', rate_limit_tier: 'default_claude_max_20x' },
+    policy: {
+      maxSessions: 0,
+      sessionsOverride: false,
+      maxConcurrency: 5,
+      concurrencyOverride: false,
+    },
+  }
+
+  for (const vm of [oldMax20, newMax20, newMax5x, pinnedVm, sizedWrapMax20]) {
+    fs.writeFileSync(path.join(root, 'vms', `${vm.id}.json`), JSON.stringify(vm))
+  }
+
+  let routing = {
+    concurrency: { default_max_per_account: 5 },
+    inference: { engine: 'rust', session_slots: 20 },
+    codex: { quota: { max_concurrency: 3, max_sessions: 0 } },
+  }
+
+  const runtime = createSchedulerRuntime({
+    cfg: { paths: { project: root } },
+    getRoutingConfig: () => routing,
+    getVms: () => [
+      ...listVms(root, routing),
+      {
+        id: 'vm-legacy-wrap',
+        dataplane: 'wrap',
+        status: 'running',
+        schedulable: true,
+        runtime: { type: 'docker' },
+      },
+      {
+        id: 'vm-codex-unlim',
+        platform: 'openai',
+        status: 'running',
+        max_concurrency: 3,
+        max_sessions: 0,
+        max_sessions_override: false,
+      },
+    ],
+    client: { isStandby: true, stopped: true },
+    telemetryIntervalMs: 0,
+  })
+
+  const snap20 = runtime.buildConfigSnapshot()
+  const byId20 = new Map(snap20.nodes.map((n) => [n.node_id, n]))
+  const listed20 = new Map(listVms(root, routing).map((v) => [v.id, v]))
+
+  // Newly created Max 20x slot inherits 20 (matching old slot & seatCapOf) even when tier max_concurrency is 5.
+  assert.equal(byId20.get('vm-old-max20').capacity.max_concurrency, 5)
+  assert.equal(byId20.get('vm-old-max20').capacity.max_sessions, 20)
+  assert.equal(byId20.get('vm-new-max20').capacity.max_concurrency, 5)
+  assert.equal(byId20.get('vm-new-max20').capacity.max_sessions, 20)
+  assert.equal(
+    byId20.get('vm-new-max20').capacity.max_sessions,
+    seatCapOf(listed20.get('vm-new-max20'), 20, null, routing),
+  )
+  // 512m Max 5x V4 headless slot is bounded by plan/effectiveSlotCount (12), not over-allocated to 20 or stuck at 5.
+  assert.equal(byId20.get('vm-new-max5x').capacity.max_sessions, 12)
+  // Pinned VM keeps 8; sized 8g Max 20x wrap VM gets 20; bare 512m legacy wrap VM keeps maxConc=5; Codex keeps maxConc=3.
+  assert.equal(byId20.get('vm-pinned-8').capacity.max_sessions, 8)
+  assert.equal(byId20.get('vm-wrap-max20').capacity.max_sessions, 20)
+  assert.equal(byId20.get('vm-legacy-wrap').capacity.max_sessions, 5)
+  assert.equal(byId20.get('vm-codex-unlim').capacity.max_sessions, 3)
+
+  // Lowering global inference.session_slots to 10 clamps both old & new following VMs while keeping pinned VM at 8.
+  routing = { ...routing, inference: { engine: 'rust', session_slots: 10 } }
+  const byId10 = new Map(runtime.buildConfigSnapshot().nodes.map((n) => [n.node_id, n]))
+  assert.equal(byId10.get('vm-old-max20').capacity.max_sessions, 10)
+  assert.equal(byId10.get('vm-new-max20').capacity.max_sessions, 10)
+  assert.equal(byId10.get('vm-new-max5x').capacity.max_sessions, 10)
+  assert.equal(byId10.get('vm-wrap-max20').capacity.max_sessions, 10)
+  assert.equal(byId10.get('vm-pinned-8').capacity.max_sessions, 8)
 })

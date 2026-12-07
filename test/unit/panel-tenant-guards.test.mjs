@@ -1,5 +1,5 @@
 import '../fixtures/kin-computer-test-env.mjs'
-import test, { after } from 'node:test'
+import test, { after, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import net from 'node:net'
@@ -25,7 +25,18 @@ const { parseAllowedVms } = await import('../../src/lib/admin/key-scope.mjs')
 const { parseKeyAllowedModels } = await import('../../src/lib/admin/key-models.mjs')
 const { createVmPool } = await import('../../src/lib/admin/vm-pools.mjs')
 const { VmPoolsRepo } = await import('../../src/lib/db/repos/vm-pools-repo.mjs')
-const { createDatabase, openDatabase, closeDatabase } = await import('../../src/lib/db/database.mjs')
+const { openTestDatabase } = await import('../lib/pg-test-db.mjs')
+// Exercise all legacy guard scenarios against a fresh PG18 schema per case.
+let isolatedPg
+beforeEach(async () => {
+  isolatedPg = await openTestDatabase({ prefix: 'tenant_guards', global: true })
+})
+afterEach(async () => {
+  await isolatedPg?.close()
+})
+const createDatabase = () => isolatedPg.db
+const openDatabase = () => isolatedPg.db
+const closeDatabase = () => {}
 const { prepareVmDelivery, recordDeliveryShutdown } = await import('../../src/company/vm-delivery-statistics.mjs')
 const { SettingsRepo } = await import('../../src/lib/db/repos/settings-repo.mjs')
 const { createPanelSession, verifyPanelSession } = await import('../../src/lib/core/security.mjs')
@@ -52,12 +63,15 @@ test('VM batch counts are global, while each lifecycle follows existing VM owner
   const admin = makeHandler(root, ADMIN, null, extra)
   const batchPath = '/api/panel/statistics/vm-batches'
   const initial = (await tenant.call('GET', batchPath + '?vm_id=vm-2-13')).body.data
-  assert.deepEqual(initial.map(({ batch, started, active, stopped }) => [batch, started, active, stopped]), [
-    ['第一批', 14, 10, 4],
-    ['第二批', 10, 9, 1],
-    ['第三批', 13, 12, 1],
-    ['补机（11 月 20 日）', 1, 1, 0],
-  ])
+  assert.deepEqual(
+    initial.map(({ batch, started, active, stopped }) => [batch, started, active, stopped]),
+    [
+      ['第一批', 14, 10, 4],
+      ['第二批', 10, 9, 1],
+      ['第三批', 13, 12, 1],
+      ['补机（11 月 20 日）', 1, 1, 0],
+    ],
+  )
   assert.equal(initial[0].medianSurvivalDays, null)
   for (const row of initial)
     assert.deepEqual(Object.keys(row).sort(), ['active', 'batch', 'medianSurvivalDays', 'started', 'stopped'])
@@ -91,7 +105,9 @@ test('VM batch counts are global, while each lifecycle follows existing VM owner
   assert.equal(prepareVmDelivery(future, '别的批次', db).status, 409)
   const readFourth = async () => (await tenant.call('GET', batchPath)).body.data.find(({ batch }) => batch === '第四批')
   assert.equal((await readFourth()).started, 0)
-  const insert = db.prepare('INSERT INTO usage_logs (id, request_id, vm_id, status, final_state, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+  const insert = db.prepare(
+    'INSERT INTO usage_logs (id, request_id, vm_id, status, final_state, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+  )
   insert.run('earlier', 'earlier', future.id, 200, 'verified', '2026-11-18T00:00:00.000Z')
   insert.run('failure', 'failure', future.id, 401, 'verified', '2026-11-20T01:00:00.000Z')
   insert.run('partial', 'partial', future.id, 200, 'failed', '2026-11-20T02:00:00.000Z')
@@ -99,9 +115,15 @@ test('VM batch counts are global, while each lifecycle follows existing VM owner
   insert.run('success', 'success', future.id, 200, 'verified', '2026-11-20T03:00:00.000Z')
   assert.equal((await readFourth()).active, 1)
   const at = '2026-11-20T15:00:00.000Z'
-  recordDeliveryShutdown({ ...future, status: 'stopped', schedule_off_reason: 'tenant_paused', schedule_updated_at: at }, () => db)
+  recordDeliveryShutdown(
+    { ...future, status: 'stopped', schedule_off_reason: 'tenant_paused', schedule_updated_at: at },
+    () => db,
+  )
   assert.equal((await readFourth()).stopped, 0)
-  recordDeliveryShutdown({ ...future, status: 'stopped', schedule_off_reason: 'stopped', schedule_updated_at: at }, () => db)
+  recordDeliveryShutdown(
+    { ...future, status: 'stopped', schedule_off_reason: 'stopped', schedule_updated_at: at },
+    () => db,
+  )
   fs.unlinkSync(path.join(root, 'vms', future.id + '.json'))
   assert.deepEqual(await readFourth(), { batch: '第四批', started: 1, active: 0, stopped: 1, medianSurvivalDays: 0.5 })
 })
@@ -631,10 +653,15 @@ test('tenant pauses own Claude and Codex routing without changing runtime or ano
   const post = (id, body, who = TENANT, headers) =>
     makeHandler(root, who, body).call('POST', `/api/panel/vms/${id}/schedulable`, headers)
   const ready = (record) =>
-    record.platform === 'openai' ? isCodexSlotReady(record) : isVmScheduleReady(record, { allowMissingCredential: true })
+    record.platform === 'openai'
+      ? isCodexSlotReady(record)
+      : isVmScheduleReady(record, { allowMissingCredential: true })
   claudeVm(root, 'vm-other', 'u-2')
   claudeVm(root, 'vm-platform', null)
-  for (const [id, platform] of [['vm-claude', 'anthropic'], ['vm-codex', 'openai']]) {
+  for (const [id, platform] of [
+    ['vm-claude', 'anthropic'],
+    ['vm-codex', 'openai'],
+  ]) {
     writeVm(root, { id, platform, status: 'running', owner_user_id: 'u-1', schedulable: true, has_token: true })
     assert.equal(ready(vm(id)), true)
     const paused = await post(id, { schedulable: false })
@@ -656,8 +683,14 @@ test('tenant pauses own Claude and Codex routing without changing runtime or ano
   assert.equal((await post(ids[0], { schedulable: 'false' })).status, 400)
   assert.equal((await post(ids[0], { schedulable: false, reason: 'maintenance' })).status, 400)
   const headers = { host: 'localhost', 'content-type': 'application/json' }
-  assert.equal((await post(ids[0], { schedulable: false }, TENANT, { ...headers, origin: 'https://other.test' })).status, 403)
-  assert.equal((await post(ids[0], { schedulable: false }, TENANT, { ...headers, 'content-type': 'text/plain' })).status, 415)
+  assert.equal(
+    (await post(ids[0], { schedulable: false }, TENANT, { ...headers, origin: 'https://other.test' })).status,
+    403,
+  )
+  assert.equal(
+    (await post(ids[0], { schedulable: false }, TENANT, { ...headers, 'content-type': 'text/plain' })).status,
+    415,
+  )
 
   const transferred = await post(ids[0], () => {
     writeVm(root, { ...vm(ids[0]), owner_user_id: 'u-2' })
@@ -817,7 +850,10 @@ test('tenant can rename and change password without changing resource ownership'
   const vms = await makeHandler(root, currentTenant, null, {
     accountQuota: { config: {}, snapshot: () => ({ accounts: [] }) },
   }).call('GET', '/api/panel/vms')
-  assert.deepEqual(vms.body.data.items.map((vm) => vm.id), ['vm-mine'])
+  assert.deepEqual(
+    vms.body.data.items.map((vm) => vm.id),
+    ['vm-mine'],
+  )
   assert.equal((await change({ current_password: 'new-password', password: 'lost-session' })).status, 401)
 
   const newToken = createPanelSession('my-new-name', { role: 'user' })
@@ -929,6 +965,7 @@ test('an owned-slot usage query reads official windows without using a card or w
   const root = makeProject(t)
   const id = 'vm-mine'
   const accountId = 'mock-account'
+  fs.mkdirSync(path.join(root, 'data'), { recursive: true })
   const accountQuota = new AccountQuota({ db: createDatabase({ dataDir: path.join(root, 'data') }) })
   t.after(() => accountQuota.db.close())
   const receipt = path.join(root, 'data', 'claude-reset-state.json')
@@ -1000,7 +1037,12 @@ process.stdout.write(JSON.stringify({ ok: status === 200, status, body }) + '\\n
   assert.equal(reassigned.body.data, undefined)
   assert.equal(accountQuota.repo.get(accountId).unified.official['7d'].utilization, 0.35)
   assert.deepEqual(fs.readFileSync(calls, 'utf8').trim().split('\n').sort(), [
-    'profile', 'profile', 'profile', 'usage', 'usage', 'usage',
+    'profile',
+    'profile',
+    'profile',
+    'usage',
+    'usage',
+    'usage',
   ])
   assert.deepEqual(scheduling, [[id, 0.35], 'signal', 'capacity'])
   assert.equal(fs.readFileSync(receipt, 'utf8'), savedReceipt)
@@ -1016,42 +1058,63 @@ test('tenant recovery uses the native lifecycle only for an owned, eligible VM',
     ['vm-maintenance', { schedule_hold: { reason: 'maintenance' } }],
     ['vm-quota', {}],
   ]
-  for (const [id, changes] of slots) writeVm(root, {
-    id,
-    owner_user_id: 'u-1',
-    status: 'running',
-    schedulable: true,
-    claude: { has_access: true, account_uuid: id },
-    proxy: { id: 'test-exit' },
-    ...changes,
-  })
+  for (const [id, changes] of slots)
+    writeVm(root, {
+      id,
+      owner_user_id: 'u-1',
+      status: 'running',
+      schedulable: true,
+      claude: { has_access: true, account_uuid: id },
+      proxy: { id: 'test-exit' },
+      ...changes,
+    })
   const calls = []
   const until = Date.now() + 3600_000
-  const handler = makeHandler(root, TENANT, {}, {
-    proxyPool: { getProxyForVm: () => ({ id: 'test-exit' }) },
-    accountQuota: {
-      snapshot: () => ({ accounts: [] }),
-      runtimeRepo: { get: (id) => id === 'vm-quota' ? { rate_limit_reset_at: until } : null },
+  const handler = makeHandler(
+    root,
+    TENANT,
+    {},
+    {
+      proxyPool: { getProxyForVm: () => ({ id: 'test-exit' }) },
+      accountQuota: {
+        snapshot: () => ({ accounts: [] }),
+        runtimeRepo: { get: (id) => (id === 'vm-quota' ? { rate_limit_reset_at: until } : null) },
+      },
+      kernelRecoveryOps: {
+        cluster: () => null,
+        settleMs: 0,
+        diagnose: async (vm) => ({
+          vm_id: vm.id,
+          ok: true,
+          checks: [{ id: 'kernel', status: 'ok', message: '就绪', detail: { raw: 'internal fixture' } }],
+        }),
+        stopSlot: async (vm) => {
+          calls.push(['stop', vm.id])
+          return { ok: true }
+        },
+        powerOn: async ({ id, keepProxy }) => {
+          calls.push(['start', id, keepProxy])
+          return { ok: true }
+        },
+      },
     },
-    kernelRecoveryOps: {
-      cluster: () => null,
-      settleMs: 0,
-      diagnose: async (vm) => ({
-        vm_id: vm.id,
-        ok: true,
-        checks: [{ id: 'kernel', status: 'ok', message: '就绪', detail: { raw: 'internal fixture' } }],
-      }),
-      stopSlot: async (vm) => { calls.push(['stop', vm.id]); return { ok: true } },
-      powerOn: async ({ id, keepProxy }) => { calls.push(['start', id, keepProxy]); return { ok: true } },
-    },
-  })
+  )
   const call = (method, id, suffix, headers) => handler.call(method, `/api/panel/vms/${id}/${suffix}`, headers)
   assert.equal((await call('GET', 'vm-foreign', 'diagnose')).status, 404)
   assert.equal((await call('POST', 'vm-foreign', 'recover')).status, 404)
   assert.equal((await call('POST', 'vm-stopped', 'recover')).body.error.code, 'operator_disabled')
   assert.equal((await call('POST', 'vm-maintenance', 'recover')).body.error.code, 'maintenance')
   assert.equal((await call('POST', 'vm-quota', 'recover')).body.error.code, 'quota_restricted')
-  assert.equal((await call('POST', 'vm-eligible', 'recover', { host: 'localhost', origin: 'https://other.invalid', 'content-type': 'application/json' })).status, 403)
+  assert.equal(
+    (
+      await call('POST', 'vm-eligible', 'recover', {
+        host: 'localhost',
+        origin: 'https://other.invalid',
+        'content-type': 'application/json',
+      })
+    ).status,
+    403,
+  )
   assert.deepEqual(calls, [])
   const diagnosis = (await call('GET', 'vm-eligible', 'diagnose')).body.data
   assert.equal(diagnosis.recovery_block, null)
@@ -1062,5 +1125,8 @@ test('tenant recovery uses the native lifecycle only for an owned, eligible VM',
   assert.equal(result.body.data.ok, true)
   assert.equal(result.body.data.diagnosis.recovery_block.code, 'recovery_cooldown')
   assert.equal((await call('POST', 'vm-eligible', 'recover')).status, 429)
-  assert.deepEqual(calls, [['stop', 'vm-eligible'], ['start', 'vm-eligible', true]])
+  assert.deepEqual(calls, [
+    ['stop', 'vm-eligible'],
+    ['start', 'vm-eligible', true],
+  ])
 })

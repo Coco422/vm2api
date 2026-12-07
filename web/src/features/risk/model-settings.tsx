@@ -3,15 +3,21 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type {
   JevEndpointKey,
   JevInterceptConfig,
+  JevPrescreenConfig,
   PolicyQuestion,
 } from '@/types/panel-routing'
-import type { StatusTone } from '@/types/status'
+import { ChevronDown } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { randomUUID } from '@/lib/random-uuid'
 import { cn } from '@/lib/utils'
 import { useServerDraft } from '@/hooks/use-server-draft'
 import { Button } from '@/components/ui/button'
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from '@/components/ui/collapsible'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
@@ -19,6 +25,7 @@ import { Textarea } from '@/components/ui/textarea'
 import { StatusMark } from '@/components/status-mark'
 import { SaveBar } from '@/features/settings/save-bar'
 import { FieldLine, Group, ToggleItem, ToggleList } from './blocks'
+import { jevKeyStatusTone } from './model'
 import { jevInterceptQueryOptions } from './queries'
 import { QuestionBank } from './question-bank'
 
@@ -28,18 +35,6 @@ const EXAMPLES = [
   { id: 'laya', label: 'Laya', base_url: 'http://127.0.0.1:8000' },
   { id: 'modernbert', label: 'ModernBERT', base_url: 'http://127.0.0.1:8000' },
 ] as const
-
-const KEY_STATUS: Record<string, StatusTone> = {
-  normal: { key: 'ok', cls: 'ok', text: '正常' },
-  unrequested: { key: 'none', cls: 'none', text: '未请求' },
-  paused: { key: 'bad', cls: 'bad', text: '已暂停（需人工）' },
-  cooling: { key: 'warn', cls: 'warn', text: '冷却中' },
-  auth_error: { key: 'bad', cls: 'bad', text: '鉴权失败' },
-  insufficient_balance: { key: 'bad', cls: 'bad', text: '额度用尽' },
-  rate_limited: { key: 'warn', cls: 'warn', text: '限流' },
-  request_error: { key: 'caution', cls: 'caution', text: '异常' },
-  unsupported: { key: 'caution', cls: 'caution', text: '无余额接口' },
-}
 
 /** Fields this stage owns. Hard-regex fields on the same config stay untouched. */
 const OWNED = [
@@ -54,7 +49,29 @@ const OWNED = [
   'fail_open',
   'dedup_sec',
   'max_state_chars',
+  'prescreen',
 ] as const
+
+const PRESCREEN_TONE = {
+  on: { key: 'on', text: '开启', cls: 'ok' },
+  off: { key: 'off', text: '关闭', cls: 'off' },
+} as const
+
+const DEFAULT_PRESCREEN: JevPrescreenConfig = {
+  enabled: false,
+  base_url: '',
+  model: '',
+  system_prompt: '',
+  timeout_ms: 5000,
+  api_key_set: false,
+}
+
+function prescreenOf(data: JevInterceptConfig): JevPrescreenConfig {
+  return {
+    ...DEFAULT_PRESCREEN,
+    ...data.prescreen,
+  }
+}
 
 type EndpointForm = {
   uid: string
@@ -173,20 +190,6 @@ function blankForm(base = ''): EndpointForm {
   }
 }
 
-function toneOf(
-  status: string | undefined,
-  row?: Pick<JevEndpointKey, 'seconds_left'>
-): StatusTone {
-  if (status === 'cooling' && row?.seconds_left != null) {
-    return {
-      key: 'warn',
-      cls: 'warn',
-      text: `冷却中 · 剩余 ${row.seconds_left} 秒`,
-    }
-  }
-  return KEY_STATUS[status || ''] || KEY_STATUS.request_error
-}
-
 function scoreOf(value: number | null) {
   return value == null ? '—' : value.toFixed(2)
 }
@@ -202,15 +205,25 @@ function probeStatus(row: ProbeRow) {
 /** Decision model: connection, scoring and the question bank, saved together. */
 export function ModelSettings({
   onDirtyChange,
+  defaultPrescreenOpen = false,
 }: {
   onDirtyChange: (dirty: boolean) => void
+  defaultPrescreenOpen?: boolean
 }) {
   const qc = useQueryClient()
   const q = useQuery(jevInterceptQueryOptions())
   // 只同步本块字段：别的块保存会改写同一份缓存，本块有未保存改动时保留草稿。
-  const [draft, setDraft] = useServerDraft(q.data, asDraft, ownedDiffers)
-  const [forms, setForms] = useState<EndpointForm[] | null>(null)
-  const [synced, setSynced] = useState('')
+  const [draftState, setDraft] = useServerDraft(q.data, asDraft, ownedDiffers)
+  const draft = draftState ?? q.data ?? null
+  const [forms, setForms] = useState<EndpointForm[] | null>(() =>
+    q.data ? formsFrom(q.data) : null
+  )
+  const [prescreenOpen, setPrescreenOpen] = useState(defaultPrescreenOpen)
+  const [prescreenApiKey, setPrescreenApiKey] = useState('')
+  const [clearPrescreenApiKey, setClearPrescreenApiKey] = useState(false)
+  const [synced, setSynced] = useState(() =>
+    q.data ? savedBases(q.data).join('\n') : ''
+  )
   const [listed, setListed] = useState<string[]>([])
   const [live, setLive] = useState<Record<string, string>>({})
   const [checks, setChecks] = useState<Record<string, CheckState>>({})
@@ -219,10 +232,13 @@ export function ModelSettings({
   >({})
 
   const savedSig = (q.data ? savedBases(q.data) : []).join('\n')
+  const prescreenDirty = Boolean(prescreenApiKey.trim() || clearPrescreenApiKey)
   const dirty =
     !!draft &&
     !!q.data &&
-    (ownedOf(draft) !== ownedOf(q.data) || endpointsDirty(forms, q.data))
+    (ownedOf(draft) !== ownedOf(q.data) ||
+      endpointsDirty(forms, q.data) ||
+      prescreenDirty)
 
   useEffect(() => {
     if (!q.data || dirty) return
@@ -236,6 +252,8 @@ export function ModelSettings({
   const load = (data: JevInterceptConfig) => {
     setDraft(data)
     setForms(formsFrom(data))
+    setPrescreenApiKey('')
+    setClearPrescreenApiKey(false)
     setSynced(savedBases(data).join('\n'))
     setLive({})
     setChecks({})
@@ -265,6 +283,22 @@ export function ModelSettings({
         max_state_chars: Number(draft.max_state_chars ?? 16000),
         questions: draft.question_bank || [],
       }
+      const prescreen = prescreenOf(draft)
+      const prescreenPayload: Record<string, unknown> = {
+        enabled: Boolean(prescreen.enabled),
+        base_url: prescreen.base_url.trim(),
+        model: prescreen.model.trim(),
+        system_prompt: prescreen.system_prompt,
+        timeout_ms: Number(prescreen.timeout_ms || 5000),
+      }
+      const typedPrescreenKey = prescreenApiKey.trim()
+      if (clearPrescreenApiKey) {
+        prescreenPayload.clear_api_key = true
+        if (typedPrescreenKey) prescreenPayload.api_key = typedPrescreenKey
+      } else if (typedPrescreenKey) {
+        prescreenPayload.api_key = typedPrescreenKey
+      }
+      body.prescreen = prescreenPayload
       if (!filled.length) {
         body.base_url = ''
         body.api_keys = []
@@ -328,7 +362,7 @@ export function ModelSettings({
           base_url: base,
           api_keys: typed,
           model: draft.model,
-          timeout_ms: Number(draft.timeout_ms) || 2000,
+          timeout_ms: Number(draft.timeout_ms) || 4000,
         }),
       })
       const results = data.results || []
@@ -424,7 +458,7 @@ export function ModelSettings({
         body: JSON.stringify({
           base_url: base,
           api_key: typed,
-          timeout_ms: Number(draft?.timeout_ms) || 2000,
+          timeout_ms: Number(draft?.timeout_ms) || 4000,
         }),
       })
     },
@@ -518,6 +552,15 @@ export function ModelSettings({
   const setQuestions = (rows: PolicyQuestion[]) =>
     setDraft({ ...draft, question_bank: rows })
   const enabledQuestions = questions.filter((row) => row.enabled).length
+  const prescreen = prescreenOf(draft)
+  const setPrescreen = (patch: Partial<JevPrescreenConfig>) =>
+    setDraft({
+      ...draft,
+      prescreen: { ...prescreenOf(draft), ...patch },
+    })
+  const savedPrescreenPrompt = q.data?.prescreen?.system_prompt ?? ''
+  const defaultPrescreenPrompt =
+    q.data?.defaults?.prescreen?.system_prompt ?? ''
   const modelPlaceholder = isTypeSafe(forms[0]?.base_url || '')
     ? 'jev-latest'
     : '留空则由上游路由'
@@ -531,7 +574,7 @@ export function ModelSettings({
         <ToggleList>
           <ToggleItem
             label='决策模型'
-            desc='三题各自打分，任一题低于阈值就拦。色情命中会封设备'
+            desc='内置 4 题（含蒸馏），支持自定义至 24 题。非色情/蒸馏单题在阈值下 0.08 容差带内放行；命中色情或低于置信线 0.25 升级阶梯封禁，仅命中蒸馏只封会话 10 分钟。'
           >
             <Switch
               checked={draft.enabled}
@@ -556,9 +599,189 @@ export function ModelSettings({
         </ToggleList>
       </Group>
 
+      <Collapsible
+        open={prescreenOpen}
+        onOpenChange={setPrescreenOpen}
+        className='overflow-hidden rounded-xl border'
+      >
+        <CollapsibleTrigger className='flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-2.5 text-left transition-colors duration-200 hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'>
+          <span className='flex min-w-0 items-center gap-2'>
+            <span className='shrink-0 text-sm font-medium'>前置小模型预筛</span>
+            <StatusMark
+              tone={prescreen.enabled ? PRESCREEN_TONE.on : PRESCREEN_TONE.off}
+            />
+            {prescreen.enabled && prescreen.model.trim() ? (
+              <span className='hidden truncate font-mono text-xs text-muted-foreground sm:inline'>
+                {prescreen.model.trim()}
+              </span>
+            ) : null}
+          </span>
+          <span className='flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground'>
+            <span>高级配置</span>
+            <ChevronDown
+              className={cn(
+                'size-4 transition-transform duration-200',
+                prescreenOpen && 'rotate-180'
+              )}
+              aria-hidden='true'
+            />
+          </span>
+        </CollapsibleTrigger>
+        <CollapsibleContent className='space-y-3 border-t p-4'>
+          <p className='text-xs leading-5 text-muted-foreground'>
+            开启后走独立自定义模型推理（OpenAI /v1/chat/completions），与下方原
+            JEV
+            分类器互斥；异常时固定放行，系统提示词可自定义，拦截阈值沿用下方「打分」中的
+            safety_threshold。
+          </p>
+          <div className='flex items-center justify-between gap-4'>
+            <div className='min-w-0'>
+              <p className='text-sm'>启用前置小模型预筛</p>
+              <p className='text-xs leading-5 text-muted-foreground'>
+                开启后仅调用自定义 OpenAI /v1/chat/completions
+                模型预筛，不再请求下方原 JEV 分类器；模型异常时固定放行。
+              </p>
+            </div>
+            <Switch
+              checked={Boolean(prescreen.enabled)}
+              onCheckedChange={(v) => setPrescreen({ enabled: v })}
+            />
+          </div>
+          <FieldLine label='接口地址' htmlFor='jev-prescreen-base-url'>
+            <Input
+              id='jev-prescreen-base-url'
+              className='font-mono'
+              value={prescreen.base_url}
+              placeholder='https://api.example.com'
+              onChange={(e) => setPrescreen({ base_url: e.target.value })}
+            />
+          </FieldLine>
+          <FieldLine label='API Key' htmlFor='jev-prescreen-api-key'>
+            <div className='space-y-1.5'>
+              <div className='flex flex-wrap items-center gap-2'>
+                <Input
+                  id='jev-prescreen-api-key'
+                  type='password'
+                  className='min-w-48 flex-1 font-mono'
+                  value={prescreenApiKey}
+                  placeholder={
+                    prescreen.api_key_set && !clearPrescreenApiKey
+                      ? '已配置（留空保持不变）'
+                      : 'sk-...'
+                  }
+                  onChange={(e) => {
+                    setPrescreenApiKey(e.target.value)
+                    if (e.target.value.trim() && clearPrescreenApiKey) {
+                      setClearPrescreenApiKey(false)
+                    }
+                  }}
+                />
+                {prescreen.api_key_set && !clearPrescreenApiKey ? (
+                  <Button
+                    type='button'
+                    variant='outline'
+                    size='sm'
+                    className='cursor-pointer'
+                    onClick={() => {
+                      setPrescreenApiKey('')
+                      setClearPrescreenApiKey(true)
+                    }}
+                  >
+                    清除 Key
+                  </Button>
+                ) : null}
+                {clearPrescreenApiKey ? (
+                  <Button
+                    type='button'
+                    variant='ghost'
+                    size='sm'
+                    className='cursor-pointer'
+                    onClick={() => setClearPrescreenApiKey(false)}
+                  >
+                    撤销清除
+                  </Button>
+                ) : null}
+              </div>
+              <p className='text-xs text-muted-foreground'>
+                {clearPrescreenApiKey
+                  ? '将在保存时清除已存 Key。'
+                  : prescreen.api_key_set
+                    ? '已配置 Key；留空保存不会覆盖原 Key。'
+                    : '未配置 Key（若接口无需鉴权可留空）。'}
+              </p>
+            </div>
+          </FieldLine>
+          <div className='grid gap-3 sm:grid-cols-[minmax(0,1fr)_9rem]'>
+            <FieldLine label='模型' htmlFor='jev-prescreen-model'>
+              <Input
+                id='jev-prescreen-model'
+                className='font-mono'
+                value={prescreen.model}
+                placeholder='gpt-4o-mini'
+                onChange={(e) => setPrescreen({ model: e.target.value })}
+              />
+            </FieldLine>
+            <div className='space-y-1.5'>
+              <Label htmlFor='jev-prescreen-timeout'>超时 ms</Label>
+              <Input
+                id='jev-prescreen-timeout'
+                type='number'
+                min={200}
+                max={30000}
+                className='tabular-nums'
+                value={prescreen.timeout_ms ?? 5000}
+                onChange={(e) =>
+                  setPrescreen({ timeout_ms: Number(e.target.value) })
+                }
+              />
+            </div>
+          </div>
+          <div className='space-y-1.5'>
+            <div className='flex items-center justify-between gap-2'>
+              <Label htmlFor='jev-prescreen-system-prompt'>
+                系统提示词 (System Prompt)
+              </Label>
+              <div className='flex items-center gap-3'>
+                {prescreen.system_prompt !== savedPrescreenPrompt ? (
+                  <button
+                    type='button'
+                    className='cursor-pointer text-xs text-muted-foreground underline-offset-4 transition-colors duration-200 hover:text-foreground hover:underline'
+                    onClick={() =>
+                      setPrescreen({ system_prompt: savedPrescreenPrompt })
+                    }
+                  >
+                    还原
+                  </button>
+                ) : null}
+                {defaultPrescreenPrompt &&
+                prescreen.system_prompt !== defaultPrescreenPrompt ? (
+                  <button
+                    type='button'
+                    className='cursor-pointer text-xs text-muted-foreground underline-offset-4 transition-colors duration-200 hover:text-foreground hover:underline'
+                    onClick={() =>
+                      setPrescreen({ system_prompt: defaultPrescreenPrompt })
+                    }
+                  >
+                    恢复默认
+                  </button>
+                ) : null}
+              </div>
+            </div>
+            <Textarea
+              id='jev-prescreen-system-prompt'
+              rows={5}
+              className='font-mono text-xs'
+              value={prescreen.system_prompt}
+              placeholder='留空保存将恢复默认预筛提示词'
+              onChange={(e) => setPrescreen({ system_prompt: e.target.value })}
+            />
+          </div>
+        </CollapsibleContent>
+      </Collapsible>
+
       <Group
         title='连接'
-        hint='按地址管理，不再切换 Jev / Laya / ModernBERT。默认示例是 TypeSafe。同一地址下填写的 Key 会追加；勾选清除才替换。判断基准用的是已保存的题库和阈值。'
+        hint='按地址管理，默认示例为 TypeSafe。同一地址下填写的 Key 会追加，勾选清除才替换；判断基准使用已保存的题库和阈值。'
       >
         <div className='space-y-4'>
           {forms.map((form, index) => {
@@ -571,7 +794,8 @@ export function ModelSettings({
             const hiddenSummary = hidden
               .map(
                 (row) =>
-                  toneOf(live[row.key_fingerprint] || row.status, row).text
+                  jevKeyStatusTone(live[row.key_fingerprint] || row.status, row)
+                    .text
               )
               .join('、')
             const adding = savedKeys.length > 0
@@ -1005,7 +1229,7 @@ function SavedKey({
   return (
     <span className='flex min-w-40 flex-1 items-center gap-2'>
       <span className='font-mono text-sm'>{row.masked_key}</span>
-      <StatusMark tone={toneOf(status, row)} />
+      <StatusMark tone={jevKeyStatusTone(status, row)} />
       {canResume ? (
         <Button
           type='button'

@@ -2,8 +2,22 @@ import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
-import { fmtResetClock, resetCountdown } from '@/lib/fable-status'
+import { ExternalLink } from 'lucide-react'
+import {
+  expiresAtToMs,
+  fmtResetClock,
+  resetCountdown,
+} from '@/lib/fable-status'
 import { fmtNum, fmtUsd } from '@/lib/format'
+import {
+  geminiAccountStatus,
+  geminiEligibilityNotice,
+  geminiGoogleAccountBadge,
+  geminiInferenceErrorAction,
+  geminiInferenceErrorLabel,
+  geminiQuotaLabel,
+} from '@/lib/gemini-account-status'
+import { geminiPlanLabel } from '@/lib/gemini-plan'
 import { cn } from '@/lib/utils'
 import {
   fmtHealthPct,
@@ -12,15 +26,27 @@ import {
   SLOT_BG,
   SLOT_LABEL,
 } from '@/lib/vm-health'
-import { slotRawEmail } from '@/lib/vm-kind'
+import { slotCodeOf, slotRawEmail } from '@/lib/vm-kind'
+import { credentialStatus, poolStatus } from '@/lib/vm-status'
 import {
   usageAccountForVm,
   vmCacheHitPct,
   vmCostLedger,
   vmTodayStats,
+  vmTotalRequests,
   vmWeekOutcome,
 } from '@/lib/vm-usage'
 import { Button } from '@/components/ui/button'
+import { StatusMark } from '@/components/status-mark'
+import {
+  classifyGeoSource,
+  formatGeminiGeoLocation,
+  formatGeminiPlatform,
+  shortFingerprintValue,
+} from '@/features/import/gemini-identity-section'
+import { AutoStopBadge } from './auto-stop-badge'
+import { CredentialLifecycleStrip } from './credential-lifecycle-panel'
+import { GeminiRowDetailQuota } from './gemini-account-quota'
 import { vmHealthQueryOptions, type VmHealthRange } from './queries'
 import { riskFg } from './usage-meter'
 import {
@@ -28,6 +54,8 @@ import {
   VmQuotaActions,
   WindowBar,
 } from './usage-windows'
+import type { VmPageTheme } from './vm-page-theme'
+import { useVmPerms } from './vm-perms'
 import { vmWindows } from './vm-rack-model'
 import { windowTiming } from './window-timing'
 
@@ -150,7 +178,7 @@ function HealthCard({ vm }: { vm: Vm }) {
             ))}
           </div>
           <HealthAxis range={range} />
-          <div className='mt-3 grid grid-cols-4 gap-2'>
+          <div className='mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4'>
             <div>
               <span className={KV_LABEL}>成功率</span>
               <b className={cn(KV_VALUE, HEALTH_FG[s.tone])}>
@@ -214,7 +242,15 @@ function HealthCard({ vm }: { vm: Vm }) {
   )
 }
 
-function WindowsCard({ vm, now }: { vm: Vm; now: number }) {
+function WindowsCard({
+  vm,
+  now,
+  theme = 'default',
+}: {
+  vm: Vm
+  now: number
+  theme?: VmPageTheme
+}) {
   const hasToken = Boolean(vm.has_token)
   const windows = vmWindows(vm)
   const geminiGroups =
@@ -332,11 +368,19 @@ function WindowsCard({ vm, now }: { vm: Vm; now: number }) {
                       {group.windows
                         .map((win) => {
                           const label = win.period === '5h' ? '5H' : '7D'
-                          const used =
-                            win.remaining_fraction == null
-                              ? '未探测'
-                              : `${Math.round((1 - win.remaining_fraction) * 100)}%`
-                          return `${label} ${used}`
+                          const resetMs = expiresAtToMs(win.reset_at)
+                          const expired = resetMs > 0 && resetMs <= now
+                          if (expired || win.remaining_fraction == null) {
+                            return `${label} 未探测`
+                          }
+                          const used = `${Math.round((1 - win.remaining_fraction) * 100)}%`
+                          const left =
+                            resetMs > now
+                              ? resetCountdown(win.reset_at, now)
+                              : null
+                          return left
+                            ? `${label} ${used} (${left})`
+                            : `${label} ${used}`
                         })
                         .join(' · ')}
                     </span>
@@ -344,6 +388,9 @@ function WindowsCard({ vm, now }: { vm: Vm; now: number }) {
                 ))}
               </div>
             </div>
+          ) : null}
+          {vm.gemini ? (
+            <GeminiRowDetailQuota vm={vm} now={now} theme={theme} />
           ) : null}
         </div>
       )}
@@ -390,7 +437,10 @@ function CostCard({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
     {
       label: ledger[2].label,
       note: ledger[2].note,
-      req: null,
+      req:
+        vm.credential_lifecycle != null || vm.lifetime_usage?.requests != null
+          ? vmTotalRequests(vm, accounts)
+          : null,
       tokens: ledger[2].tokens,
       cost: ledger[2].cost,
       total: true,
@@ -465,47 +515,435 @@ function CostCard({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
           <b className={KV_VALUE}>{hit == null ? '—' : `${hit.toFixed(0)}%`}</b>
         </div>
       </div>
+      <CredentialLifecycleStrip
+        lifecycle={vm.credential_lifecycle}
+        className='mt-2.5'
+      />
     </section>
   )
 }
 
-/** 列表行展开区：请求健康 / 用量窗口 / 成本。 */
+const DETAIL_VAL =
+  'mt-0.5 block truncate font-mono text-xs font-medium text-foreground tabular-nums'
+
+function geminiTelemetrySummary(env: NonNullable<Vm['gemini']>) {
+  const effective =
+    typeof env.effective_telemetry_enabled === 'boolean'
+      ? env.effective_telemetry_enabled
+      : null
+  const overrideLabel =
+    env.telemetry_enabled === true
+      ? '手动开启'
+      : env.telemetry_enabled === false
+        ? '手动关闭'
+        : '跟随全局'
+  const stateLabel =
+    effective === true ? '开' : effective === false ? '关' : '未上报'
+  return { effective, overrideLabel, stateLabel }
+}
+
+function GeminiComputerProfileSection({ vm }: { vm: Vm }) {
+  const env = vm.gemini
+  if (!env) return null
+  const profile = env.computer_profile ?? null
+  const device = profile?.device ?? null
+  const egress = profile?.egress ?? null
+  const geo = egress?.geo ?? null
+  const accountProfile = profile?.account ?? null
+  const telemetry = geminiTelemetrySummary(env)
+
+  const platformLabel = profile
+    ? `${formatGeminiPlatform(profile.platform)}${
+        typeof profile.fingerprint_rev === 'number'
+          ? ` · v${profile.fingerprint_rev}`
+          : ''
+      }`
+    : null
+
+  const requestIp = String(egress?.request_ip_address || '').trim()
+  const boundIp = String(egress?.bound_ip || '').trim()
+  const primaryIp =
+    requestIp || boundIp || String(vm.proxy?.geo?.ip || '').trim()
+  const diffBoundIp =
+    boundIp && primaryIp && boundIp !== primaryIp ? boundIp : null
+
+  const geoText = formatGeminiGeoLocation(geo)
+  const geoSource =
+    classifyGeoSource(geo?.source) ??
+    (geo && (geo.city || geo.region || geo.country || geo.iso3166)
+      ? ({ kind: 'measured', label: '实测' } as const)
+      : null)
+  const timezone = String(geo?.timezone || device?.timezone || '').trim() || '—'
+
+  const principalEmail =
+    String(accountProfile?.principal_email || '').trim() ||
+    slotRawEmail(vm) ||
+    '—'
+  const oauthClientId = String(accountProfile?.oauth_client_id || '').trim()
+  const oauthClientShort = oauthClientId
+    ? shortFingerprintValue(oauthClientId, 8, 6)
+    : '—'
+  const tosLabel =
+    accountProfile?.tos_accepted === true
+      ? '已接受'
+      : accountProfile?.tos_accepted === false
+        ? '未接受'
+        : '未上报'
+
+  const installationId = String(device?.installation_id || '').trim()
+  const deviceFingerprint = String(device?.device_fingerprint || '').trim()
+
+  return (
+    <section
+      className={cn(CARD, 'mt-3')}
+      aria-label='原生电脑画像与 Clearcut 遥测'
+    >
+      <div className={CARD_HEAD}>
+        <span className='flex flex-wrap items-center gap-2'>
+          <span>原生电脑画像与遥测</span>
+          {platformLabel ? (
+            <span className='rounded-[3px] border border-border/60 bg-muted/50 px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-foreground'>
+              {platformLabel}
+            </span>
+          ) : null}
+          <span
+            className={cn(
+              'rounded-[3px] px-1.5 py-0.5 text-[10.5px] font-medium',
+              telemetry.effective === true
+                ? 'bg-[color:var(--status-ok-bg)] text-[color:var(--status-ok)]'
+                : telemetry.effective === false
+                  ? 'bg-muted text-muted-foreground'
+                  : 'border border-dashed border-border/70 text-[color:var(--text-tertiary)]'
+            )}
+          >
+            遥测{telemetry.stateLabel}
+          </span>
+        </span>
+        <span className={CARD_NOTE}>
+          Clearcut 策略：{telemetry.overrideLabel}
+        </span>
+      </div>
+
+      {!profile ? (
+        <div className='space-y-2'>
+          <p className='text-xs text-muted-foreground'>
+            尚未生成原生电脑画像（可在导入页重置硬件指纹生成）
+          </p>
+          <dl className='grid gap-x-4 gap-y-2 border-t border-[color:var(--hairline)] pt-2.5 sm:grid-cols-3'>
+            <div className='min-w-0'>
+              <dt className={KV_LABEL}>Clearcut 遥测</dt>
+              <dd className={DETAIL_VAL}>
+                {telemetry.stateLabel}（{telemetry.overrideLabel}）
+              </dd>
+            </div>
+            <div className='min-w-0'>
+              <dt className={KV_LABEL}>主账号邮箱</dt>
+              <dd className={DETAIL_VAL} title={principalEmail}>
+                {principalEmail}
+              </dd>
+            </div>
+          </dl>
+        </div>
+      ) : (
+        <div className='space-y-2.5'>
+          <dl className='grid grid-cols-2 gap-x-4 gap-y-2 sm:grid-cols-3 lg:grid-cols-6'>
+            <div className='min-w-0'>
+              <dt className={KV_LABEL}>平台与指纹版本</dt>
+              <dd className={DETAIL_VAL}>{platformLabel}</dd>
+            </div>
+            <div className='min-w-0'>
+              <dt className={KV_LABEL}>主机名</dt>
+              <dd className={DETAIL_VAL} title={device?.hostname || undefined}>
+                {device?.hostname || '—'}
+              </dd>
+            </div>
+            <div className='min-w-0'>
+              <dt className={KV_LABEL}>MAC 地址</dt>
+              <dd
+                className={DETAIL_VAL}
+                title={device?.mac_address || undefined}
+              >
+                {device?.mac_address || '—'}
+              </dd>
+            </div>
+            <div className='min-w-0'>
+              <dt className={KV_LABEL}>Installation ID</dt>
+              <dd className={DETAIL_VAL} title={installationId || undefined}>
+                {shortFingerprintValue(installationId)}
+              </dd>
+            </div>
+            <div className='min-w-0'>
+              <dt className={KV_LABEL}>设备指纹</dt>
+              <dd className={DETAIL_VAL} title={deviceFingerprint || undefined}>
+                {shortFingerprintValue(deviceFingerprint)}
+              </dd>
+            </div>
+            <div className='min-w-0'>
+              <dt className={KV_LABEL}>机型画像</dt>
+              <dd
+                className={DETAIL_VAL}
+                title={device?.source_profile || undefined}
+              >
+                {device?.source_profile || '—'}
+              </dd>
+            </div>
+          </dl>
+
+          <dl className='grid grid-cols-1 gap-x-4 gap-y-2 border-t border-[color:var(--hairline)] pt-2.5 sm:grid-cols-3'>
+            <div className='min-w-0'>
+              <dt className={KV_LABEL}>出口 IP</dt>
+              <dd className={DETAIL_VAL} title={primaryIp || undefined}>
+                {primaryIp || '—'}
+                {diffBoundIp ? (
+                  <span className='ml-1.5 font-sans text-[11px] font-normal text-muted-foreground'>
+                    绑定 {diffBoundIp}
+                  </span>
+                ) : null}
+              </dd>
+            </div>
+            <div className='min-w-0'>
+              <dt className='flex items-center gap-1.5 text-[11px] text-muted-foreground'>
+                <span>地理地址</span>
+                {geoSource ? (
+                  <span
+                    className={cn(
+                      'rounded-[3px] px-1 text-[10px] leading-[1.4] font-medium',
+                      geoSource.kind === 'measured'
+                        ? 'bg-[color:var(--status-ok-bg)] text-[color:var(--status-ok)]'
+                        : geoSource.kind === 'explicit'
+                          ? 'bg-muted text-foreground'
+                          : 'border border-dashed border-border/70 text-muted-foreground'
+                    )}
+                  >
+                    {geoSource.label}
+                  </span>
+                ) : null}
+              </dt>
+              <dd
+                className='mt-0.5 block truncate text-xs font-medium text-foreground'
+                title={geoText}
+              >
+                {geoText}
+              </dd>
+            </div>
+            <div className='min-w-0'>
+              <dt className={KV_LABEL}>时区</dt>
+              <dd className={DETAIL_VAL} title={timezone}>
+                {timezone}
+              </dd>
+            </div>
+          </dl>
+
+          <dl className='grid grid-cols-2 gap-x-4 gap-y-2 border-t border-[color:var(--hairline)] pt-2.5 sm:grid-cols-4'>
+            <div className='min-w-0'>
+              <dt className={KV_LABEL}>Clearcut 遥测</dt>
+              <dd className='mt-0.5 block truncate text-xs font-medium text-foreground'>
+                <span
+                  className={cn(
+                    telemetry.effective === true
+                      ? 'text-[color:var(--status-ok)]'
+                      : telemetry.effective === false
+                        ? 'text-muted-foreground'
+                        : 'text-[color:var(--text-tertiary)]'
+                  )}
+                >
+                  {telemetry.stateLabel}
+                </span>
+                <span className='ml-1 text-[11px] font-normal text-muted-foreground'>
+                  · {telemetry.overrideLabel}
+                </span>
+              </dd>
+            </div>
+            <div className='min-w-0'>
+              <dt className={KV_LABEL}>主账号邮箱</dt>
+              <dd
+                className='mt-0.5 block truncate text-xs font-medium text-foreground'
+                title={principalEmail}
+              >
+                {principalEmail}
+              </dd>
+            </div>
+            <div className='min-w-0'>
+              <dt className={KV_LABEL}>OAuth Client ID</dt>
+              <dd
+                className={DETAIL_VAL}
+                title={oauthClientId ? '已脱敏 OAuth Client ID' : undefined}
+              >
+                {oauthClientShort}
+              </dd>
+            </div>
+            <div className='min-w-0'>
+              <dt className={KV_LABEL}>ToS 状态</dt>
+              <dd className='mt-0.5 block truncate text-xs font-medium text-foreground'>
+                {tosLabel}
+              </dd>
+            </div>
+          </dl>
+        </div>
+      )}
+    </section>
+  )
+}
+
+function RowDetailAccountStatus({ vm }: { vm: Vm }) {
+  const code = slotCodeOf(vm)
+  const email = slotRawEmail(vm)
+  const statusTone = poolStatus(vm)
+  const credTone = credentialStatus(vm)
+  const showCred = Boolean(credTone.text && credTone.text !== statusTone.text)
+
+  if (vm.gemini) {
+    const env = vm.gemini
+    const status = geminiAccountStatus(env, vm.unschedulable_text)
+    const googleBadge = geminiGoogleAccountBadge(env)
+    const notice = geminiEligibilityNotice(env.account, status.lastInference)
+    const quotaLabel = geminiQuotaLabel(env)
+    const failedLabel =
+      status.lastInference?.state === 'failed'
+        ? geminiInferenceErrorLabel(
+            status.lastInference.error_code,
+            status.lastInference.upstream_reason
+          )
+        : null
+    const failedAction =
+      status.lastInference?.state === 'failed'
+        ? geminiInferenceErrorAction(
+            status.lastInference.error_code,
+            status.lastInference.upstream_reason
+          )
+        : null
+    const reason =
+      vm.restriction_text ||
+      status.blocker ||
+      notice?.label ||
+      quotaLabel ||
+      null
+    return (
+      <div
+        data-row-detail-account-status=''
+        className='flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground'
+      >
+        {code ? (
+          <span className='rounded border border-border/70 bg-background/70 px-1 py-px font-mono text-[11px]'>
+            {code}
+          </span>
+        ) : null}
+        <span>{email || '未提供邮箱'}</span>
+        <span>{geminiPlanLabel(env.account) || 'Gemini'}</span>
+        <StatusMark tone={statusTone} />
+        {googleBadge ? (
+          <span
+            data-google-account-badge={googleBadge.kind}
+            className={cn(
+              'inline-flex items-center gap-1 rounded-[4px] border px-1.5 py-px text-[11px] font-semibold',
+              googleBadge.kind === 'verification_required'
+                ? 'border-amber-500/40 bg-amber-500/12 text-amber-700 dark:text-amber-300'
+                : 'border-red-500/40 bg-red-500/12 text-red-700 dark:text-red-300'
+            )}
+            title={googleBadge.title}
+          >
+            <span>{googleBadge.label}</span>
+            {googleBadge.url && googleBadge.urlLabel ? (
+              <a
+                href={googleBadge.url}
+                target='_blank'
+                rel='noopener noreferrer'
+                className='inline-flex items-center gap-0.5 underline underline-offset-2 hover:opacity-80'
+              >
+                {googleBadge.urlLabel}
+                <ExternalLink className='size-3 shrink-0' aria-hidden />
+              </a>
+            ) : null}
+          </span>
+        ) : null}
+        {showCred ? <span>{credTone.text}</span> : null}
+        <span>
+          {env.models_discovered
+            ? `已发现 ${env.models.length} 个模型`
+            : '尚未拉取模型'}
+        </span>
+        {reason && reason !== statusTone.text ? (
+          <span
+            className={
+              status.blocker || notice
+                ? 'text-[color:var(--status-caution)]'
+                : undefined
+            }
+            title={notice ? `${notice.label}：${notice.action}` : reason}
+          >
+            {reason}
+          </span>
+        ) : null}
+        {failedLabel && failedLabel !== reason ? (
+          <span
+            className='text-[color:var(--status-caution)]'
+            title={failedAction ?? failedLabel}
+          >
+            最近推理：{failedLabel}
+          </span>
+        ) : null}
+      </div>
+    )
+  }
+
+  const detailReason =
+    vm.restriction_text ||
+    vm.unschedulable_text ||
+    (vm.schedulable === false ? '已手动关闭调度' : null)
+  return (
+    <div
+      data-row-detail-account-status=''
+      className='flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground'
+    >
+      {code ? (
+        <span className='rounded border border-border/70 bg-background/70 px-1 py-px font-mono text-[11px]'>
+          {code}
+        </span>
+      ) : null}
+      {email ? <span>{email}</span> : null}
+      <StatusMark tone={statusTone} />
+      {showCred ? <span>{credTone.text}</span> : null}
+      {detailReason && detailReason !== statusTone.text ? (
+        <span className='text-[color:var(--status-caution)]'>
+          {detailReason}
+        </span>
+      ) : null}
+    </div>
+  )
+}
+
+/** 列表行展开区：请求健康 / 用量窗口 / 成本（Gemini 附原生电脑画像与遥测）。 */
 export function VmRowDetail({
   vm,
   accounts,
   now,
   onOpenDetail,
   id,
+  theme = 'default',
 }: {
   vm: Vm
   accounts?: UsageAccountRow[]
   now: number
   onOpenDetail: () => void
   id: string
+  theme?: VmPageTheme
 }) {
+  const isOps = theme === 'ops'
+  const perms = useVmPerms()
   return (
     <div
       id={id}
       role='region'
       aria-label={`${vm.id} 明细`}
-      className='border-b border-border/40 bg-muted/40 py-3 pr-4 pl-12'
+      className={cn(
+        'border-b py-3 pr-3 sm:pr-4',
+        isOps
+          ? 'border-border bg-[color:var(--ops-drawer-bg)] pl-3 sm:pl-4'
+          : 'border-border/40 bg-muted/40 pl-3 sm:pl-12'
+      )}
     >
       <div className='mb-2 flex flex-wrap items-center justify-between gap-2'>
-        {vm.gemini ? (
-          <div className='flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground'>
-            <span>
-              {slotRawEmail(vm) || '未提供邮箱'}
-            </span>
-            <span>{vm.gemini.account?.plan || 'Gemini'}</span>
-            <span>
-              {vm.gemini.models_discovered
-                ? `已发现 ${vm.gemini.models.length} 个模型`
-                : '尚未拉取模型'}
-            </span>
-          </div>
-        ) : (
-          <span />
-        )}
+        <RowDetailAccountStatus vm={vm} />
         <Button
           type='button'
           variant='link'
@@ -516,11 +954,23 @@ export function VmRowDetail({
           打开完整详情 →
         </Button>
       </div>
-      <div className='grid gap-3 lg:grid-cols-[1.3fr_1fr_1.1fr]'>
+      {vm.auto_stop?.state === 'pending' ||
+      vm.auto_stop?.state === 'completed' ? (
+        <div className='mb-3'>
+          <AutoStopBadge
+            vmId={vm.id}
+            isGemini={Boolean(vm.gemini)}
+            autoStop={vm.auto_stop}
+            canCancel={Boolean(perms.power || perms.admin)}
+          />
+        </div>
+      ) : null}
+      <div className='grid min-w-0 gap-3 lg:grid-cols-[1.3fr_1fr_1.1fr]'>
         <HealthCard vm={vm} />
-        <WindowsCard vm={vm} now={now} />
+        <WindowsCard vm={vm} now={now} theme={theme} />
         <CostCard vm={vm} accounts={accounts} />
       </div>
+      {vm.gemini ? <GeminiComputerProfileSection vm={vm} /> : null}
     </div>
   )
 }

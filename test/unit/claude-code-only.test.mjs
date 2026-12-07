@@ -46,6 +46,11 @@ const OFFICIAL_BODY = {
     { type: 'text', text: BILLING },
     { type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." },
   ],
+  tools: [
+    { name: 'Bash', input_schema: { type: 'object' } },
+    { name: 'Read', input_schema: { type: 'object' } },
+    { name: 'Edit', input_schema: { type: 'object' } },
+  ],
   metadata: { user_id: USER_ID },
   messages: [{ role: 'user', content: 'hi' }],
 }
@@ -186,7 +191,16 @@ test('Claude Code family recognition: max_tokens 1 is not a bypass for arbitrary
 
 const REACHED = new Error('reached-scheduler')
 
-function protocolHarness({ routing, body, healthMonitor, logs = [], users = null, onRun = null, routingConfigPath, projectRoot }) {
+function protocolHarness({
+  routing,
+  body,
+  healthMonitor,
+  logs = [],
+  users = null,
+  onRun = null,
+  routingConfigPath,
+  projectRoot,
+}) {
   const response = { headersSent: false, on() {}, once() {}, off() {}, write() {}, end() {} }
   const stats = { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 }
   const handler = createHandleProtocol({
@@ -215,7 +229,7 @@ function protocolHarness({ routing, body, healthMonitor, logs = [], users = null
     accountQuota: {},
     apiKeyStore: { acquire: () => ({ ok: true }), release() {}, users },
     apiScheduler: {
-      pick: () => {
+      matchEndpoints: () => {
         throw REACHED
       },
     },
@@ -334,7 +348,8 @@ test('switch on: health probes are refused, never answered from the probe cache'
     metadata: { user_id: USER_ID },
     messages: [{ role: 'user', content: 'hi' }],
   }
-  assert.equal(isClaudeCodeFamilyRequest(CLI_HEADERS, accountTest), true)
+  // The 0-tool account probe fails both the 3-core-tool lower bound and health-probe detection.
+  assert.equal(isClaudeCodeFamilyRequest(CLI_HEADERS, accountTest), false)
   assert.deepEqual(await runProtocol({ routing: ON, body: accountTest, headers: CLI_HEADERS, healthMonitor }), BLOCKED)
   assert.deepEqual(seen, [])
 })
@@ -421,11 +436,23 @@ test('an admin-owned key pins a slot but stays an inbound client', async (t) => 
   mkdirSync(join(projectRoot, 'vms'))
   const users = { getById: (id) => ({ a1: { role: 'admin' }, u1: { role: 'user' } })[id] || null }
   const run = async (userId, routing, body, headers, owner = userId === 'u1' ? 'u1' : null) => {
-    writeFileSync(join(projectRoot, 'vms', 'vm-01.json'), JSON.stringify({
-      id: 'vm-01', platform: 'anthropic', family: 'claude', owner_user_id: owner,
-    }))
+    writeFileSync(
+      join(projectRoot, 'vms', 'vm-01.json'),
+      JSON.stringify({
+        id: 'vm-01',
+        platform: 'anthropic',
+        family: 'claude',
+        owner_user_id: owner,
+      }),
+    )
     const seen = []
-    const { handler, response } = protocolHarness({ routing, body, users, projectRoot, onRun: (args) => seen.push(args) })
+    const { handler, response } = protocolHarness({
+      routing,
+      body,
+      users,
+      projectRoot,
+      onRun: (args) => seen.push(args),
+    })
     const req = {
       method: 'POST',
       url: '/v1/messages',
@@ -441,7 +468,8 @@ test('an admin-owned key pins a slot but stays an inbound client', async (t) => 
     return { status: response.status, args: seen[0] }
   }
   const admin = await run('a1', {}, OFFICIAL_BODY, CLI_HEADERS)
-  assert.equal(admin.args.pinVmId, 'vm-01')
+  assert.equal(admin.args.pinVmId, null)
+  assert.equal(admin.args.isAdminDiagnostic, false)
   assert.deepEqual(admin.args.ownerScope, { type: 'platform' })
   const tenant = await run('u1', {}, OFFICIAL_BODY, CLI_HEADERS)
   assert.equal(tenant.args.pinVmId, null)
@@ -835,4 +863,144 @@ test('routing patch validates blocked_clients', async () => {
   assert.doesNotMatch(text(problems({ blocked_clients: { nope: true } })), /blocked_clients/)
   assert.doesNotMatch(text(problems({ claude_code_only: true, blocked_clients: { retired: true } })), /blocked_clients/)
   assert.deepEqual(blockedClientsFromRouting({ compatibility: { blocked_clients: { nope: true } } }), [])
+})
+
+const T3_CODE_SYSTEM =
+  "<runtime_info>In case you're asked: you are running in T3 Code through the Claude Code harness. No need to mention this otherwise.</runtime_info>"
+const T3_CODE_BODY = {
+  ...OFFICIAL_BODY,
+  system: [...OFFICIAL_BODY.system, { type: 'text', text: T3_CODE_SYSTEM }],
+}
+const T3_CODE_TOOLS = [
+  { name: 'mcp__t3-code__request_secret', input_schema: { type: 'object' } },
+  { name: 'mcp__t3-code__send_to_user', input_schema: { type: 'object' } },
+]
+const T3_CODE_TOOLS_BODY = {
+  ...OFFICIAL_BODY,
+  tools: [...OFFICIAL_BODY.tools, ...T3_CODE_TOOLS],
+}
+const BLOCK_T3_CODE = { compatibility: { blocked_clients: { t3_code: true } } }
+
+test('blocked_clients: T3 Code matches application system markers and MCP tools, not discussion', async () => {
+  const { detectBlockableClient } = await import('../../src/lib/identity/blocked-clients.mjs')
+  for (const body of [
+    T3_CODE_BODY,
+    { system: T3_CODE_SYSTEM },
+    { system: [{ type: 'text', text: '## T3 Code orchestration\nUse the configured tools.' }] },
+    ...T3_CODE_TOOLS.map((tool) => ({ tools: [tool] })),
+    { tools: [{ type: 'function', function: { name: 'mcp__t3-code__send_to_user' } }] },
+  ]) {
+    assert.equal(detectBlockableClient(body)?.id, 't3_code')
+  }
+  for (const body of [
+    OFFICIAL_BODY,
+    { system: 'Explain how T3 Code differs from Claude Code.' },
+    { system: '## T3 Code orchestration examples' },
+    { tools: [{ name: 'mcp__t3-code-example__read' }] },
+    { tools: [{ name: 'mcp__other__t3_code' }] },
+    ...['user', 'assistant', 'system', 'developer'].map((role) => ({
+      messages: [{ role, content: T3_CODE_SYSTEM + '\n## T3 Code orchestration' }],
+    })),
+  ]) {
+    assert.equal(detectBlockableClient(body), null)
+  }
+})
+
+test('blocked_clients: T3 Code is opt-in and refused before scheduling even with official passthrough', async () => {
+  for (const routing of [{}, { compatibility: { blocked_clients: { t3_code: false } } }, BLOCK_OPENCLAW]) {
+    assert.equal((await runProtocol({ routing, body: T3_CODE_BODY, headers: CLI_HEADERS })).reached, true)
+  }
+  for (const body of [T3_CODE_BODY, T3_CODE_TOOLS_BODY]) {
+    for (const compatibility of [
+      BLOCK_T3_CODE.compatibility,
+      { ...BLOCK_T3_CODE.compatibility, claude_code_only: true, official_cc_passthrough: true },
+    ]) {
+      assert.deepEqual(await runProtocol({ routing: { compatibility }, body, headers: CLI_HEADERS }), CLIENT_BLOCKED)
+    }
+  }
+  // A relay may rewrite the UA; body-owned tool markers still identify T3 Code.
+  assert.deepEqual(
+    await runProtocol({ routing: BLOCK_T3_CODE, body: T3_CODE_TOOLS_BODY, headers: AXIOS }),
+    CLIENT_BLOCKED,
+  )
+  for (const [body, headers] of [
+    [OFFICIAL_BODY, CLI_HEADERS],
+    [DESKTOP_BODY, DESKTOP_HEADERS],
+    [OPENCLAW_BODY, CLI_HEADERS],
+  ]) {
+    assert.equal((await runProtocol({ routing: BLOCK_T3_CODE, body, headers })).reached, true)
+  }
+  assert.equal(
+    (await runProtocol({ routing: BLOCK_T3_CODE, body: { ...T3_CODE_BODY, model: 'gpt-5.5' }, headers: AXIOS }))
+      .reached,
+    true,
+  )
+})
+
+test('blocked_clients: a disabled signature cannot mask an enabled client', async () => {
+  const mixed = { ...OPENCLAW_BODY, tools: T3_CODE_TOOLS_BODY.tools }
+  for (const routing of [BLOCK_T3_CODE, BLOCK_OPENCLAW]) {
+    assert.deepEqual(await runProtocol({ routing, body: mixed, headers: CLI_HEADERS }), CLIENT_BLOCKED)
+  }
+})
+
+test('blocked_clients: T3 Code rejection logs client_blocked and never reaches the scheduler', async () => {
+  const logs = []
+  let scheduled = false
+  const { handler, response } = protocolHarness({
+    routing: BLOCK_T3_CODE,
+    body: T3_CODE_BODY,
+    logs,
+    onRun: () => {
+      scheduled = true
+    },
+  })
+  response.on = (event, listener) => {
+    if (event === 'finish') response.finish = listener
+  }
+  await handler.handleProtocol(
+    {
+      method: 'POST',
+      url: '/v1/messages',
+      headers: { authorization: 'Bearer sk-vm-api', ...CLI_HEADERS },
+      apiKeyKind: 'managed',
+      apiKeyRecord: { category: 'api' },
+      once() {},
+      off() {},
+    },
+    response,
+    'anthropic.messages',
+    '/v1/messages',
+  )
+  response.finish?.()
+  assert.equal(scheduled, false)
+  assert.equal(response.body?.error?.message, '当前不支持 T3 Code 客户端调用 Claude 模型。')
+  assert.equal(response.body?.error?.details?.client, 't3_code')
+  assert.equal(logs.at(-1).error_code, 'client_blocked')
+  assert.equal(logs.at(-1).final_state, 'client_blocked')
+  assert.equal(logs.at(-1).status, 403)
+})
+
+test('blocked_clients: T3 Code count_tokens uses the same switch before account lookup', async () => {
+  const extra = { tools: T3_CODE_TOOLS_BODY.tools }
+  const blocked = countTokensDeps(BLOCK_T3_CODE, 'claude-sonnet-5', extra)
+  await handleUserCountTokens({ headers: CLI_HEADERS }, {}, blocked.deps)
+  assert.equal(blocked.seen.status, 403)
+  assert.equal(blocked.seen.body.error.code, 'client_blocked')
+  assert.equal(blocked.seen.body.error.details.client, 't3_code')
+  assert.equal(blocked.seen.peeked, 0)
+  const open = countTokensDeps({}, 'claude-sonnet-5', extra)
+  await handleUserCountTokens({ headers: CLI_HEADERS }, {}, open.deps)
+  assert.equal(open.seen.status, 200)
+})
+
+test('routing patch validates and preserves independent T3 Code and OpenClaw switches', async () => {
+  const { blockedClientsFromRouting } = await import('../../src/lib/identity/blocked-clients.mjs')
+  const compatibility = { blocked_clients: { openclaw: false, t3_code: true } }
+  assert.doesNotMatch(JSON.stringify(validatePersonaRoutingPatch({ compatibility })), /blocked_clients/)
+  assert.deepEqual(blockedClientsFromRouting({ compatibility }), ['t3_code'])
+  assert.match(
+    JSON.stringify(validatePersonaRoutingPatch({ compatibility: { blocked_clients: { t3_code: 'yes' } } })),
+    /blocked_clients.t3_code/,
+  )
 })

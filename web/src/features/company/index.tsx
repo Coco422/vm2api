@@ -169,7 +169,7 @@ function EmployeeLogin({
           <p className='mt-2 text-sm leading-6 text-muted-foreground'>
             使用管理员分配给你的 API Key。
           </p>
-          <form className='mt-7 space-y-5' onSubmit={submit}>
+          <form autoComplete='off' className='mt-7 space-y-5' onSubmit={submit}>
             <div className='space-y-2'>
               <Label htmlFor='employee-key'>员工 Key</Label>
               <Input

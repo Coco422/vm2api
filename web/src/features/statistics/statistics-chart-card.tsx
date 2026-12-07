@@ -100,7 +100,9 @@ export function StatisticsChartCard({
     ? dimension
     : dimensions[0]
 
-  const stats = useQuery(statisticsQueryOptions(range, activeDimension, tz, global))
+  const stats = useQuery(
+    statisticsQueryOptions(range, activeDimension, tz, global)
+  )
   const data = stats.isPlaceholderData ? undefined : stats.data
   const awaitingSelection = stats.isPlaceholderData || stats.isLoading
   const series = useMemo(() => data?.series ?? [], [data])

@@ -46,14 +46,14 @@ def patch_source(source):
     source = replace_once(source, 'wire = JSON.stringify(JSON.parse(text));', 'wire = text;')
     source = replace_once(source, 'stampCchBody(wire, readPanelCchEnabled())',
                           'stampCchBody(wire, readPanelCchEnabled(), !!headers.get("content-type")?.includes("application/json"))')
-    source = replace_once(source, '''slot.task = withOutboundHeaders((headers) => writeStdout({
+    source = replace_once(source, '''withOutboundHeaders((headers) => writeStdout({
     type: "stream_event",
     job_id: jobId,
     slot_id: slot.id,
     event: { type: "kin_outbound_headers", headers }
   }), () => runJob(''',
-                          'slot.task = withOutboundHeaders(makeJobOutboundReporter(jobId, slot.id), () => runJob(')
-    needle = 'function startJob(slots, slotIdArg, jobId, request3, hostOptions, requestContext, promptSpec) {'
+                          'withOutboundHeaders(makeJobOutboundReporter(jobId, slot.id), () => runJob(')
+    needle = 'function startJob(slots, slotIdArg, jobId, request3, hostOptions, requestContext, promptSpec, runTask) {'
     source = replace_once(source, needle, '''function makeJobOutboundReporter(jobId, slotId) {
   return (headers) => writeStdout({
     type: "stream_event", job_id: jobId, slot_id: slotId,
@@ -61,8 +61,8 @@ def patch_source(source):
   });
 }
 ''' + needle)
-    source = replace_once(source, 'const abort3 = new AbortController;\n  slot.jobId = jobId;',
-                          'const abort3 = new AbortController;\n  slot.phase = "running";\n  slot.jobId = jobId;')
+    if source.count('const abort3 = new AbortController;\n  slot.phase = "running";') != 1:
+        raise ValueError('unsupported CLI running-phase guard')
     source = replace_once(source, '    await emitRateLimitHeaders();\n    const failure =',
                           '    await emitRateLimitHeaders();\n    if (abort3.signal.aborted)\n      return;\n    const failure =')
     source = replace_once(source, '  await emitRateLimitHeaders();\n  await writeStdout({\n    type: "job_done",',

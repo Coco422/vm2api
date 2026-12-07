@@ -39,7 +39,11 @@ import {
   CragRuntimeCounts,
   CragRuntimeDetail,
 } from '@/features/vm/crag-runtime-counts'
-import { cragHostStatusQueryOptions } from '@/features/vm/queries'
+import {
+  cragHostStatusQueryOptions,
+  vmsListQueryOptions,
+} from '@/features/vm/queries'
+import { ArtifactDownload } from './artifact-download'
 import { CragGeminiKernelRow } from './craggemini-row'
 import { KernelLicenseDialog } from './license-dialog'
 import {
@@ -49,6 +53,7 @@ import {
   kernelVersionsQueryOptions,
   pullKernelRelease,
   updateCragTargets,
+  type CragDownloadSource,
   type KernelId,
   type KernelInstallItem,
   type KernelTarget,
@@ -80,11 +85,30 @@ type InstallProgress = {
 }
 
 /**
- * `crag-update` swaps the payload on slots that already run CRAG; `install`
- * is the ordinary path that can also switch a slot's kernel type.
+ * `crag-update` swaps the payload on slots that already run CRAG to the pinned
+ * release; `latest-update` pulls the newest release for a kernel and upgrades
+ * every eligible slot running that kernel in one click; `install` is the
+ * ordinary path that can also switch a slot's kernel type.
  */
-type InstallMode = 'install' | 'crag-update'
+type InstallMode = 'install' | 'crag-update' | 'latest-update'
 type ConfirmState = { targets: KernelTarget[]; mode: InstallMode }
+
+export function formatCragReleaseLabel(
+  tag?: string,
+  cragOptions?: { tag: string; label: string }[]
+) {
+  if (!tag) return tag
+  const named = cragOptions?.find((option) => option.tag === tag)?.label
+  // A payload tag carries a date before its version, so read the version out
+  // of the `-crag-` segment rather than letting unrelated tags (e.g. codex-kernel-0.4.10) match.
+  const pinned = /-crag-(\d+\.\d+\.\d+(?:-legacy)?)(?:-|$)/.exec(tag)?.[1]
+  if (pinned) return pinned
+  const fromOption = named
+    ? /^(\d+\.\d+\.\d+)/.exec(named)?.[1] ||
+      /(?:^|-)(\d+\.\d+\.\d+)(?:-|$)/.exec(named)?.[1]
+    : undefined
+  return fromOption || named || tag
+}
 
 export function WrapSamplePage() {
   const qc = useQueryClient()
@@ -96,6 +120,7 @@ export function WrapSamplePage() {
     ...cragHostStatusQueryOptions(),
     enabled: canEdit,
     refetchInterval: canEdit ? 10_000 : false,
+    refetchIntervalInBackground: false,
   })
   const cragStatus = canEdit && !cragHost.isError ? cragHost.data : undefined
   const [versionMenuOpened, setVersionMenuOpened] = useState(false)
@@ -116,6 +141,7 @@ export function WrapSamplePage() {
     kernel: KernelId
     message: string
   } | null>(null)
+  const [cragSource, setCragSource] = useState<CragDownloadSource>('github')
   const rows = useMemo<{ vm: Vm; kernel: KernelId }[]>(
     () =>
       (dashboard.data?.vms || [])
@@ -138,13 +164,7 @@ export function WrapSamplePage() {
   const cragOptions = cragProduct?.release_options
 
   function cragReleaseLabel(tag?: string) {
-    if (!tag) return tag
-    const named = cragOptions?.find((option) => option.tag === tag)?.label
-    // A payload tag carries a date before its version, so read the version out
-    // of the `-crag-` segment rather than letting the date match first.
-    const pinned = /-crag-(\d+\.\d+\.\d+)(?:-|$)/.exec(tag)?.[1]
-    const version = /(?:^|-)(\d+\.\d+\.\d+)(?:-|$)/.exec(named || tag)?.[1]
-    return pinned || version || named || tag
+    return formatCragReleaseLabel(tag, cragOptions)
   }
 
   const pull = useMutation({
@@ -154,15 +174,23 @@ export function WrapSamplePage() {
       await qc.invalidateQueries({
         queryKey: kernelCatalogQueryOptions().queryKey,
       })
+      const sourceSuffix =
+        kernel === 'crag' && data.release?.source === 'cf_r2'
+          ? '（CF R2）'
+          : kernel === 'crag' && data.release?.source === 'github'
+            ? '（GitHub）'
+            : ''
       toast.success(
-        `${KERNEL_NAMES[kernel]} ${data.release?.tag || ''} 安装包已下载`
+        `${KERNEL_NAMES[kernel]} ${data.release?.tag || ''} 安装包已下载${sourceSuffix}`
       )
     },
     onError: (error: Error, { kernel }) => {
       const message =
         isApiError(error) && error.code === 'crag_v2_asset_missing'
           ? '发布源尚无 CRAG 授权包，现有版本未改动。'
-          : error.message
+          : isApiError(error) && error.code === 'crag_purchase_required'
+            ? 'CF R2 渠道需要有效 CRAG 宿主机订阅，请先兑换或切换 GitHub 渠道。'
+            : error.message
       setPullError({ kernel, message })
     },
   })
@@ -284,6 +312,27 @@ export function WrapSamplePage() {
     setConfirm({ targets, mode: 'crag-update' })
   }
 
+  /**
+   * One click pulls the latest release for the chosen kernel and upgrades
+   * every eligible slot currently running that kernel, skipping slots already
+   * on the pulled version.
+   */
+  function requestLatestUpgrade(kernel: KernelId) {
+    if (!canEdit || busy) return
+    const targets = eligible
+      .filter(({ vm }) =>
+        kernel === 'crag'
+          ? vm.resolved_dataplane === 'crag'
+          : vm.resolved_dataplane !== 'crag'
+      )
+      .map((row): KernelTarget => ({ id: row.vm.id, kernel }))
+    if (!targets.length) {
+      toast.error(`没有正在运行 ${KERNEL_NAMES[kernel]} 的槽位`)
+      return
+    }
+    setConfirm({ targets, mode: 'latest-update' })
+  }
+
   async function forceCancel(id: string) {
     try {
       await cancelKernelInstall(id)
@@ -303,15 +352,72 @@ export function WrapSamplePage() {
     let failures = 0
     let reclaimPending = 0
     let unconfirmed = false
+    let effectiveTargets = targets
     try {
-      // The install reads the cached package, so the pin has to be local before
-      // the first slot stops. A failed download must never touch a slot.
-      if (
+      // The install reads the cached package, so the target release has to be
+      // local before the first slot stops. A failed download must never touch a slot.
+      if (mode === 'latest-update') {
+        const kernel = targets[0].kernel
+        let pulledTag: string | undefined
+        try {
+          const pulled = await pullKernelRelease({
+            kernel,
+            latest: true,
+            ...(kernel === 'crag' && cragSource === 'cf_r2'
+              ? { source: 'cf_r2' as const }
+              : {}),
+          })
+          await qc.invalidateQueries({
+            queryKey: kernelCatalogQueryOptions().queryKey,
+          })
+          pulledTag =
+            pulled.release?.payload_tag ||
+            pulled.release?.tag ||
+            pulled.kernel?.payload_tag ||
+            pulled.kernel?.release_tag
+        } catch (error) {
+          toast.error(
+            error instanceof Error
+              ? error.message
+              : `拉取 ${KERNEL_NAMES[kernel]} 最新版本失败`,
+            { description: '槽位未改动，请确认发布源后重试。' }
+          )
+          return
+        }
+        const stamped = targets
+          .filter((target) => {
+            if (!pulledTag) return true
+            const installed = catalog.data?.installations?.[target.id]
+            if (!installed) return true
+            return kernel === 'crag'
+              ? installed.payload_tag !== pulledTag
+              : installed.version !== pulledTag
+          })
+          .map((target): KernelTarget => ({
+            ...target,
+            ...(pulledTag
+              ? kernel === 'crag'
+                ? { payload_tag: pulledTag }
+                : { expected_tag: pulledTag }
+              : {}),
+          }))
+        if (!stamped.length) {
+          toast.success(
+            `${targets.length} 个 ${KERNEL_NAMES[kernel]} 槽位已是最新版本${pulledTag ? ` ${cragReleaseLabel(pulledTag) || pulledTag}` : ''}，无需更新`
+          )
+          return
+        }
+        effectiveTargets = stamped
+      } else if (
         mode === 'crag-update' &&
         cragProduct?.payload_tag !== targets[0].payload_tag
       ) {
         try {
-          await pullKernelRelease({ kernel: 'crag', latest: false })
+          await pullKernelRelease({
+            kernel: 'crag',
+            latest: false,
+            ...(cragSource === 'cf_r2' ? { source: 'cf_r2' as const } : {}),
+          })
           await qc.invalidateQueries({
             queryKey: kernelCatalogQueryOptions().queryKey,
           })
@@ -324,13 +430,13 @@ export function WrapSamplePage() {
         }
       }
       setJob({
-        total: targets.length,
+        total: effectiveTargets.length,
         completed: 0,
-        activeId: targets[0].id,
+        activeId: effectiveTargets[0].id,
         results: {},
       })
-      for (let index = 0; index < targets.length; index++) {
-        const target = targets[index]
+      for (let index = 0; index < effectiveTargets.length; index++) {
+        const target = effectiveTargets[index]
         setJob((previous) =>
           previous ? { ...previous, activeId: target.id } : previous
         )
@@ -388,11 +494,11 @@ export function WrapSamplePage() {
         })
       else if (failures)
         toast.error(
-          `${targets.length - failures}/${targets.length} 台安装成功，请检查失败项`
+          `${effectiveTargets.length - failures}/${effectiveTargets.length} 台安装成功，请检查失败项`
         )
       else if (reclaimPending)
         toast.warning(
-          `${targets.length} 台内核已安装并重启，${reclaimPending} 个 CRAG 绑定待回收`,
+          `${effectiveTargets.length} 台内核已安装并重启，${reclaimPending} 个 CRAG 绑定待回收`,
           {
             description:
               '启用槽位回收后，请重装 cli-node 完成回收，额度以服务端确认为准。',
@@ -401,8 +507,10 @@ export function WrapSamplePage() {
       else
         toast.success(
           mode === 'crag-update'
-            ? `${targets.length} 个 CRAG 槽位已升级到锁定版本并重启`
-            : `${targets.length} 台内核已安装并重启，调度状态已更新`
+            ? `${effectiveTargets.length} 个 CRAG 槽位已升级到锁定版本并重启`
+            : mode === 'latest-update'
+              ? `${effectiveTargets.length} 个 ${KERNEL_NAMES[effectiveTargets[0].kernel]} 槽位已一键更新到最新版本并重启`
+              : `${effectiveTargets.length} 台内核已安装并重启，调度状态已更新`
         )
     } finally {
       setJob((previous) =>
@@ -413,7 +521,7 @@ export function WrapSamplePage() {
           queryKey: kernelCatalogQueryOptions().queryKey,
         }),
         qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
-        qc.invalidateQueries({ queryKey: ['panel', 'vms'] }),
+        qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
         qc.invalidateQueries({
           queryKey: cragHostStatusQueryOptions().queryKey,
         }),
@@ -427,27 +535,41 @@ export function WrapSamplePage() {
       title='内核'
       description='可拉取、安装或更新 cli-node、CRAG 与 CRAGGemini 内核；拉取只更新缓存，确认后才应用。'
       extra={
-        <Button
-          variant='ghost'
-          className='h-11'
-          disabled={busy}
-          onClick={() => {
-            void catalog.refetch()
-            void dashboard.refetch()
-            if (canEdit) {
-              void cragHost.refetch()
-              void qc.refetchQueries?.({
-                queryKey: maintenanceQueryOptions.queryKey,
-              })
-              void qc.refetchQueries?.({
-                queryKey: geminiInventoryOptions().queryKey,
-              })
-            }
-          }}
-        >
-          <RefreshCw aria-hidden='true' />
-          刷新
-        </Button>
+        <div className='flex flex-wrap items-center gap-2'>
+          {canEdit ? (
+            <Button variant='outline' className='h-11' asChild>
+              <Link
+                to='/crag-subscription'
+                search={{ product: 'craggemini' }}
+                hash='craggemini-cf-download'
+              >
+                <Download aria-hidden='true' />
+                CRAGGemini CF 下载引导
+              </Link>
+            </Button>
+          ) : null}
+          <Button
+            variant='ghost'
+            className='h-11'
+            disabled={busy}
+            onClick={() => {
+              void catalog.refetch()
+              void dashboard.refetch()
+              if (canEdit) {
+                void cragHost.refetch()
+                void qc.refetchQueries?.({
+                  queryKey: maintenanceQueryOptions.queryKey,
+                })
+                void qc.refetchQueries?.({
+                  queryKey: geminiInventoryOptions().queryKey,
+                })
+              }
+            }}
+          >
+            <RefreshCw aria-hidden='true' />
+            刷新
+          </Button>
+        </div>
       }
     >
       <QueryGate
@@ -520,12 +642,34 @@ export function WrapSamplePage() {
                   {product.id === 'crag' && canEdit ? (
                     <>
                       <CragRuntimeCounts status={cragStatus} />
-                      <Link
-                        to='/crag-subscription'
-                        className='mt-2 inline-flex text-sm text-primary underline underline-offset-4'
-                      >
-                        兑换槽位
-                      </Link>
+                      <div className='mt-2 flex flex-wrap items-center gap-x-3 gap-y-1'>
+                        <Link
+                          to='/crag-subscription'
+                          className='inline-flex text-sm text-primary underline underline-offset-4'
+                        >
+                          兑换槽位
+                        </Link>
+                        <Link
+                          to='/crag-subscription'
+                          hash='crag-cf-download'
+                          className='inline-flex items-center gap-1 text-sm font-medium text-primary underline underline-offset-4'
+                        >
+                          <Download aria-hidden='true' className='size-3.5' />
+                          下载渠道（GitHub / CF R2）
+                        </Link>
+                      </div>
+                      {cragSource === 'cf_r2' ? (
+                        <ArtifactDownload
+                          product='crag'
+                          enabled={canEdit}
+                          tag={
+                            selectedTags.crag !== 'latest'
+                              ? selectedTags.crag
+                              : catalog.data?.crag_pin?.tag
+                          }
+                          showVersionPicker
+                        />
+                      ) : null}
                     </>
                   ) : null}
                   {product.error && !product.ready ? (
@@ -549,6 +693,26 @@ export function WrapSamplePage() {
                   ) : null}
                 </div>
                 <div className='flex flex-wrap gap-2'>
+                  {product.id === 'crag' ? (
+                    <Select
+                      value={cragSource}
+                      disabled={!canEdit || busy}
+                      onValueChange={(value) =>
+                        setCragSource(value as CragDownloadSource)
+                      }
+                    >
+                      <SelectTrigger
+                        aria-label='CRAG 下载渠道'
+                        className='min-h-11 min-w-28'
+                      >
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value='github'>GitHub</SelectItem>
+                        <SelectItem value='cf_r2'>CF R2</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  ) : null}
                   <Select
                     value={selectedTags[product.id]}
                     disabled={!canEdit || busy}
@@ -584,7 +748,7 @@ export function WrapSamplePage() {
                         ])
                       ).map((tag) => (
                         <SelectItem key={tag} value={tag}>
-                          {cragReleaseLabel(tag)}
+                          {product.id === 'crag' ? cragReleaseLabel(tag) : tag}
                         </SelectItem>
                       ))}
                       {versions.isFetching ? (
@@ -627,6 +791,9 @@ export function WrapSamplePage() {
                           selectedTags[product.id] === 'latest'
                             ? undefined
                             : selectedTags[product.id],
+                        ...(product.id === 'crag' && cragSource === 'cf_r2'
+                          ? { source: 'cf_r2' as const }
+                          : {}),
                       })
                     }
                   >
@@ -646,8 +813,18 @@ export function WrapSamplePage() {
                   >
                     应用缓存到全部槽位
                   </Button>
+                  <Button
+                    className='h-11'
+                    aria-label={`一键把 ${KERNEL_NAMES[product.id]} 槽位更新到最新版本`}
+                    disabled={!canEdit || busy || !eligible.length}
+                    onClick={() => requestLatestUpgrade(product.id)}
+                  >
+                    <RefreshCw aria-hidden='true' />
+                    一键更新到最新
+                  </Button>
                   {product.id === 'crag' && catalog.data?.crag_pin ? (
                     <Button
+                      variant='outline'
                       className='h-11'
                       aria-label={`把全部 CRAG 槽位升级到锁定版本 ${catalog.data.crag_pin.tag}`}
                       disabled={!canEdit || busy || !eligible.length}
@@ -690,12 +867,13 @@ export function WrapSamplePage() {
               <Button
                 variant='destructive'
                 className='h-11'
-                disabled={!canEdit || busy || !rows.length}
+                disabled={!canEdit || busy || !eligible.length}
                 loading={installing && (job?.total || 0) > 1}
                 onClick={() => requestInstall(allTargets)}
               >
                 <Power aria-hidden='true' />
-                全部重装并重启{rows.length ? ` · ${rows.length} 台` : ''}
+                全部重装并重启
+                {eligible.length ? ` · ${eligible.length} 台` : ''}
               </Button>
             </div>
 
@@ -1060,9 +1238,11 @@ export function WrapSamplePage() {
             ? `迁移 ${vmById.get(confirmTargets?.[0]?.id || '')?.name || confirmTargets?.[0]?.id} 的授权并安装 CRAG？`
             : confirm?.mode === 'crag-update'
               ? `把 ${confirmTargets?.length || 0} 个 CRAG 槽位升级到锁定版本并重启？`
-              : confirmTargets?.length === 1
-                ? `重装 ${vmById.get(confirmTargets[0].id)?.name || confirmTargets[0].id} 并重启？`
-                : `重装全部 ${confirmTargets?.length || 0} 台 VM 并重启？`
+              : confirm?.mode === 'latest-update' && confirmTargets?.[0]
+                ? `一键把 ${confirmTargets.length} 个 ${KERNEL_NAMES[confirmTargets[0].kernel]} 槽位更新到最新版本并重启？`
+                : confirmTargets?.length === 1
+                  ? `重装 ${vmById.get(confirmTargets[0].id)?.name || confirmTargets[0].id} 并重启？`
+                  : `重装全部 ${confirmTargets?.length || 0} 台 VM 并重启？`
         }
         desc={
           <>
@@ -1070,18 +1250,23 @@ export function WrapSamplePage() {
               ? '确认使用本机有效订阅，为此槽位换签所选发行包的授权，再安装并重启 CRAG。校验失败会明确报错；不会自动改用其他发行包。'
               : confirm?.mode === 'crag-update'
                 ? '只替换 CRAG 发行包并重启，内核类型、凭据和工作数据不变；已是锁定版本的槽位已跳过。'
-                : '按所选内核安装并重启，健康检查完成后恢复调度；手动关闭和凭证限制保留。凭据和工作数据不变。'}
+                : confirm?.mode === 'latest-update'
+                  ? '将先自动拉取最新版本到缓存（拉取失败不会停机或改动任何槽位），再逐台更新并重启；已是最新版本的槽位将自动跳过。凭据和工作数据不变。'
+                  : '按所选内核安装并重启，健康检查完成后恢复调度；手动关闭和凭证限制保留。凭据和工作数据不变。'}
             {confirmedCrag ? (
               <>
                 <p className='mt-2'>
                   CRAG 会在停机前校验授权和运行名额。校验未通过的 VM 不会停机。
                 </p>
-                <p className='mt-2 wrap-anywhere'>
-                  CRAG 安装版本：{confirmedCragTag || '未记录'}
-                  {confirmedCragLabel && confirmedCragLabel !== confirmedCragTag
-                    ? `（${confirmedCragLabel}）`
-                    : null}
-                </p>
+                {confirm?.mode !== 'latest-update' ? (
+                  <p className='mt-2 wrap-anywhere'>
+                    CRAG 安装版本：{confirmedCragTag || '未记录'}
+                    {confirmedCragLabel &&
+                    confirmedCragLabel !== confirmedCragTag
+                      ? `（${confirmedCragLabel}）`
+                      : null}
+                  </p>
+                ) : null}
               </>
             ) : null}
           </>
@@ -1091,7 +1276,9 @@ export function WrapSamplePage() {
             ? '确认迁移并安装'
             : confirm?.mode === 'crag-update'
               ? '升级并重启'
-              : '重装并重启'
+              : confirm?.mode === 'latest-update'
+                ? '一键更新并重启'
+                : '重装并重启'
         }
         cancelBtnText='取消'
         disabled={!canEdit || busy}

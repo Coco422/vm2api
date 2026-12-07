@@ -39,7 +39,9 @@ describe('key VM selection after reassignment', () => {
       rpm: 30,
       allowed_models: ['claude-sonnet-4-6'],
     })
-    expect(keyLimitsPayload(result.draft, 'edit', { isAdmin: false })).toEqual({ name: 'tenant-client' })
+    expect(keyLimitsPayload(result.draft, 'edit', { isAdmin: false })).toEqual({
+      name: 'tenant-client',
+    })
     expect(selected.allowed_vms).toHaveLength(3)
   })
 

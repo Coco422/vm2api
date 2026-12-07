@@ -26,6 +26,7 @@ import { Route as AuthenticatedDatabaseRouteImport } from './routes/_authenticat
 import { Route as AuthenticatedGlobalStatisticsRouteImport } from './routes/_authenticated/global-statistics'
 import { Route as AuthenticatedImportRouteImport } from './routes/_authenticated/import'
 import { Route as AuthenticatedKeysRouteImport } from './routes/_authenticated/keys'
+import { Route as AuthenticatedLifecyclesRouteImport } from './routes/_authenticated/lifecycles'
 import { Route as AuthenticatedLogsRouteImport } from './routes/_authenticated/logs'
 import { Route as AuthenticatedModelsRouteImport } from './routes/_authenticated/models'
 import { Route as AuthenticatedOverviewRouteImport } from './routes/_authenticated/overview'
@@ -129,6 +130,11 @@ const AuthenticatedKeysRoute = AuthenticatedKeysRouteImport.update({
   path: '/keys',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
+const AuthenticatedLifecyclesRoute = AuthenticatedLifecyclesRouteImport.update({
+  id: '/lifecycles',
+  path: '/lifecycles',
+  getParentRoute: () => AuthenticatedRouteRoute,
+} as any)
 const AuthenticatedLogsRoute = AuthenticatedLogsRouteImport.update({
   id: '/logs',
   path: '/logs',
@@ -230,6 +236,7 @@ export interface FileRoutesByFullPath {
   '/global-statistics': typeof AuthenticatedGlobalStatisticsRoute
   '/import': typeof AuthenticatedImportRoute
   '/keys': typeof AuthenticatedKeysRoute
+  '/lifecycles': typeof AuthenticatedLifecyclesRoute
   '/logs': typeof AuthenticatedLogsRoute
   '/models': typeof AuthenticatedModelsRoute
   '/overview': typeof AuthenticatedOverviewRoute
@@ -263,6 +270,7 @@ export interface FileRoutesByTo {
   '/global-statistics': typeof AuthenticatedGlobalStatisticsRoute
   '/import': typeof AuthenticatedImportRoute
   '/keys': typeof AuthenticatedKeysRoute
+  '/lifecycles': typeof AuthenticatedLifecyclesRoute
   '/logs': typeof AuthenticatedLogsRoute
   '/models': typeof AuthenticatedModelsRoute
   '/overview': typeof AuthenticatedOverviewRoute
@@ -299,6 +307,7 @@ export interface FileRoutesById {
   '/_authenticated/global-statistics': typeof AuthenticatedGlobalStatisticsRoute
   '/_authenticated/import': typeof AuthenticatedImportRoute
   '/_authenticated/keys': typeof AuthenticatedKeysRoute
+  '/_authenticated/lifecycles': typeof AuthenticatedLifecyclesRoute
   '/_authenticated/logs': typeof AuthenticatedLogsRoute
   '/_authenticated/models': typeof AuthenticatedModelsRoute
   '/_authenticated/overview': typeof AuthenticatedOverviewRoute
@@ -336,6 +345,7 @@ export interface FileRouteTypes {
     | '/global-statistics'
     | '/import'
     | '/keys'
+    | '/lifecycles'
     | '/logs'
     | '/models'
     | '/overview'
@@ -369,6 +379,7 @@ export interface FileRouteTypes {
     | '/global-statistics'
     | '/import'
     | '/keys'
+    | '/lifecycles'
     | '/logs'
     | '/models'
     | '/overview'
@@ -404,6 +415,7 @@ export interface FileRouteTypes {
     | '/_authenticated/global-statistics'
     | '/_authenticated/import'
     | '/_authenticated/keys'
+    | '/_authenticated/lifecycles'
     | '/_authenticated/logs'
     | '/_authenticated/models'
     | '/_authenticated/overview'
@@ -553,6 +565,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedKeysRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
+    '/_authenticated/lifecycles': {
+      id: '/_authenticated/lifecycles'
+      path: '/lifecycles'
+      fullPath: '/lifecycles'
+      preLoaderRoute: typeof AuthenticatedLifecyclesRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
     '/_authenticated/logs': {
       id: '/_authenticated/logs'
       path: '/logs'
@@ -679,6 +698,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedGlobalStatisticsRoute: typeof AuthenticatedGlobalStatisticsRoute
   AuthenticatedImportRoute: typeof AuthenticatedImportRoute
   AuthenticatedKeysRoute: typeof AuthenticatedKeysRoute
+  AuthenticatedLifecyclesRoute: typeof AuthenticatedLifecyclesRoute
   AuthenticatedLogsRoute: typeof AuthenticatedLogsRoute
   AuthenticatedModelsRoute: typeof AuthenticatedModelsRoute
   AuthenticatedOverviewRoute: typeof AuthenticatedOverviewRoute
@@ -709,6 +729,7 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedGlobalStatisticsRoute: AuthenticatedGlobalStatisticsRoute,
   AuthenticatedImportRoute: AuthenticatedImportRoute,
   AuthenticatedKeysRoute: AuthenticatedKeysRoute,
+  AuthenticatedLifecyclesRoute: AuthenticatedLifecyclesRoute,
   AuthenticatedLogsRoute: AuthenticatedLogsRoute,
   AuthenticatedModelsRoute: AuthenticatedModelsRoute,
   AuthenticatedOverviewRoute: AuthenticatedOverviewRoute,

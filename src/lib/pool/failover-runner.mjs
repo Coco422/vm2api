@@ -1,4 +1,5 @@
 import crypto from 'node:crypto'
+import { MAX_ACCOUNTS_PER_REQUEST, maxAccountsPerRequest } from '../core/config.mjs'
 import { isLocalCragEmptyReplaceUnsupportedError } from '../protocol/crag-print-prompt.mjs'
 import {
   classifyUpstreamResult,
@@ -25,9 +26,12 @@ import {
 import { extractProviderCorrelation } from '../protocol/log-fields.mjs'
 import { hasRefreshPresence, readWorkerCredentialFile } from '../oauth/oauth-credentials.mjs'
 import { ensureWorkerCredential } from '../transport/go-worker-client.mjs'
-import { kernelFaults } from '../transport/rust-kernel-client.mjs'
+import fs from 'node:fs'
+import { kernelFaults, rustKernelPaths } from '../transport/rust-kernel-client.mjs'
+import { requestKernelReloadWhenIdle } from '../transport/rust-kernel-supervisor.mjs'
 import { attachFailureDecision, AttemptCoordinator } from './unit-decision.mjs'
 import { SOFT_COOLDOWN_REASONS } from './pool-scheduler.mjs'
+import { isAuthCooldownReason } from './schedule-eligibility.mjs'
 import { PoisonRequestGuard } from './poison-request-guard.mjs'
 import { inferRateLimitWindow } from './rate-limit-service.mjs'
 import { PLATFORM_SCOPE } from '../admin/resource-owner.mjs'
@@ -55,6 +59,7 @@ const TIMEOUT_HOLD_MAX_MS = 60 * 60_000
 export const vmTimeoutTracker = {
   counts: new Map(),
   trips: new Map(),
+  holds: new Map(),
   recordTimeout(vmId, threshold = 3) {
     if (!vmId) return false
     const entry = this.counts.get(vmId) || { count: 0, lastAt: 0 }
@@ -63,12 +68,19 @@ export const vmTimeoutTracker = {
     this.counts.set(vmId, entry)
     return entry.count >= threshold
   },
-  /** The circuit opened for this VM: remember when, for the repeat-trip hold. */
+  /**
+   * The circuit opened for this VM: remember when, and fix the repeat-trip hold now. The hold
+   * is decided by the trips inside the window at trip time; an earlier trip aging out of the
+   * window later must not cut a hold that is already running.
+   */
   recordTrip(vmId, now = Date.now()) {
     if (!vmId) return 0
     const recent = (this.trips.get(vmId) || []).filter((at) => now - at < TIMEOUT_TRIP_WINDOW_MS)
     recent.push(now)
     this.trips.set(vmId, recent)
+    if (recent.length >= 2) {
+      this.holds.set(vmId, now + Math.min(TIMEOUT_HOLD_MAX_MS, TIMEOUT_HOLD_BASE_MS * 2 ** (recent.length - 2)))
+    }
     return recent.length
   },
   tripCount(vmId, now = Date.now()) {
@@ -79,21 +91,23 @@ export const vmTimeoutTracker = {
     return recent.length
   },
   faultHoldUntil(vmId, now = Date.now()) {
-    const recent = (this.trips.get(vmId) || []).filter((at) => now - at < TIMEOUT_TRIP_WINDOW_MS)
-    if (recent.length < 2) return 0
-    const holdMs = Math.min(TIMEOUT_HOLD_MAX_MS, TIMEOUT_HOLD_BASE_MS * 2 ** (recent.length - 2))
-    return recent[recent.length - 1] + holdMs
+    const until = this.holds.get(vmId) || 0
+    if (until > now) return until
+    this.holds.delete(vmId)
+    return 0
   },
   recordSuccess(vmId) {
     if (!vmId) return
     this.counts.delete(vmId)
     this.trips.delete(vmId)
+    this.holds.delete(vmId)
   },
   reset(vmId) {
     if (vmId) this.counts.delete(vmId)
     else {
       this.counts.clear()
       this.trips.clear()
+      this.holds.clear()
     }
   },
 }
@@ -133,44 +147,6 @@ function opaque429Setting(value, fallback, min, max) {
   return Math.min(max, Math.max(min, Math.trunc(n)))
 }
 
-const CIRCUIT_DEDUPE_TTL_MS = 10 * 60_000
-const CIRCUIT_DEDUPE_MAX_ENTRIES = 5000
-
-export const sessionCircuitDedupe = {
-  seen: new Map(),
-  key(sessionKey, accountId) {
-    return `${sessionKey}\u0000${accountId}`
-  },
-  shouldCount(sessionKey, accountId, now = Date.now()) {
-    if (!sessionKey || !accountId) return true
-    const key = this.key(sessionKey, accountId)
-    const last = this.seen.get(key)
-    if (last != null && now - last < CIRCUIT_DEDUPE_TTL_MS) return false
-    this.prune(now)
-    this.seen.set(key, now)
-    return true
-  },
-  clear(sessionKey, accountId) {
-    if (!sessionKey || !accountId) return
-    this.seen.delete(this.key(sessionKey, accountId))
-  },
-  prune(now = Date.now()) {
-    if (this.seen.size < CIRCUIT_DEDUPE_MAX_ENTRIES / 2) return
-    for (const [key, at] of this.seen) {
-      if (now - at >= CIRCUIT_DEDUPE_TTL_MS) this.seen.delete(key)
-    }
-    if (this.seen.size >= CIRCUIT_DEDUPE_MAX_ENTRIES) this.seen.clear()
-  },
-  reset() {
-    this.seen.clear()
-  },
-}
-
-function countsTowardCircuit(policy, sessionKey, accountId) {
-  if (policy?.scope !== 'request' || policy?.action !== 'stop') return true
-  return sessionCircuitDedupe.shouldCount(sessionKey, accountId)
-}
-
 const KERNEL_CAPABILITY_400_CODES = new Set([
   'invalid_kernel_request',
   'unsupported_capability',
@@ -186,7 +162,7 @@ function isKernelCapabilityRejection(result) {
 const DEFAULTS = {
   max_account_switches: 3,
   max_total_attempts: 12,
-  max_accounts_per_request: 0,
+  max_accounts_per_request: MAX_ACCOUNTS_PER_REQUEST,
   total_retry_deadline_ms: 120000,
   poison_request_threshold: 2,
   poison_request_window_ms: 30 * 60_000,
@@ -196,6 +172,7 @@ const DEFAULTS = {
   max_same_account_retries: 1,
   same_account_retry_delay_ms: 500,
   same_account_retry_max_hop_ms: 10_000,
+  oauth_refresh_failed_cooldown_ms: 20_000,
   signature_repair: false,
   // A conversation that already had a session pin when the request arrived
   // stays on the node its first attempt ran on: a failed attempt retries that
@@ -208,7 +185,7 @@ const DEFAULTS = {
   home_slot_busy_max_wait_ms: 0,
 }
 
-const SESSION_PIN_WHY = new Set(['session_hit', 'session_hit_after_wait'])
+const SESSION_PIN_WHY = new Set(['session_hit', 'session_hit_after_wait', 'session_stand_in_hit'])
 const SESSION_PIN_NOTES = new Set(['session_spill_busy', 'session_node_unavailable'])
 
 /** The Rust decision found a live session pin for this request (hit or spill). */
@@ -270,6 +247,14 @@ function verifiedSuccess(result) {
   return !!result?.ok && result?.terminalState === 'verified' && isCompleteAssistantMessage(result)
 }
 
+function shouldCancelAttempt(result, signal) {
+  // A downstream close after provider completion must not replace the observed terminal result.
+  return (
+    isClientCancelledResult(result) ||
+    (signal?.aborted && !(result?.ok !== false && isCompleteAssistantMessage(result)))
+  )
+}
+
 function uniqueStickyKeys(stickyKey, stickyKeys) {
   const out = []
   for (const key of [stickyKey, ...(Array.isArray(stickyKeys) ? stickyKeys : [])]) {
@@ -328,14 +313,17 @@ const TERMINAL_SWITCH_ERROR_CODES = new Set([
   'session_queue_timeout',
   'session_node_busy',
   'fable_requires_max',
+  'daily_session_gate_unavailable',
+  'daily_session_gate_hydrating',
   'pool_rate_limited',
 ])
 
 function isTerminalSwitchApiError(err) {
   if (!(err instanceof SchedulerApiError)) return false
-  if (err.status === 422 || err.status === 403 || err.status === 429) return true
   const code = String(err.code || '').trim()
   const reason = String(err.explain?.reason || '').trim()
+  if (code === 'daily_session_limit' || reason === 'daily_session_limit') return false
+  if (err.status === 422 || err.status === 403 || err.status === 429) return true
   return TERMINAL_SWITCH_ERROR_CODES.has(code) || TERMINAL_SWITCH_ERROR_CODES.has(reason)
 }
 
@@ -380,7 +368,7 @@ function schedulerApiErrorResult(err, { extras = {}, lastResult = null, lastPoli
     }
   }
   if (formatted.status === 429) {
-    return {
+    const rateLimited = {
       ok: false,
       status: 429,
       retryAfterSec: retryAfterSec ?? 1,
@@ -391,6 +379,10 @@ function schedulerApiErrorResult(err, { extras = {}, lastResult = null, lastPoli
       ...explainField,
       ...extras,
     }
+    if (err?.code === 'daily_session_limit' && lastResult) {
+      return preferLastResult(lastResult, lastPolicy, rateLimited, extras)
+    }
+    return rateLimited
   }
   const fallback = {
     ok: false,
@@ -403,6 +395,10 @@ function schedulerApiErrorResult(err, { extras = {}, lastResult = null, lastPoli
     ...explainField,
   }
   return preferLastResult(lastResult, lastPolicy, fallback, extras)
+}
+
+function attemptUpstreamStatus(result) {
+  return result?.providerResult?.http_status ?? result?.upstreamStatus ?? result?.status ?? null
 }
 
 function buildRustFailureReport(result, policy, error = null) {
@@ -421,9 +417,14 @@ function buildRustFailureReport(result, policy, error = null) {
       : null
   const rawCode = String(sub503?.subCategory || result?.body?.error?.code || policy?.reason || error?.code || '').trim()
   const rawMsg = String(sub503?.rootCause || result?.body?.error?.message || error?.message || '').trim()
+  const isCommittedTailTimeout =
+    Boolean(result?.committed) &&
+    (/timeout|timed out|deadline/i.test(rawCode) || /timeout|timed out|deadline/i.test(rawMsg))
   const isTimeout =
     policy?.reason === 'worker_timeout' ||
     policy?.reason === 'provider_timeout' ||
+    policy?.reason === 'fable_timeout' ||
+    isCommittedTailTimeout ||
     httpStatus === 504 ||
     httpStatus === 408
   const isTransport = Boolean(result?.transportError) || httpStatus === 0
@@ -722,18 +723,28 @@ function applyCooldown(scheduler, selected, policy, model, { diagnosticPin = fal
   if (diagnosticPin && (policy.reason === 'oauth_no_refresh' || policy.reason === 'oauth_revoked')) {
     return
   }
-  scheduler.markCooldown(selected, {
-    until:
-      policy.action === 'disable' || policy.reason === 'oauth_no_refresh' || policy.reason === 'oauth_revoked'
-        ? Number.MAX_SAFE_INTEGER
-        : policy.cooldownUntil,
-    reason: policy.reason,
-    model: policy.scope === 'model' ? policy.model || model : null,
-    status:
-      policy.action === 'disable' || policy.reason === 'oauth_no_refresh' || policy.reason === 'oauth_revoked'
-        ? 'disabled'
-        : 'cooldown',
-  })
+  // When Rust scheduler runtime is bound, Rust owns transient node/model cooldowns via
+  // switchNode / releaseLease. Skip shadow DB/vm.json dual-writes for non-auth transient
+  // cooldowns, while still persisting credential deaths (`disable`) and auth cooldowns.
+  const skipTransientShadowWrite =
+    scheduler?.schedulerRuntime != null &&
+    policy.action === 'continue-and-cooldown' &&
+    !isCredentialDeath(policy) &&
+    !isAuthCooldownReason(policy.reason)
+  if (!skipTransientShadowWrite) {
+    scheduler.markCooldown(selected, {
+      until:
+        policy.action === 'disable' || policy.reason === 'oauth_no_refresh' || policy.reason === 'oauth_revoked'
+          ? Number.MAX_SAFE_INTEGER
+          : policy.cooldownUntil,
+      reason: policy.reason,
+      model: policy.scope === 'model' ? policy.model || model : null,
+      status:
+        policy.action === 'disable' || policy.reason === 'oauth_no_refresh' || policy.reason === 'oauth_revoked'
+          ? 'disabled'
+          : 'cooldown',
+    })
+  }
   if (policy.scope === 'account' && policy.action !== 'pause' && !SOFT_COOLDOWN_REASONS.has(policy.reason)) {
     scheduler.releaseAccountSessions?.({ accountId: selected?.accountId, vmId: selected?.vmId })
   }
@@ -764,10 +775,10 @@ export class FailoverRunner {
     scheduler,
     schedulerRuntime = null,
     getSchedulerRuntime = null,
-    stickyRouter = null,
     attemptsRepo = null,
     rateLimitService = null,
     requestLog = null,
+    lifecycleTracker = null,
     config = {},
     onProxyFailure = null,
     onCredentialFailure = null,
@@ -778,10 +789,10 @@ export class FailoverRunner {
     this.scheduler = scheduler
     this.schedulerRuntime = schedulerRuntime || null
     this._getSchedulerRuntime = typeof getSchedulerRuntime === 'function' ? getSchedulerRuntime : null
-    this.stickyRouter = stickyRouter
     this.attemptsRepo = attemptsRepo
     this.rateLimitService = rateLimitService
     this.requestLog = requestLog || null
+    this.lifecycleTracker = lifecycleTracker || null
     this.config = { ...DEFAULTS, ...(config || {}) }
     this.onProxyFailure = onProxyFailure
     this.onCredentialFailure = onCredentialFailure
@@ -789,12 +800,17 @@ export class FailoverRunner {
     this.onFableSuccess = onFableSuccess
     this.onSchedulePause = onSchedulePause
     this.searchRepairs = new Map()
+    this.outboundSessionRetireGen = new Map()
     this.poisonGuard = new PoisonRequestGuard()
     this.applyPoisonConfig()
   }
 
   setSchedulerRuntime(rt) {
     this.schedulerRuntime = rt || null
+  }
+
+  setLifecycleTracker(tracker) {
+    this.lifecycleTracker = tracker || null
   }
 
   getSchedulerRuntime(override = null) {
@@ -828,21 +844,17 @@ export class FailoverRunner {
   }
 
   noteUnitHealth(selected, policy, result, { sessionKey = null } = {}) {
-    const circuit = this.scheduler?.unitCircuit
-    if (circuit && selected?.accountId) {
-      if (policy?.circuit) {
-        if (countsTowardCircuit(policy, sessionKey, selected.accountId)) circuit.recordFailure(selected.accountId)
-      } else if (verifiedSuccess(result)) {
-        sessionCircuitDedupe.clear(sessionKey, selected.accountId)
-        circuit.recordSuccess(selected.accountId)
-      } else circuit.releaseProbe?.(selected.accountId)
-    }
-
     const vmId = selected?.vmId
     if (vmId && result?.clusterDeliveryUnconfirmed !== true) {
       if (verifiedSuccess(result)) {
         vmTimeoutTracker.recordSuccess(vmId)
       } else {
+        if (policy?.reason === 'principal_identity_drift' && selected?.exec) {
+          const { socketPath } = rustKernelPaths(selected.exec)
+          if (socketPath && fs.existsSync(socketPath)) {
+            requestKernelReloadWhenIdle(selected.exec, { requireLiveKernel: true })
+          }
+        }
         const isTimeout =
           policy?.reason === 'worker_timeout' ||
           policy?.reason === 'provider_timeout' ||
@@ -865,30 +877,67 @@ export class FailoverRunner {
     }
   }
 
-  retireOutboundSession(selected, bindKeys) {
+  retireOutboundSession(selected, sessionOrKeys) {
     if (!selected?.vmId) return
-    for (const key of bindKeys || []) {
-      const bound = this.stickyRouter?.resolve?.(key)
-      if (bound?.accountId !== selected.accountId) continue
-      this.stickyRouter?.bind?.(
-        key,
-        { accountId: selected.accountId, vmId: selected.vmId },
-        { countHit: false, replaceSession: true, clearSlot: true },
-      )
+    const list = Array.isArray(sessionOrKeys) ? sessionOrKeys : [sessionOrKeys]
+    for (const raw of list) {
+      const sessionKey = String(raw || '').trim()
+      if (!sessionKey) continue
+      const key = `${sessionKey}:${String(selected.vmId)}`
+      const nextGen = (this.outboundSessionRetireGen.get(key) || 0) + 1
+      if (!this.outboundSessionRetireGen.has(key) && this.outboundSessionRetireGen.size >= 4096) {
+        this.outboundSessionRetireGen.delete(this.outboundSessionRetireGen.keys().next().value)
+      }
+      this.outboundSessionRetireGen.set(key, nextGen)
     }
   }
 
-  async recoverCredential(selected, policy) {
+  async recoverCredential(selected, policy, { signal = null, timeoutMs = null } = {}) {
     if (policy?.reason !== 'oauth_refresh_required') return policy
+    if (signal?.aborted) {
+      throw Object.assign(new Error('Request cancelled'), { name: 'AbortError', code: 'request_cancelled' })
+    }
     const exec = selected?.exec
     if (!exec?.homeDir) return permanentOAuthRevoke(policy)
     const before = readWorkerCredentialFile(exec.homeDir)
     const beforeRefresh = String(before?.refresh_token || '')
     let refreshed
+    const hasTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0
+    const controller = hasTimeout ? new AbortController() : null
+    let timer = null
+    const onCallerAbort = controller ? () => controller.abort(signal.reason) : null
+    if (controller) {
+      if (signal) {
+        if (signal.aborted) controller.abort(signal.reason)
+        else signal.addEventListener('abort', onCallerAbort, { once: true })
+      }
+      timer = setTimeout(
+        () => {
+          controller.abort(
+            Object.assign(new Error('OAuth refresh exceeded request deadline'), { code: 'oauth_refresh_timeout' }),
+          )
+        },
+        Math.max(1, Math.trunc(timeoutMs)),
+      )
+      timer.unref?.()
+    }
+    const effectiveSignal = controller ? controller.signal : signal
     try {
-      refreshed = await ensureWorkerCredential(exec, { force: true })
+      refreshed = await ensureWorkerCredential(exec, { force: true, signal: effectiveSignal })
     } catch (error) {
-      refreshed = { ok: false, error: { message: String(error?.message || error) } }
+      if (isAbortErr(error, signal) && signal?.aborted) {
+        throw error
+      }
+      refreshed = {
+        ok: false,
+        error: { code: error?.code || 'oauth_refresh_failed', message: String(error?.message || error) },
+      }
+    } finally {
+      if (timer) clearTimeout(timer)
+      if (signal && onCallerAbort) signal.removeEventListener('abort', onCallerAbort)
+    }
+    if (signal?.aborted) {
+      throw Object.assign(new Error('Request cancelled'), { name: 'AbortError', code: 'request_cancelled' })
     }
     const after = readWorkerCredentialFile(exec.homeDir)
     const afterRefresh = String(after?.refresh_token || '')
@@ -900,12 +949,20 @@ export class FailoverRunner {
     if (refreshed?.ok || (beforeRefresh && afterRefresh && afterRefresh !== beforeRefresh)) {
       return { ...policy, retrySameAccount: true, action: 'continue', cooldownUntil: null }
     }
+    const failedCooldownMs = Math.max(
+      5_000,
+      Math.min(
+        60_000,
+        Number(this.config.oauth_refresh_failed_cooldown_ms ?? DEFAULTS.oauth_refresh_failed_cooldown_ms) || 20_000,
+      ),
+    )
     return {
       ...policy,
+      scope: 'account',
       retrySameAccount: false,
-      action: 'continue',
+      action: 'continue-and-cooldown',
       reason: 'oauth_refresh_failed',
-      cooldownUntil: null,
+      cooldownUntil: Date.now() + failedCooldownMs,
     }
   }
 
@@ -941,6 +998,12 @@ export class FailoverRunner {
         leaseTtlMs: acquired.lease_ttl_ms,
         stoodIn: acquired.stood_in,
         preserveMachineHome: acquired.preserve_machine_home,
+        priorNodeKey: acquired.prior_node_key || null,
+        priorGeneration: Number(acquired.prior_generation) || 0,
+        keepSessionPin: acquired.keep_session_pin === true,
+        parentNodeKey: acquired.parent_node_key || null,
+        resetGeneration: Number(acquired.reset_generation) || 0,
+        stickyGeneration: Number(acquired.sticky_generation) || 0,
         sessionGateWaitMs: acquired.session_gate_wait_ms,
         explain: acquired.explain,
         quotaRequest,
@@ -963,6 +1026,12 @@ export class FailoverRunner {
       promptPolicy: acquired?.prompt_policy || null,
       stoodIn: acquired?.stood_in === true,
       preserveMachineHome: acquired?.preserve_machine_home === true,
+      priorNodeKey: acquired?.prior_node_key || null,
+      priorGeneration: Number(acquired?.prior_generation) || 0,
+      keepSessionPin: acquired?.keep_session_pin === true,
+      parentNodeKey: acquired?.parent_node_key || null,
+      resetGeneration: Number(acquired?.reset_generation) || 0,
+      stickyGeneration: Number(acquired?.sticky_generation) || 0,
       explain: acquired?.explain || null,
       selectionReason: acquired?.explain?.affinity?.why || 'rust-scheduler',
       waitMs: Number(acquired?.session_gate_wait_ms) || 0,
@@ -1017,11 +1086,15 @@ export class FailoverRunner {
     countUsage = true,
     quotaRequest = null,
     allowQueue = true,
+    sessionAffinityFirst = undefined,
     schedulerRuntime = null,
     requestLog = null,
+    lifecycleTracker = null,
     onPhase = null,
+    onSchedulerSession = null,
   } = {}) {
     if (typeof callAttempt !== 'function') throw new Error('FailoverRunner requires callAttempt')
+    const activeLifecycleTracker = lifecycleTracker || this.lifecycleTracker || null
 
     const rt = this.getSchedulerRuntime(schedulerRuntime)
     if (!rt) {
@@ -1034,7 +1107,14 @@ export class FailoverRunner {
 
     const startedAt = Date.now()
     const maxSameUnitRetries = Number(this.config.max_same_account_retries ?? DEFAULTS.max_same_account_retries)
-    const maxUnitSwitches = Number(this.config.max_account_switches ?? DEFAULTS.max_account_switches)
+    const accountCap = maxAccountsPerRequest(this.config)
+    const configuredUnitSwitches = Number(this.config.max_account_switches ?? DEFAULTS.max_account_switches)
+    const maxUnitSwitches = Math.min(
+      Number.isFinite(configuredUnitSwitches) && configuredUnitSwitches >= 0
+        ? Math.floor(configuredUnitSwitches)
+        : DEFAULTS.max_account_switches,
+      Math.max(0, accountCap - 1),
+    )
     const maxTotalAttempts = Number(this.config.max_total_attempts ?? DEFAULTS.max_total_attempts)
     const budget = new AttemptCoordinator({
       maxSameUnitRetries,
@@ -1044,9 +1124,14 @@ export class FailoverRunner {
       startedAt,
     })
     const deadline = budget.deadline
-    const accountCap = Number(this.config.max_accounts_per_request)
-    const bare429Accounts = new Set()
-    const bindKeys = uniqueStickyKeys(stickyKey, stickyKeys)
+    // Distinct accounts attempted by this request (including 0-execution misses
+    // such as slot_busy), so one request never exceeds `max_accounts_per_request`.
+    const attemptedAccounts = new Set()
+    // A seatless side-call may spill onto a node the main conversation never
+    // pinned; a credential death there must not evict the main session's live
+    // binding (#2541). Keep the read-only stickyKey follow for affinity, but
+    // never hand the conversation's keys to failure bookkeeping.
+    const bindKeys = skipSessionSeat ? [] : uniqueStickyKeys(stickyKey, stickyKeys)
     const reqId = String(requestId || '').trim() || `req_${crypto.randomBytes(8).toString('hex')}`
     // Security: NEVER pass client-controlled X-Request-Id (`reqId`) as Rust scheduler's
     // idempotency `request_id`; mint an unpredictable per-run UUIDv4 for Rust scheduling.
@@ -1067,6 +1152,7 @@ export class FailoverRunner {
       inboundIdentity?.sessionId ||
       (stickyKey ? String(stickyKey) : '') ||
       crypto.randomUUID()
+    onSchedulerSession?.(resolvedSessionId)
     const resolvedMachineId = inboundIdentity?.machineId || stickyDeviceId || deviceKey || null
     const isManagedPool = Boolean(poolAccess && poolAccess.legacy === false)
     const resolvedAllowedKeys = Array.isArray(allowedNodeKeys)
@@ -1101,6 +1187,8 @@ export class FailoverRunner {
       noQueue: allowQueue === false,
       isAdminDiagnostic: resolvedAdminDiagnostic,
       pinNodeKey: pinVmId ? formatNodeKey('claude_vm', pinVmId) : null,
+      quotaRequest: quotaRequest || null,
+      ...(sessionAffinityFirst !== undefined ? { sessionAffinityFirst } : {}),
     }
 
     let lastSelected = null
@@ -1200,15 +1288,50 @@ export class FailoverRunner {
       this.scheduler?.bumpInflight?.(sel.accountId, sel.vmId, -1)
     }
 
+    const appliedTransientCooldowns = []
+    const commitLocalFailureSideEffects = ({ selected: sel, policy: pol, result: res }) => {
+      applyCooldown(this.scheduler, sel, pol, model, { diagnosticPin: !!pinVmId })
+      if (
+        !pinVmId &&
+        pol?.cooldownUntil &&
+        pol?.action === 'continue-and-cooldown' &&
+        !pol.pauseSchedule &&
+        !isCredentialDeath(pol)
+      ) {
+        appliedTransientCooldowns.push({
+          candidate: sel,
+          model: pol.scope === 'model' ? pol.model || model : null,
+          reason: pol.reason || null,
+        })
+      }
+      if (pol?.pauseSchedule) this.pauseUnit(sel, pol, res)
+      if (!pinVmId && isCredentialDeath(pol)) {
+        this.forgetCredential(sel, pol, { familyKey, sessionKeys: bindKeys })
+      }
+    }
+    const rollbackTransientCooldowns = () => {
+      for (const entry of appliedTransientCooldowns.splice(0)) {
+        this.scheduler?.rollbackCooldown?.(entry.candidate, {
+          model: entry.model,
+          reason: entry.reason,
+        })
+      }
+    }
+
     markInflight(activeSelected)
 
     const releaseActiveLeaseNow = async (payload) => {
       const lid = activeLeaseId
       const sel = activeSelected
+      const wasCommitted = activeCommitted
+      const pendingCommit = commitPromise
       activeLeaseId = null
       clearInflight(sel)
       if (!lid) return
       try {
+        if (wasCommitted) {
+          await (pendingCommit || rt.commitLease(lid).catch(() => {}))
+        }
         await rt.releaseLease(lid, payload)
       } catch {}
     }
@@ -1271,8 +1394,15 @@ export class FailoverRunner {
         }
       }
 
-      // Pinned VM or freshly refreshed OAuth credential stays on the current lease directly.
-      if (canSameUnit && (pinVmId || policy?.reason === 'oauth_refresh_required')) {
+      // Keep retryable work on this lease when switching is pinned or its budget is spent.
+      const distinctAccountsUsed = Math.max(budget.executions.size, attemptedAccounts.size)
+      if (
+        canSameUnit &&
+        (pinVmId ||
+          policy?.reason === 'oauth_refresh_required' ||
+          distinctAccountsUsed >= accountCap ||
+          budget.unitSwitches >= maxUnitSwitches)
+      ) {
         budget.noteSameUnit(selected.accountId)
         try {
           await sleepWithSignal(this.config.same_account_retry_delay_ms, signal)
@@ -1283,8 +1413,14 @@ export class FailoverRunner {
         return { done: false }
       }
 
-      // Past total/switch caps only untried units stay reachable (via excludedNodeKeys).
-      const canSwitch = !committedNow && !pinVmId && Date.now() < deadline
+      // Stop before acquiring another lease: an untried account cannot bypass the cap.
+      const accountCapReached = distinctAccountsUsed >= accountCap
+      const canSwitch =
+        !committedNow &&
+        !pinVmId &&
+        !accountCapReached &&
+        budget.unitSwitches < maxUnitSwitches &&
+        Date.now() < deadline
       if (!canSwitch) {
         await releaseActiveLeaseNow({
           outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
@@ -1294,7 +1430,13 @@ export class FailoverRunner {
           error_message: failureReport.error_message,
           retry_after_sec: failureReport.retry_after_sec,
         })
-        return { done: true, result: preferLastResult(lastResult, lastPolicy, null, attribution()) }
+        return {
+          done: true,
+          result: preferLastResult(lastResult, lastPolicy, null, {
+            ...attribution(),
+            ...(accountCapReached ? { account_cap: accountCap } : {}),
+          }),
+        }
       }
 
       const currentNodeKey = selected.nodeKey || formatNodeKey('claude_vm', selected.vmId)
@@ -1324,6 +1466,17 @@ export class FailoverRunner {
         }
         if (switchErr instanceof SchedulerUnavailableError || switchErr?.code === 'scheduler_unavailable') {
           return { done: true, result: schedulerUnavailableResult(switchErr, attribution()) }
+        }
+        if (switchErr instanceof SchedulerApiError && (switchErr.code === 'poison_abort' || switchErr.status === 422)) {
+          return {
+            done: true,
+            poisonAbort: true,
+            result: schedulerApiErrorResult(switchErr, {
+              extras: attribution(),
+              lastResult,
+              lastPolicy,
+            }),
+          }
         }
         if (switchErr instanceof SchedulerApiError && canSameUnit && !isTerminalSwitchApiError(switchErr)) {
           // No other free VM is available: fall back to a bounded same-unit retry on this VM.
@@ -1392,9 +1545,11 @@ export class FailoverRunner {
       return { done: false }
     }
 
+    let loggedAttemptNo = 0
     try {
       for (;;) {
         const attemptNo = budget.hops + 1
+        const logAttemptNo = Math.max(attemptNo, loggedAttemptNo + 1)
         const selected = activeSelected
         lastSelected = selected
         if (attemptNo > 1) {
@@ -1423,20 +1578,23 @@ export class FailoverRunner {
             attribution(),
           )
         }
+        const selectedAccountKey = selected.accountId || selected.vmId || selected.nodeKey || ''
         if (
           Number.isSafeInteger(accountCap) &&
           accountCap > 0 &&
-          budget.executions.size >= accountCap &&
-          !budget.executions.has(selected.accountId)
+          ((budget.executions.size >= accountCap && !budget.executions.has(selected.accountId)) ||
+            (selectedAccountKey && attemptedAccounts.size >= accountCap && !attemptedAccounts.has(selectedAccountKey)))
         ) {
           finalReleasePayload = { outcome: 'error' }
           return preferLastResult(lastResult, lastPolicy, null, { ...attribution(), account_cap: accountCap })
         }
+        if (selectedAccountKey) attemptedAccounts.add(selectedAccountKey)
 
         repairPending = false
         let attemptStarted
         let result
         let policy
+        let attemptMeta = null
         let committed = false
         let hopNoted = false
         const noteHop = (value) => {
@@ -1448,13 +1606,15 @@ export class FailoverRunner {
 
         try {
           const started = Date.now()
+          loggedAttemptNo = logAttemptNo
           this.attemptsRepo?.begin?.({
             requestId: reqId,
-            attemptNo,
+            attemptNo: logAttemptNo,
             vmId: selected.vmId,
             accountId: selected.accountId,
             model,
             selectionReason: selected.selectionReason,
+            selectionNotes: selected.explain?.affinity?.notes,
             waitMs: selected.waitMs,
             queueWaitMs: selected.queueWaitMs,
             schedulingMs: selected.schedulingMs,
@@ -1467,11 +1627,11 @@ export class FailoverRunner {
           const knownSearchRepair = hint && hint.expiresAt > Date.now() && hint.fingerprint === fingerprint()
           const attemptBody = knownSearchRepair ? flattenSearchResultHistory(requestBody) : requestBody
 
-          const primaryStickyKey = stickyKey || bindKeys[0] || null
-          const attemptStickyBound =
-            primaryStickyKey && typeof this.stickyRouter?.resolve === 'function'
-              ? this.stickyRouter.resolve(primaryStickyKey)
-              : null
+          const retireScopeKey = String(stickyKey || resolvedSessionId || '').trim()
+          const retireKey = retireScopeKey && selected?.vmId ? `${retireScopeKey}:${String(selected.vmId)}` : ''
+          const retireGen = retireKey ? this.outboundSessionRetireGen.get(retireKey) || 0 : 0
+          const baseEpoch = `${selected?.stoodIn ? 'standin' : 'vm'}:${selected.vmId || attemptNo}`
+          const outboundEpoch = retireGen > 0 ? `${baseEpoch}:r${retireGen}` : baseEpoch
 
           const prepared =
             typeof applyAttempt === 'function'
@@ -1484,7 +1644,14 @@ export class FailoverRunner {
                   ],
                   attemptStartedAt: attemptStarted,
                   freshSlot,
-                  stickyBound: attemptStickyBound,
+                  outboundEpoch,
+                  attemptRetireGen: retireGen,
+                  priorNodeKey: selected?.priorNodeKey || null,
+                  priorGeneration: Number(selected?.priorGeneration) || 0,
+                  keepSessionPin: selected?.keepSessionPin === true,
+                  parentNodeKey: selected?.parentNodeKey || null,
+                  resetGeneration: Number(selected?.resetGeneration) || 0,
+                  stickyGeneration: Number(selected?.stickyGeneration) || 0,
                 })
               : clone(attemptBody)
 
@@ -1499,47 +1666,7 @@ export class FailoverRunner {
             Object.prototype.hasOwnProperty.call(prepared, 'body') &&
             Object.prototype.hasOwnProperty.call(prepared, 'meta')
           const body = wrappedAttempt ? prepared.body : prepared
-          const attemptMeta = wrappedAttempt ? prepared.meta : null
-
-          // Outbound session_id ledger only (Rust kin-scheduler owns inbound routing & SessionGate).
-          // Borrowed hops and slot_busy spills never overwrite the pinned home's outbound session.
-          if (
-            attemptMeta?.sessionId &&
-            bindKeys.length > 0 &&
-            selected?.stickyBorrowed !== true &&
-            typeof this.stickyRouter?.bind === 'function'
-          ) {
-            const outboundSessionId = String(attemptMeta.sessionId)
-            const followCache = this.scheduler?.config?.session_affinity_first === true
-            const replaceSession =
-              freshSlot || Boolean(attemptStickyBound?.vmId && attemptStickyBound.vmId !== selected.vmId)
-            for (const key of bindKeys) {
-              const prev = this.stickyRouter.resolve?.(key) || null
-              if (
-                prev?.accountId &&
-                prev.accountId !== selected.accountId &&
-                !followCache &&
-                budget.spilled.has(prev.accountId)
-              ) {
-                continue
-              }
-              this.stickyRouter.bind(
-                key,
-                {
-                  accountId: selected.accountId,
-                  vmId: selected.vmId,
-                  sessionId: outboundSessionId,
-                  ...(stickyDeviceId ? { deviceId: stickyDeviceId } : {}),
-                },
-                {
-                  countHit: false,
-                  ...(prev ? { ifGeneration: prev.generation || 0 } : {}),
-                  replaceSession,
-                  allowMove: true,
-                },
-              )
-            }
-          }
+          attemptMeta = wrappedAttempt ? prepared.meta : null
 
           result = await callAttempt({
             candidate: selected,
@@ -1575,9 +1702,9 @@ export class FailoverRunner {
           }
           adoptProviderResponseHeaders(result)
 
-          if (signal?.aborted || isClientCancelledResult(result)) {
-            this.attemptsRepo?.complete?.(reqId, attemptNo, {
-              upstreamStatus: result?.status ?? null,
+          if (shouldCancelAttempt(result, signal)) {
+            this.attemptsRepo?.complete?.(reqId, logAttemptNo, {
+              upstreamStatus: attemptUpstreamStatus(result),
               errorScope: 'request',
               action: 'stop',
               downstreamCommitted: !!(result?.committed || committed),
@@ -1629,19 +1756,6 @@ export class FailoverRunner {
                   details: { ...(result?.body?.error?.details || {}), retryable: false },
                 },
               },
-            }
-          }
-
-          if (
-            !pinVmId &&
-            selected.accountId &&
-            policy.reason === 'rate_limited_unknown' &&
-            policy.action === 'continue' &&
-            executionsOf(result) > 0
-          ) {
-            bare429Accounts.add(selected.accountId)
-            if (bare429Accounts.size >= 2) {
-              policy = attachFailureDecision({ scope: 'request', action: 'stop', reason: 'rate_limited_request' })
             }
           }
 
@@ -1746,8 +1860,8 @@ export class FailoverRunner {
               }),
             )
           }
-          this.attemptsRepo?.complete?.(reqId, attemptNo, {
-            upstreamStatus: result?.status ?? null,
+          this.attemptsRepo?.complete?.(reqId, logAttemptNo, {
+            upstreamStatus: attemptUpstreamStatus(result),
             errorScope: policy.scope,
             action: policy.action,
             cooldownUntil: policy.cooldownUntil,
@@ -1858,24 +1972,14 @@ export class FailoverRunner {
             continue
           }
 
-          applyCooldown(this.scheduler, selected, policy, model, { diagnosticPin: !!pinVmId })
-          if (policy.pauseSchedule) this.pauseUnit(selected, policy, result)
-          if (!pinVmId && isCredentialDeath(policy)) {
-            this.forgetCredential(selected, policy, { familyKey, sessionKeys: bindKeys })
-          }
-
-          const failureReport = buildRustFailureReport(result, policy)
-          const kernelCapabilityHop =
-            !shouldContinue(policy) && !kernelMismatchRetried && isKernelCapabilityRejection(result)
-          if (kernelCapabilityHop) {
-            kernelMismatchRetried = true
-            for (const key of bindKeys) this.stickyRouter?.unbind?.(key)
-            if (typeof rt.deleteSticky === 'function') {
-              await rt.deleteSticky({ scope_kind: 'session', session_id: resolvedSessionId }).catch(() => {})
-            }
-          }
-
-          if (!shouldContinue(policy) && !kernelCapabilityHop) {
+          if (
+            attemptMeta?.strictPassthrough === true &&
+            !policy.retrySameAccount &&
+            (policy.action === 'continue' || policy.action === 'continue-and-cooldown')
+          ) {
+            commitLocalFailureSideEffects({ selected, policy, result })
+            policy = attachFailureDecision({ ...policy, decision: undefined, action: 'stop' })
+            const failureReport = buildRustFailureReport(result, policy)
             await releaseActiveLeaseNow({
               outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
               http_status: failureReport.http_status || undefined,
@@ -1887,31 +1991,74 @@ export class FailoverRunner {
             return { ...result, ...attribution(), finalState: result?.terminalState || 'rejected', policy }
           }
 
-          policy = await this.recoverCredential(selected, policy)
+          const kernelCapabilityHop =
+            !shouldContinue(policy) &&
+            attemptMeta?.strictPassthrough !== true &&
+            !kernelMismatchRetried &&
+            isKernelCapabilityRejection(result)
+          if (kernelCapabilityHop) {
+            kernelMismatchRetried = true
+            if (typeof rt.deleteSticky === 'function') {
+              await rt.deleteSticky({ scope_kind: 'session', session_id: resolvedSessionId }).catch(() => {})
+            }
+          }
+
+          if (!shouldContinue(policy) && !kernelCapabilityHop) {
+            commitLocalFailureSideEffects({ selected, policy, result })
+            const failureReport = buildRustFailureReport(result, policy)
+            await releaseActiveLeaseNow({
+              outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
+              http_status: failureReport.http_status || undefined,
+              error_class: failureReport.error_class,
+              error_signature: failureReport.error_signature,
+              error_message: failureReport.error_message,
+              retry_after_sec: failureReport.retry_after_sec,
+            })
+            return { ...result, ...attribution(), finalState: result?.terminalState || 'rejected', policy }
+          }
+
+          policy = await this.recoverCredential(selected, policy, {
+            signal,
+            timeoutMs: Math.max(1, deadline - Date.now()),
+          })
+          const nextFailureReport = buildRustFailureReport(result, policy)
           const hopMs = Date.now() - attemptStarted
           if (isRetryableEmptyHop(policy)) {
             if (!emptyHopReleased(result) || pinVmId) {
+              commitLocalFailureSideEffects({ selected, policy, result })
               await releaseActiveLeaseNow({
                 outcome: 'error',
-                http_status: failureReport.http_status || undefined,
-                error_class: failureReport.error_class,
-                error_signature: failureReport.error_signature,
-                error_message: failureReport.error_message,
+                http_status: nextFailureReport.http_status || undefined,
+                error_class: nextFailureReport.error_class,
+                error_signature: nextFailureReport.error_signature,
+                error_message: nextFailureReport.error_message,
               })
               return incompleteHopResult(result, policy, attribution())
             }
-            this.retireOutboundSession(selected, bindKeys)
+            this.retireOutboundSession(selected, stickyKey || resolvedSessionId)
             freshSlot = true
           }
 
           const nextStep = await advanceOrRetrySame({
             selected,
             policy,
-            failureReport,
+            failureReport: nextFailureReport,
             hopMs,
             committedNow: Boolean(result?.committed || committed),
           })
+          if (nextStep.poisonAbort) {
+            rollbackTransientCooldowns()
+            return nextStep.result
+          }
+          commitLocalFailureSideEffects({ selected, policy, result })
           if (nextStep.done) return nextStep.result
+          try {
+            activeLifecycleTracker?.recordAttemptError?.({
+              slotId: selected?.vmId,
+              provider: 'anthropic',
+              statusCode: nextFailureReport?.http_status || attemptUpstreamStatus(result) || 0,
+            })
+          } catch {}
         } catch (error) {
           if (attemptStarted === undefined) throw error
           const invalidRequest =
@@ -1928,7 +2075,7 @@ export class FailoverRunner {
             ].includes(error.body?.error?.code)
           noteHop(invalidRequest ? { upstreamExecutions: 0 } : null)
           if (error?.code === 'response_sent') {
-            this.attemptsRepo?.complete?.(reqId, attemptNo, {
+            this.attemptsRepo?.complete?.(reqId, logAttemptNo, {
               upstreamStatus: 403,
               errorScope: 'request',
               action: 'stop',
@@ -1949,7 +2096,7 @@ export class FailoverRunner {
             }
           }
           if (invalidRequest) {
-            this.attemptsRepo?.complete?.(reqId, attemptNo, {
+            this.attemptsRepo?.complete?.(reqId, logAttemptNo, {
               upstreamStatus: 0,
               errorScope: 'request',
               action: 'stop',
@@ -1975,7 +2122,7 @@ export class FailoverRunner {
             }
           }
           if (isAbortErr(error, signal)) {
-            this.attemptsRepo?.complete?.(reqId, attemptNo, {
+            this.attemptsRepo?.complete?.(reqId, logAttemptNo, {
               upstreamStatus: 0,
               errorScope: 'request',
               action: 'stop',
@@ -2014,6 +2161,7 @@ export class FailoverRunner {
               repaired,
               oauth401CooldownMs: this.config.oauth_401_cooldown_ms,
               signatureRepair: signatureRepairEnabled(this.config),
+              disableRequestRepair: attemptMeta?.strictPassthrough === true,
             },
             this.scheduler?.accountQuota,
           )
@@ -2022,7 +2170,7 @@ export class FailoverRunner {
           this.noteUnitHealth(selected, policy, result, { sessionKey: stickyKey || resolvedSessionId })
           this.noteSilentTimeout(stickyKey || resolvedSessionId, canonicalBody, selected, policy, result)
           notifyProxyFailure(this.onProxyFailure, selected, policy)
-          this.attemptsRepo?.complete?.(reqId, attemptNo, {
+          this.attemptsRepo?.complete?.(reqId, logAttemptNo, {
             upstreamStatus: 0,
             errorScope: policy.scope,
             action: policy.action,
@@ -2033,22 +2181,39 @@ export class FailoverRunner {
             ...attemptDiagnostics(result, { policy }),
           })
 
-          const failureReport = buildRustFailureReport(result, policy, error)
+          if (
+            attemptMeta?.strictPassthrough === true &&
+            !policy.retrySameAccount &&
+            (policy.action === 'continue' || policy.action === 'continue-and-cooldown')
+          ) {
+            commitLocalFailureSideEffects({ selected, policy, result })
+            policy = attachFailureDecision({ ...policy, decision: undefined, action: 'stop' })
+          }
+
+          const initialFailureReport = buildRustFailureReport(result, policy, error)
           if (committed || !shouldContinue(policy)) {
             await releaseActiveLeaseNow({
-              outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
-              http_status: failureReport.http_status || undefined,
-              error_class: failureReport.error_class,
-              error_signature: failureReport.error_signature,
-              error_message: failureReport.error_message,
+              outcome: initialFailureReport.error_class === 'timeout' ? 'timeout' : 'error',
+              http_status: initialFailureReport.http_status || undefined,
+              error_class: initialFailureReport.error_class,
+              error_signature: initialFailureReport.error_signature,
+              error_message: initialFailureReport.error_message,
             })
             return { ...result, ...attribution(), finalState: result.terminalState, policy }
           }
-          applyCooldown(this.scheduler, selected, policy, model, { diagnosticPin: !!pinVmId })
-          if (!pinVmId && isCredentialDeath(policy)) {
-            this.forgetCredential(selected, policy, { familyKey, sessionKeys: bindKeys })
+          try {
+            policy = await this.recoverCredential(selected, policy, {
+              signal,
+              timeoutMs: Math.max(1, deadline - Date.now()),
+            })
+          } catch (recoverErr) {
+            if (isAbortErr(recoverErr, signal)) {
+              await releaseActiveLeaseNow({ outcome: 'aborted' })
+              return { ...clientCancelledResult({ committed }), via: 'rust-scheduler', ...attribution() }
+            }
+            throw recoverErr
           }
-          policy = await this.recoverCredential(selected, policy)
+          const failureReport = buildRustFailureReport(result, policy, error)
           const hopMs = Date.now() - attemptStarted
           const nextStep = await advanceOrRetrySame({
             selected,
@@ -2057,7 +2222,19 @@ export class FailoverRunner {
             hopMs,
             committedNow: Boolean(committed),
           })
+          if (nextStep.poisonAbort) {
+            rollbackTransientCooldowns()
+            return nextStep.result
+          }
+          commitLocalFailureSideEffects({ selected, policy, result })
           if (nextStep.done) return nextStep.result
+          try {
+            activeLifecycleTracker?.recordAttemptError?.({
+              slotId: selected?.vmId,
+              provider: 'anthropic',
+              statusCode: failureReport?.http_status || result?.status || 0,
+            })
+          } catch {}
         }
       }
     } finally {

@@ -12,6 +12,8 @@ import {
   vmLockBusy,
   readFileCached,
   invalidateReadCache,
+  setVmWriteHook,
+  getVmWriteHookFailureCount,
   VM_READ_CACHE_MAX_ENTRIES,
 } from '../../src/lib/vm/vm-file.mjs'
 import { getVm, listVms } from '../../src/lib/vm/vm-registry.mjs'
@@ -277,4 +279,123 @@ test('disabled cache still distinguishes missing, corrupt, and I/O', () => {
     env: { ...process.env, KIN_VM_READ_CACHE_MS: '0' },
   })
   assert.equal(result.status, 0, `${result.stderr}\n${result.stdout}`)
+})
+
+test('readFileCached detects same-size external rewrite even when mtime is restored (A7)', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vf-a7-'))
+  t.after(() => {
+    invalidateReadCache()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  const file = path.join(dir, 'cred.json')
+  fs.writeFileSync(file, '{"tok":"aaaa1111"}')
+  const st1 = fs.statSync(file)
+  assert.equal(readFileCached(file), '{"tok":"aaaa1111"}')
+
+  // External rewrite with identical byte length and explicitly restored mtime/atime.
+  fs.writeFileSync(file, '{"tok":"bbbb2222"}')
+  fs.utimesSync(file, st1.atime, st1.mtime)
+  assert.equal(readFileCached(file), '{"tok":"bbbb2222"}')
+})
+
+test('write hooks receive parsed object directly and throttle hook error warnings (A5/A11)', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vf-hook-'))
+  t.after(() => {
+    setVmWriteHook(null)
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  const seen = []
+  setVmWriteHook((filePath, payload) => {
+    seen.push({ filePath, payload })
+  })
+  const file = path.join(dir, 'vm-01.json')
+  const doc1 = { id: 'vm-01', name: 'first' }
+  atomicWriteJson(file, doc1, { mode: 0o600 })
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0].filePath, file)
+  assert.equal(seen[0].payload, doc1)
+
+  const doc2 = { id: 'vm-01', name: 'second' }
+  assert.equal(writeJsonIfChanged(file, doc2, { mode: 0o600 }), true)
+  assert.equal(seen.length, 2)
+  assert.equal(seen[1].payload, doc2)
+
+  // Hook errors increment counter and emit throttled console.warn instead of silently swallowing.
+  const warns = []
+  t.mock.method(console, 'warn', (msg) => warns.push(String(msg)))
+  const beforeCount = getVmWriteHookFailureCount()
+  setVmWriteHook(() => {
+    throw new Error('hook boom')
+  })
+  atomicWriteJson(file, { id: 'vm-01', name: 'third' }, { mode: 0o600 })
+  atomicWriteJson(file, { id: 'vm-01', name: 'fourth' }, { mode: 0o600 })
+  assert.equal(getVmWriteHookFailureCount(), beforeCount + 2)
+  assert.equal(warns.length, 1, 'repeated hook errors on the same path within throttle window emit 1 warn')
+  assert.match(warns[0], /hook boom/)
+})
+
+test('listVms uses parsed read cache and returns mutable nested summary copies', (t) => {
+  const root = makeProject()
+  t.after(() => {
+    invalidateReadCache()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  invalidateReadCache()
+  const file = writeVm(root, 'vm-cache-01', {
+    status: 'running',
+    machine: { memory: '2g', cpus: 2 },
+    runtime: { type: 'docker', ip: '127.0.0.1', pid: 101 },
+    stats: { requests: 7 },
+    fingerprint: { region: 'us' },
+    seed_policy: { mode: 'auto' },
+    unschedulable: { reason: 'manual' },
+    schedule_hold: { reason: 'maintenance' },
+    claude_reset_credits: { count: 1 },
+  })
+
+  const first = listVms(root)
+  assert.equal(first.length, 1)
+
+  const origReadFileSync = fs.readFileSync
+  let reads = 0
+  fs.readFileSync = function (...args) {
+    reads += 1
+    return origReadFileSync.apply(this, args)
+  }
+  let second
+  try {
+    second = listVms(root)
+  } finally {
+    fs.readFileSync = origReadFileSync
+  }
+  assert.equal(reads, 0, 'unchanged vms/*.json must hit parsed cache without fs.readFileSync')
+  assert.equal(second.length, 1)
+
+  // Mutating nested fields on the returned summary must never throw TypeError or poison cached records.
+  second[0].machine.memory = '8g'
+  second[0].runtime.pid = 999
+  second[0].stats.requests = 999
+  second[0].fingerprint.region = 'eu'
+  second[0].seed_policy.mode = 'manual'
+  second[0].unschedulable.reason = 'mutated'
+  second[0].schedule_hold.reason = 'mutated'
+  second[0].claude_reset_credits.count = 99
+
+  const third = listVms(root)
+  assert.equal(third[0].machine.memory, '2g')
+  assert.equal(third[0].runtime.pid, 101)
+  assert.equal(third[0].stats.requests, 7)
+  assert.equal(third[0].fingerprint.region, 'us')
+  assert.equal(third[0].seed_policy.mode, 'auto')
+  assert.equal(third[0].unschedulable.reason, 'manual')
+  assert.equal(third[0].schedule_hold.reason, 'maintenance')
+  assert.equal(third[0].claude_reset_credits.count, 1)
+
+  // External rewrite and deletion remain immediately visible.
+  atomicWriteJson(file, { id: 'vm-cache-01', name: 'updated', status: 'stopped', machine: { memory: '4g' } })
+  const updated = listVms(root)
+  assert.equal(updated[0].name, 'updated')
+  assert.equal(updated[0].machine.memory, '4g')
+  fs.rmSync(file)
+  assert.deepEqual(listVms(root), [])
 })

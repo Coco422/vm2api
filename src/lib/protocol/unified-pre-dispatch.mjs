@@ -1,4 +1,5 @@
 /**
+ * @deprecated (legacy; planned removal after v1.5.150)
  * Unified pre-dispatch JEV intercept gate (SSOT).
  *
  * Every public inference, generation, search, and Responses WebSocket frame
@@ -13,17 +14,174 @@
 import { keyAllowsVm, vmGroupType } from '../admin/key-scope.mjs'
 import { findAccount } from '../admin/panel-api.mjs'
 import { vmMatchesOwnerScope } from '../admin/resource-owner.mjs'
-import { CLIENT_POOL_BUSY_MESSAGE, makePolicyOverloadError } from '../core/errors.mjs'
-import { refusalAuditIdentity, refusalGuardPolicy, riskPrincipal } from '../core/refusal-guard.mjs'
+import { getCacheRuntime } from '../cache/index.mjs'
+import { makePolicyBlockError, POLICY_BLOCK_MESSAGE } from '../core/errors.mjs'
+import {
+  REFUSAL_DEVICE_BLOCK_SETTING,
+  REFUSAL_GUARD_SETTING,
+  REFUSAL_SESSION_BLOCK_SETTING,
+  REFUSAL_SIMILARITY_SETTING,
+  REFUSAL_SIMILARITY_VALUE_SETTING,
+  RISK_AUDIT_SETTING,
+  refusalAuditIdentity,
+  refusalGuardPolicy,
+  resolveAuditSessionIdentity,
+  riskPrincipal,
+} from '../core/refusal-guard.mjs'
+import { DB_INSTANCE_ID, getDb, getPgPool, isDbOpen } from '../db/database.mjs'
 import { RefusalDeviceBlocksRepo } from '../db/repos/refusal-device-blocks-repo.mjs'
 import { RefusalGuardsRepo } from '../db/repos/refusal-guards-repo.mjs'
 import { RefusalSessionBlocksRepo } from '../db/repos/refusal-session-blocks-repo.mjs'
 import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 import { listVms } from '../vm/vm-registry.mjs'
 import { normalizeJevProfile, runProtocolIntercept } from './intercept-gate.mjs'
-import { readJevConfig, scopeAccountFromVm } from './jev-intercept.mjs'
+import { JEV_SETTING, readJevConfig, scopeAccountFromGeminiEnv, scopeAccountFromVm } from './jev-intercept.mjs'
 
 const TRUSTED_DECISION_TAG = Symbol('vm2api.trusted_pre_dispatch')
+const SETTING_MISSING = Symbol('vm2api.setting_missing')
+
+const REFUSAL_POLICY_SETTING_KEYS = Object.freeze([
+  REFUSAL_GUARD_SETTING,
+  REFUSAL_SIMILARITY_SETTING,
+  REFUSAL_SIMILARITY_VALUE_SETTING,
+  REFUSAL_DEVICE_BLOCK_SETTING,
+  REFUSAL_SESSION_BLOCK_SETTING,
+  RISK_AUDIT_SETTING,
+])
+
+const cachedSettingsRepos = new WeakMap()
+const cachedRefusalGuardsRepos = new WeakMap()
+const cachedRefusalDeviceRepos = new WeakMap()
+const cachedRefusalSessionRepos = new WeakMap()
+
+function resolveTargetDb(db = null) {
+  if (db) return db
+  return isDbOpen() ? getDb() : null
+}
+
+function getCachedRepo(cacheMap, Factory, db = null) {
+  try {
+    const targetDb = resolveTargetDb(db)
+    if (!targetDb) return null
+    let repo = cacheMap.get(targetDb)
+    if (!repo) {
+      repo = new Factory(targetDb)
+      cacheMap.set(targetDb, repo)
+    }
+    return repo
+  } catch {
+    return null
+  }
+}
+
+export function getCachedSettingsRepo(db = null) {
+  return getCachedRepo(cachedSettingsRepos, SettingsRepo, db)
+}
+
+export function getCachedRefusalGuardsRepo(db = null) {
+  return getCachedRepo(cachedRefusalGuardsRepos, RefusalGuardsRepo, db)
+}
+
+export function getCachedRefusalDeviceBlocksRepo(db = null) {
+  return getCachedRepo(cachedRefusalDeviceRepos, RefusalDeviceBlocksRepo, db)
+}
+
+export function getCachedRefusalSessionBlocksRepo(db = null) {
+  return getCachedRepo(cachedRefusalSessionRepos, RefusalSessionBlocksRepo, db)
+}
+
+function resolveEntityCache(cache = null) {
+  if (cache) {
+    if (cache.entity && typeof cache.entity.getSetting === 'function') {
+      return { entity: cache.entity, enabled: cache.client?.enabled !== false }
+    }
+    if (typeof cache.getSetting === 'function') {
+      return { entity: cache, enabled: cache.cache?.enabled !== false }
+    }
+    return null
+  }
+  try {
+    const rt = getCacheRuntime()
+    if (!rt?.entity) return null
+    return { entity: rt.entity, enabled: rt.client?.enabled !== false }
+  } catch {
+    return null
+  }
+}
+
+function settingCacheKey(db, key) {
+  return db?.engine === 'postgres' ? String(key) : `${db?.[DB_INSTANCE_ID] || 'sqlite'}:${key}`
+}
+
+function isCachedSettingFound(wrapped) {
+  if (!wrapped || typeof wrapped !== 'object') return false
+  if (wrapped.__missing || wrapped.found === false) return false
+  return wrapped.found === true || Object.hasOwn(wrapped, 'value')
+}
+
+async function loadSettingWrappedAsync(targetDb, repo, key) {
+  const pool = targetDb?.pgPool || (targetDb?.engine === 'postgres' ? getPgPool() : null)
+  if (pool && typeof pool.query === 'function') {
+    try {
+      const res = await pool.query('SELECT value FROM settings WHERE key = $1', [key])
+      const row = res?.rows?.[0]
+      if (!row) return { found: false, value: null }
+      try {
+        return { found: true, value: JSON.parse(row.value) }
+      } catch {
+        return { found: false, value: null }
+      }
+    } catch {
+      // Fall back to sync SettingsRepo if async pool query fails
+    }
+  }
+  const val = repo.get(key, SETTING_MISSING)
+  return val === SETTING_MISSING ? { found: false, value: null } : { found: true, value: val }
+}
+
+/**
+ * Sync EntityCache-backed setting reader (L1 + fire-and-forget L2 write).
+ * Seamlessly falls back to `SettingsRepo.get` when cache is unavailable/disabled.
+ */
+export function readCachedSettingSync(key, fallback = null, { settings = null, db = null, cache = null } = {}) {
+  if (settings) return settings.get(key, fallback)
+  const targetDb = resolveTargetDb(db)
+  if (!targetDb) return fallback
+  const repo = getCachedSettingsRepo(targetDb)
+  if (!repo) return fallback
+  const ec = resolveEntityCache(cache)
+  if (!ec || !ec.enabled || typeof ec.entity.getSettingSync !== 'function') {
+    return repo.get(key, fallback)
+  }
+  const wrapped = ec.entity.getSettingSync(settingCacheKey(targetDb, key), () => {
+    const val = repo.get(key, SETTING_MISSING)
+    return val === SETTING_MISSING ? { found: false, value: null } : { found: true, value: val }
+  })
+  if (!isCachedSettingFound(wrapped)) return fallback
+  return wrapped.value
+}
+
+/**
+ * Async EntityCache-backed setting reader (L1 + Redis L2 + singleflight + async pgPool).
+ * Seamlessly falls back to `SettingsRepo.get` when cache is unavailable/disabled.
+ */
+export async function readCachedSettingAsync(key, fallback = null, { settings = null, db = null, cache = null } = {}) {
+  if (settings) return settings.get(key, fallback)
+  const targetDb = resolveTargetDb(db)
+  if (!targetDb) return fallback
+  const repo = getCachedSettingsRepo(targetDb)
+  if (!repo) return fallback
+  const ec = resolveEntityCache(cache)
+  if (!ec || !ec.enabled || typeof ec.entity.getSetting !== 'function') {
+    const wrapped = await loadSettingWrappedAsync(targetDb, repo, key)
+    return !isCachedSettingFound(wrapped) ? fallback : wrapped.value
+  }
+  const wrapped = await ec.entity.getSetting(settingCacheKey(targetDb, key), () =>
+    loadSettingWrappedAsync(targetDb, repo, key),
+  )
+  if (!isCachedSettingFound(wrapped)) return fallback
+  return wrapped.value
+}
 
 export function isTrustedGateDecision(decision) {
   return Boolean(decision && typeof decision === 'object' && decision[TRUSTED_DECISION_TAG] === true)
@@ -43,16 +201,13 @@ export function clientBlockErrorOf(decision) {
       status: Number(decision?.error?.status) || Number(decision?.status) || 400,
       type: err.type || 'api_error',
       code: err.code || 'api_error',
-      message: err.message || CLIENT_POOL_BUSY_MESSAGE,
+      message: err.message || POLICY_BLOCK_MESSAGE,
       details: hasDetails ? err.details : undefined,
       requestId: err.request_id || undefined,
       body: decision.error.body,
     }
   }
-  const fallback = makePolicyOverloadError({
-    requestId: decision?.audit_id || undefined,
-    retryAfterSec: decision?.retry_after_sec,
-  })
+  const fallback = makePolicyBlockError({ requestId: decision?.audit_id || undefined })
   return {
     status: fallback.status,
     type: fallback.body.error.type,
@@ -64,19 +219,43 @@ export function clientBlockErrorOf(decision) {
   }
 }
 
-export function readRuntimeJevConfig(settings = null) {
+export function readRuntimeJevConfig(settings = null, opts = {}) {
   try {
-    const repo = settings || new SettingsRepo()
-    return readJevConfig((key, fallback) => repo.get(key, fallback))
+    return readJevConfig((key, fallback) => readCachedSettingSync(key, fallback, { settings, ...opts }))
   } catch {
     return readJevConfig()
   }
 }
 
-export function readRuntimeRefusalPolicy(settings = null) {
+export async function readRuntimeJevConfigAsync(settings = null, opts = {}) {
+  if (settings) return readRuntimeJevConfig(settings, opts)
   try {
-    const repo = settings || new SettingsRepo()
-    return refusalGuardPolicy((key, fallback) => repo.get(key, fallback))
+    const val = await readCachedSettingAsync(JEV_SETTING, SETTING_MISSING, opts)
+    return readJevConfig((_key, fallback) => (val === SETTING_MISSING ? fallback : val))
+  } catch {
+    return readJevConfig()
+  }
+}
+
+export function readRuntimeRefusalPolicy(settings = null, opts = {}) {
+  try {
+    return refusalGuardPolicy((key, fallback) => readCachedSettingSync(key, fallback, { settings, ...opts }))
+  } catch {
+    return refusalGuardPolicy()
+  }
+}
+
+export async function readRuntimeRefusalPolicyAsync(settings = null, opts = {}) {
+  if (settings) return readRuntimeRefusalPolicy(settings, opts)
+  try {
+    const entries = await Promise.all(
+      REFUSAL_POLICY_SETTING_KEYS.map(async (key) => [key, await readCachedSettingAsync(key, SETTING_MISSING, opts)]),
+    )
+    const values = new Map(entries)
+    return refusalGuardPolicy((key, fallback) => {
+      const val = values.get(key)
+      return val === undefined || val === SETTING_MISSING ? fallback : val
+    })
   } catch {
     return refusalGuardPolicy()
   }
@@ -87,20 +266,30 @@ export function resolveRiskRepos({
   refusalGuards = null,
   refusalDevices = null,
   refusalSessions = null,
+  db = null,
+  cache = null,
 } = {}) {
-  const safe = (provided, Factory) => {
-    if (provided) return provided
-    try {
-      return new Factory()
-    } catch {
-      return null
-    }
-  }
   return {
-    policy: readRuntimeRefusalPolicy(settings),
-    repo: safe(refusalGuards, RefusalGuardsRepo),
-    devices: safe(refusalDevices, RefusalDeviceBlocksRepo),
-    sessions: safe(refusalSessions, RefusalSessionBlocksRepo),
+    policy: readRuntimeRefusalPolicy(settings, { db, cache }),
+    repo: refusalGuards || getCachedRefusalGuardsRepo(db),
+    devices: refusalDevices || getCachedRefusalDeviceBlocksRepo(db),
+    sessions: refusalSessions || getCachedRefusalSessionBlocksRepo(db),
+  }
+}
+
+export async function resolveRiskReposAsync({
+  settings = null,
+  refusalGuards = null,
+  refusalDevices = null,
+  refusalSessions = null,
+  db = null,
+  cache = null,
+} = {}) {
+  return {
+    policy: await readRuntimeRefusalPolicyAsync(settings, { db, cache }),
+    repo: refusalGuards || getCachedRefusalGuardsRepo(db),
+    devices: refusalDevices || getCachedRefusalDeviceBlocksRepo(db),
+    sessions: refusalSessions || getCachedRefusalSessionBlocksRepo(db),
   }
 }
 
@@ -142,6 +331,24 @@ export function projectCandidateAccounts({
     }
     const unified = accountQuota ? findAccount(accountQuota, vm)?.unified : null
     const account = scopeAccountFromVm(vm, unified)
+    if (account) accounts.push(account)
+  }
+  return accounts
+}
+
+export function projectGeminiCandidateAccounts(geminiEnvs = [], { allowedEnvIds = null, ownerScope = null } = {}) {
+  const allowed =
+    allowedEnvIds instanceof Set ? allowedEnvIds : Array.isArray(allowedEnvIds) ? new Set(allowedEnvIds) : null
+  const accounts = []
+  for (const env of Array.isArray(geminiEnvs) ? geminiEnvs : []) {
+    if (!env || typeof env !== 'object') continue
+    if (env.schedulable === false || env.enabled === false) continue
+    if (env.auth_state && env.auth_state !== 'authorized') continue
+    const envId = String(env.id || env.env_id || '').trim()
+    if (!envId) continue
+    if (allowed && !allowed.has(envId)) continue
+    if (ownerScope && !vmMatchesOwnerScope(env, ownerScope)) continue
+    const account = scopeAccountFromGeminiEnv(env)
     if (account) accounts.push(account)
   }
   return accounts
@@ -255,7 +462,7 @@ export async function runUnifiedPreDispatch({
     .trim()
     .toLowerCase()
   const effectiveProfile = normalizeJevProfile(poolJevProfile)
-  const resolvedIdentity =
+  const baseIdentity =
     identity ||
     refusalAuditIdentity({
       inbound,
@@ -263,15 +470,30 @@ export async function runUnifiedPreDispatch({
       headers,
       principal: req ? riskPrincipal(req) : '',
     })
-  const resolvedJev = mandatoryOnly ? null : jev !== undefined ? jev : readRuntimeJevConfig(settings)
-  const resolvedPolicy = policy || readRuntimeRefusalPolicy(settings)
+  const resolvedIdentity =
+    effectiveChannel === 'gemini' && !baseIdentity?.sessionId
+      ? resolveAuditSessionIdentity({
+          inbound,
+          body,
+          headers,
+          identity: baseIdentity,
+          principal: baseIdentity?.principal || (req ? riskPrincipal(req) : ''),
+          channel: 'gemini',
+          apiKeyId: req?.apiKeyRecord?.id || '',
+          model: body?.model || inbound?.model || '',
+        })
+      : baseIdentity
+  const [resolvedJev, resolvedPolicy] = await Promise.all([
+    mandatoryOnly ? null : jev !== undefined ? jev : readRuntimeJevConfigAsync(settings),
+    policy || readRuntimeRefusalPolicyAsync(settings),
+  ])
 
   // Public non-Claude generation/search/Gemini endpoints must never be skipped
   // by `openai_platform_enabled=false`.
   const forceGate =
     enforceHardAndJev !== undefined
       ? enforceHardAndJev === true
-      : effectiveChannel === 'gemini' || effectiveChannel === 'search' || effectiveChannel === 'images'
+      : effectiveChannel === 'search' || effectiveChannel === 'images'
   const effectiveSkipDistill =
     skipDistill !== undefined ? skipDistill === true : effectiveChannel === 'search' || effectiveChannel === 'images'
 
@@ -302,6 +524,7 @@ export async function runUnifiedPreDispatch({
     mandatoryOnly,
     skipMandatory,
     backend,
+    channel: effectiveChannel,
     ...(openaiPlatform !== undefined ? { openaiPlatform } : {}),
     ...(fetchImpl !== undefined ? { fetchImpl } : {}),
     ...(now !== undefined ? { now } : {}),

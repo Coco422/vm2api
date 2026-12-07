@@ -4,7 +4,12 @@ import type { ScheduleState, Vm } from '@/types/panel-vm'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { expiresAtToMs } from '@/lib/fable-status'
-import { isRestrictedSchedule, restrictionUntilOf } from '@/lib/vm-status'
+import {
+  availabilityStateOf,
+  isRestrictedSchedule,
+  restrictionBadgeText,
+  restrictionUntilOf,
+} from '@/lib/vm-status'
 import { Switch } from '@/components/ui/switch'
 import {
   Tooltip,
@@ -28,9 +33,9 @@ function formatRestrictionUntil(until: number | null | undefined): string {
 }
 
 export function vmSchedulableProps(vm: Vm) {
-  const scheduleState: ScheduleState | undefined = isRestrictedSchedule(vm)
-    ? 'restricted'
-    : vm.schedule_state
+  const restricted = isRestrictedSchedule(vm)
+  const available = availabilityStateOf(vm) === 'available'
+  const scheduleState: ScheduleState | undefined = vm.schedule_state
   const off =
     vm.schedule_off === true ||
     scheduleState === 'off' ||
@@ -44,15 +49,16 @@ export function vmSchedulableProps(vm: Vm) {
     vmId: vm.id,
     isGemini: Boolean(vm.gemini),
     disabled: vm.gemini?.auth_state === 'disabled',
-    // 受限（含维护 / 代理暂停）仍是「开」：开关只表达操作员意图和不可调度。
-    schedulable:
-      scheduleState === 'restricted'
-        ? true
-        : scheduleState
-          ? scheduleState === 'on'
-          : vm.schedulable !== false,
+    // 二态口径：available（含受限）开关为开；unavailable 中 off/unschedulable 为关。
+    schedulable: available
+      ? true
+      : scheduleState
+        ? scheduleState === 'on'
+        : vm.schedulable !== false,
     scheduleState,
     tenantState,
+    restricted,
+    restrictionLabel: restrictionBadgeText(vm),
     restrictionUntil: restrictionUntilOf(vm),
     restrictionReason: vm.restriction_reason,
     unschedulableText: vm.unschedulable_text || vm.unschedulable_reason || null,
@@ -66,6 +72,8 @@ export function SchedulableSwitch({
   schedulable,
   scheduleState,
   tenantState,
+  restricted: restrictedProp,
+  restrictionLabel,
   restrictionUntil,
   unschedulableText,
   className,
@@ -76,6 +84,8 @@ export function SchedulableSwitch({
   schedulable: boolean
   scheduleState?: ScheduleState
   tenantState: TenantScheduleState
+  restricted?: boolean
+  restrictionLabel?: string | null
   restrictionUntil?: number | null
   restrictionReason?: string | null
   unschedulableText?: string | null
@@ -87,7 +97,7 @@ export function SchedulableSwitch({
     perms.admin ||
     perms.dashboard ||
     (perms.tenantSchedule && !isGemini && tenantState !== 'operator-off')
-  const restricted = scheduleState === 'restricted'
+  const restricted = restrictedProp ?? scheduleState === 'restricted'
   const [optimistic, setOptimistic] = useState<boolean | null>(null)
   const checked =
     optimistic ??
@@ -141,8 +151,8 @@ export function SchedulableSwitch({
       ? `不可调度：${unschedulableText || '错误'}。处理后点击重新开启调度`
       : restricted && checked
         ? untilText
-          ? `调度开，当前受限至 ${untilText}`
-          : '调度开，当前受限'
+          ? `可用（受限${restrictionLabel ? `：${restrictionLabel}` : ''}，至 ${untilText}）`
+          : `可用（受限${restrictionLabel ? `：${restrictionLabel}` : ''}）`
         : checked
           ? '点击关闭调度'
           : '点击开启调度'

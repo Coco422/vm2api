@@ -10,12 +10,12 @@ use axum::{Json, Router};
 use futures_util::stream::Stream;
 use scheduler_core::SchedulerEngine;
 use scheduler_proto::{
-    AcquireRequest, AcquireResponse, BootstrapRequest, BootstrapResponse, CommitRequest,
-    CommitResponse, ConfigSyncRequest, ConfigSyncResponse, DrainRequest, DrainResponse,
-    ExplainResponse, HealthResponse, HeartbeatRequest, HeartbeatResponse, ReleaseRequest,
-    ReleaseResponse, ScheduleError, SchedulerEvent, StickyDeleteResponse, StickyListResponse,
-    StickyQuery, SwitchRequest, TelemetryBatchRequest, TelemetryBatchResponse, UnrestRequest,
-    UnrestResponse,
+    AcquireRequest, AcquireResponse, BootstrapRequest, BootstrapResponse, CacheInvalidateRequest,
+    CacheInvalidateResponse, CommitRequest, CommitResponse, ConfigSyncRequest, ConfigSyncResponse,
+    DrainRequest, DrainResponse, ExplainResponse, HealthResponse, HeartbeatRequest,
+    HeartbeatResponse, LiveSnapshotResponse, ReleaseRequest, ReleaseResponse, ScheduleError,
+    SchedulerEvent, StickyDeleteResponse, StickyListResponse, StickyQuery, SwitchRequest,
+    TelemetryBatchRequest, TelemetryBatchResponse, UnrestRequest, UnrestResponse,
 };
 use serde::Deserialize;
 use std::convert::Infallible;
@@ -25,9 +25,14 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::broadcast;
 
+pub trait CacheInvalidationSink: Send + Sync + 'static {
+    fn invalidate_prefixes(&self, prefixes: &[String], reason: Option<&str>) -> usize;
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub engine: Arc<SchedulerEngine>,
+    pub cache_sink: Option<Arc<dyn CacheInvalidationSink>>,
 }
 
 pub struct ApiError(pub ScheduleError);
@@ -62,10 +67,19 @@ impl IntoResponse for ApiError {
 const INTERNAL_BODY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 
 pub fn build_router(engine: Arc<SchedulerEngine>, internal_token: Arc<String>) -> Router {
-    let state = AppState { engine };
+    build_router_with_cache_sink(engine, internal_token, None)
+}
+
+pub fn build_router_with_cache_sink(
+    engine: Arc<SchedulerEngine>,
+    internal_token: Arc<String>,
+    cache_sink: Option<Arc<dyn CacheInvalidationSink>>,
+) -> Router {
+    let state = AppState { engine, cache_sink };
 
     Router::new()
         .route("/internal/v1/health", get(handle_health))
+        .route("/internal/v1/live", get(handle_live))
         .route("/internal/v1/bootstrap", post(handle_bootstrap))
         .route("/internal/v1/config/sync", post(handle_config_sync))
         .route("/internal/v1/nodes/telemetry", post(handle_telemetry))
@@ -81,6 +95,10 @@ pub fn build_router(engine: Arc<SchedulerEngine>, internal_token: Arc<String>) -
             get(handle_get_sticky).delete(handle_delete_sticky),
         )
         .route("/internal/v1/admin/unrest", post(handle_unrest))
+        .route(
+            "/internal/v1/cache/invalidate",
+            post(handle_cache_invalidate),
+        )
         .route("/internal/v1/events", get(handle_events))
         .layer(middleware::from_fn_with_state(
             internal_token,
@@ -92,6 +110,10 @@ pub fn build_router(engine: Arc<SchedulerEngine>, internal_token: Arc<String>) -
 
 async fn handle_health(State(state): State<AppState>) -> Json<HealthResponse> {
     Json(state.engine.health())
+}
+
+async fn handle_live(State(state): State<AppState>) -> Json<LiveSnapshotResponse> {
+    Json(state.engine.live_snapshot())
 }
 
 async fn handle_bootstrap(
@@ -207,6 +229,9 @@ async fn handle_delete_sticky(
         if body_q.node_key.is_some() {
             query.node_key = body_q.node_key;
         }
+        if body_q.record_reset.is_some() {
+            query.record_reset = body_q.record_reset;
+        }
     }
     Ok(Json(state.engine.delete_sticky(&query)))
 }
@@ -216,6 +241,21 @@ async fn handle_unrest(
     Json(req): Json<UnrestRequest>,
 ) -> Json<UnrestResponse> {
     Json(state.engine.unrest(req))
+}
+
+async fn handle_cache_invalidate(
+    State(state): State<AppState>,
+    Json(req): Json<CacheInvalidateRequest>,
+) -> Json<CacheInvalidateResponse> {
+    let invalidated = state
+        .cache_sink
+        .as_ref()
+        .map(|sink| sink.invalidate_prefixes(&req.prefixes, req.reason.as_deref()))
+        .unwrap_or(0);
+    Json(CacheInvalidateResponse {
+        ok: true,
+        invalidated,
+    })
 }
 
 #[derive(Deserialize, Default)]

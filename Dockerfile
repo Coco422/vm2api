@@ -25,15 +25,17 @@ RUN cd api-kernel && go build -buildvcs=false -trimpath -o /out/kin-api-kernel .
 FROM --platform=linux/amd64 ${RUST_IMAGE} AS scheduler
 WORKDIR /src/scheduler
 COPY scheduler/ ./
-RUN RUSTUP_TOOLCHAIN="${RUST_VERSION}" cargo build --release --locked --bin kin-scheduler \
+COPY src/config/claude-code-spec.json /src/src/config/claude-code-spec.json
+RUN RUSTUP_TOOLCHAIN="${RUST_VERSION}" cargo build --release --locked --bin kin-scheduler --bin kin-gateway \
   && mkdir -p /out \
-  && cp target/release/kin-scheduler /out/kin-scheduler
+  && cp target/release/kin-scheduler /out/kin-scheduler \
+  && cp target/release/kin-gateway /out/kin-gateway
 
 FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS payload
 WORKDIR /src
 COPY deploy/payload.json deploy/payload.json
 COPY scripts/fetch-payload.mjs scripts/fetch-payload.mjs
-RUN node scripts/fetch-payload.mjs --dest /payload
+RUN node scripts/fetch-payload.mjs --dest /payload --skip-os
 
 FROM node:22-bookworm-slim
 RUN apt-get update \
@@ -53,6 +55,7 @@ COPY --from=web /src/web/dist ./web/dist
 COPY --from=payload /payload/bin/ /opt/vm2api/image-bin/
 COPY --from=helpers /out/ /opt/vm2api/image-bin/
 COPY --from=scheduler /out/kin-scheduler /opt/vm2api/image-bin/kin-scheduler
+COPY --from=scheduler /out/kin-gateway /opt/vm2api/image-bin/kin-gateway
 COPY share/wrap-cli /opt/vm2api/image-wrap-cli
 COPY --from=payload /payload/share/wrap-cli/ /opt/vm2api/image-wrap-cli/
 COPY --from=payload /payload/share/crag/ /opt/vm2api/image-crag/
@@ -74,7 +77,8 @@ ENV NODE_ENV=production \
     KIN_COMPUTER_BIN=/opt/vm2api/bin/kin-computer \
     KIN_API_KERNEL_BIN=/opt/vm2api/bin/kin-api-kernel \
     KIN_REDACT_BIN=/opt/vm2api/bin/kin-redact \
-    KIN_SCHEDULER_BIN=/opt/vm2api/bin/kin-scheduler
+    KIN_SCHEDULER_BIN=/opt/vm2api/bin/kin-scheduler \
+    KIN_GATEWAY_BIN=/opt/vm2api/bin/kin-gateway
 EXPOSE 8787
 ENTRYPOINT ["/usr/local/bin/vm2api-entrypoint"]
 CMD ["run"]

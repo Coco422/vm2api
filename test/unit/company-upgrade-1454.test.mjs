@@ -1,91 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { openTestDatabase, createPgTestSchema, dropPgTestSchema } from '../lib/pg-test-db.mjs'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { createFrozenSqliteDatabase } from '../../scripts/seed-mock-sqlite.mjs'
+import { migrateSqliteToPostgres } from '../../scripts/migrate-sqlite-to-pg.mjs'
+import { createPgSyncDb } from '../../src/lib/db/pg/pg-sync-db.mjs'
+import { resolvePgConfig } from '../../src/lib/db/pg/config.mjs'
 import { tenantTestKey } from '../../src/company/tenant-test.mjs'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
 
-test('1.4.038 schema upgrades without rewriting users, keys, VM identity or historical billing', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'company-1454-upgrade-'))
-  const migrations = path.join(dir, 'migrations')
-  fs.mkdirSync(migrations)
-  const source = path.resolve(import.meta.dirname, '../../src/lib/db/migrations')
-  for (const file of fs.readdirSync(source)) {
-    if (Number(file.split('_')[0]) <= 47) fs.copyFileSync(path.join(source, file), path.join(migrations, file))
-  }
-  const dbPath = path.join(dir, 'kin.db')
-  let db = createDatabase({ dbPath, migrationsDir: migrations })
-  try {
-    db.exec(`
-      INSERT INTO users(id,email,username,password_hash,role,concurrency) VALUES('tenant','fixture@example.test','fixture','opaque-password','user',24);
-      INSERT INTO api_keys(id,name,key,status,user_id,quota_used,max_concurrency,key_secret) VALUES('key-fixture','client','opaque-key-hash','active','tenant',12.345678,24,'opaque-encrypted-key');
-      INSERT INTO vms(id,name,vm_json) VALUES('vm-fixture','fixture','{"id":"vm-fixture","owner_user_id":"tenant","identity":"opaque-identity","proxy":"opaque-proxy"}');
-      INSERT INTO usage_logs(id,request_id,created_at,user_id,vm_owner_user_id,total_cost,actual_cost,input_tokens,output_tokens) VALUES('bill','request','2026-11-01T00:00:00Z','tenant','tenant',0.123456789,0.246913578,1234,567);
-    `)
-    const tables = ['users', 'api_keys', 'vms', 'usage_logs']
-    const before = Object.fromEntries(
-      tables.map((table) => [
-        table,
-        db
-          .prepare(`SELECT * FROM ${table}`)
-          .all()
-          .map((row) => ({ ...row })),
-      ]),
-    )
-    db.close()
-    db = createDatabase({ dbPath })
-    for (const table of tables) {
-      const after = db
-        .prepare(`SELECT * FROM ${table}`)
-        .all()
-        .map((row) => {
-          const value = { ...row }
-          if (table === 'api_keys') {
-            assert.equal(value.allowed_models, '[]')
-            delete value.allowed_models
-            assert.equal(value.api_endpoint_id, null)
-            delete value.api_endpoint_id
-            for (const [column, expected] of Object.entries({
-              permission_tier: 'platform',
-              owner_id: null,
-              allowed_endpoints: '[]',
-              allowed_gemini_envs: '[]',
-              default_pool_id: null,
-              pool_binding_mode: 'legacy_scope',
-            })) {
-              assert.equal(value[column], expected, column)
-              delete value[column]
-            }
-          }
-          if (table === 'usage_logs') {
-            for (const added of [
-              'usage_account_id',
-              'upstream_status',
-              'upstream_400_message',
-              'upstream_type',
-              'error_details',
-              'advisor_usage',
-              'advisor_cost',
-            ]) {
-              assert.equal(value[added], null)
-              delete value[added]
-            }
-          }
-          return value
-        })
-      assert.deepEqual(after, before[table], table)
-    }
-    assert.equal(db.prepare('PRAGMA quick_check').get().quick_check, 'ok')
-  } finally {
-    db.close()
-    fs.rmSync(dir, { recursive: true, force: true })
-  }
-})
-
-test('tenant tests select only an owned, usable key covering the VM, without minting credentials', () => {
-  const db = createDatabase({ dbPath: ':memory:' })
+test('tenant tests select only an owned, usable key covering the VM, without minting credentials', async () => {
+  const { db, close } = await openTestDatabase({ prefix: 'company_tenant_test' })
   try {
     const store = new ApiKeyStore({ db, hashSecret: 'synthetic-upgrade-test' })
     store.users.insert({
@@ -123,6 +50,48 @@ test('tenant tests select only an owned, usable key covering the VM, without min
     assert.equal(read(), null)
     assert.equal(store.list().length, count)
   } finally {
-    db.close()
+    await close()
+  }
+})
+
+test('offline SQLite import preserves opaque tenant records and historical billing on PG', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'company-import-'))
+  const file = path.join(dir, 'synthetic.db')
+  const sqlite = createFrozenSqliteDatabase(file)
+  const { schema, schemaUrl } = await createPgTestSchema({ prefix: 'company_import' })
+  let db
+  t.after(async () => {
+    await db?.close()
+    await dropPgTestSchema(schema)
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  sqlite.exec(`
+    INSERT INTO users(id,email,username,password_hash,role,concurrency) VALUES('tenant','fixture@example.test','fixture','opaque-password','user',24);
+    INSERT INTO api_keys(id,name,key,status,user_id,quota_used,max_concurrency,key_secret) VALUES('key-fixture','client','opaque-key-hash','active','tenant',12.345678,24,'opaque-encrypted-key');
+    INSERT INTO vms(id,name,vm_json) VALUES('vm-fixture','fixture','{"id":"vm-fixture","owner_user_id":"tenant","identity":"opaque-identity","proxy":"opaque-proxy"}');
+    INSERT INTO usage_logs(id,request_id,created_at,user_id,vm_owner_user_id,total_cost,actual_cost,input_tokens,output_tokens) VALUES('bill','request','2026-11-01T00:00:00Z','tenant','tenant',0.123456789,0.246913578,1234,567);
+  `)
+  const tables = ['users', 'api_keys', 'vms', 'usage_logs']
+  const before = Object.fromEntries(
+    tables.map((table) => [
+      table,
+      sqlite
+        .prepare(`SELECT * FROM ${table}`)
+        .all()
+        .map((row) => ({ ...row })),
+    ]),
+  )
+  sqlite.close()
+  const result = await migrateSqliteToPostgres({ sqlitePath: file, pgUrl: schemaUrl, verify: true })
+  assert.equal(result.verification.ok, true)
+  db = await createPgSyncDb(resolvePgConfig({ connectionString: schemaUrl }))
+  for (const table of tables) {
+    const columns = Object.keys(before[table][0])
+    const after = db.prepare(`SELECT ${columns.map((column) => '"' + column + '"').join(',')} FROM ${table}`).all()
+    assert.deepEqual(
+      after.map((row) => ({ ...row })),
+      before[table],
+      table,
+    )
   }
 })

@@ -6,8 +6,10 @@ import os from 'node:os'
 import path from 'node:path'
 import {
   callGoWorker,
+  extractCragCallerHeaders,
   finalizeWorkerPayload,
   prepareWorkerPayload,
+  purifyCragCallerHeaders,
   streamGoWorker,
   workerEnvelope,
   workerHealth,
@@ -24,6 +26,7 @@ import { callRustKernel, rustKernelHealth } from '../../src/lib/transport/rust-k
 import { callCodexKernel, streamCodexKernel } from '../../src/lib/transport/codex-kernel-client.mjs'
 import { forwardApi, readApiJson } from '../../src/lib/transport/api-kernel-client.mjs'
 import { normalizeRedaction } from '../../src/lib/redaction/policy.mjs'
+import { createRedactionClient } from '../../src/lib/redaction/client.mjs'
 import { publishRedactionForTests } from '../../src/lib/redaction/runtime.mjs'
 import { FailoverRunner } from '../../src/lib/pool/failover-runner.mjs'
 import { createFailoverMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
@@ -209,6 +212,31 @@ test('native queue delegates ordinary headers to CC but keeps compatibility head
   ]) {
     assert.ok(finalizeWorkerPayload({ ...args, ...overrides }).headers['anthropic-beta'])
   }
+})
+
+test('a sampling-only repair keeps native header ownership; a thinking repair hands headers back', () => {
+  // The cli-hop retry passes `repaired: thinkingRepaired` (as the CRAG print branch does): a retry that
+  // only dropped sampling, or fixed cache_control / search, is not a thinking repair, so the native
+  // CRAG queue keeps owning the headers while the body still loses its sampling fields.
+  const body = {
+    model: 'claude-sonnet-4-6',
+    thinking: { type: 'adaptive' },
+    temperature: 0.7,
+    top_p: 0.9,
+    messages: [{ role: 'user', content: 'hi' }],
+  }
+  const workerStatus = {
+    runtime_variant: 'crag-v2',
+    capabilities: ['generation_controls_v3', 'linux_tui_native_queue', 'message_threads_beta'],
+  }
+  const args = { body, exec: { workerStatus }, cliHop: true, cragPrint: true, dropSampling: true }
+  const samplingOnly = finalizeWorkerPayload({ ...args, repaired: false })
+  assert.equal(samplingOnly.headers, undefined)
+  assert.equal(Object.hasOwn(samplingOnly.body, 'temperature'), false)
+  assert.equal(Object.hasOwn(samplingOnly.body, 'top_p'), false)
+  const thinkingRepair = finalizeWorkerPayload({ ...args, repaired: true })
+  assert.ok(thinkingRepair.headers['anthropic-beta'])
+  assert.equal(Object.hasOwn(thinkingRepair.body, 'temperature'), false)
 })
 
 test('worker canonicalizes passthrough bodies before either kernel', () => {
@@ -2112,6 +2140,97 @@ unixTest('redaction 413 stops failover before any worker dispatch for call and s
   assert.equal(requests, 0)
 })
 
+unixTest('redaction 409 from the real helper client is terminal and actionable on every client (#2673)', async (t) => {
+  let requests = 0
+  const fx = await fixture((req, res) => {
+    requests++
+    req.resume()
+    res.writeHead(500).end('{}')
+  })
+  // 生产形状：helper 对 409 回的是 http.Error 的纯文本，不是 JSON 信封，由真实的 createRedactionClient 解析。
+  let helperText = 'redaction_signed_history_requires_reset'
+  const helperDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-redact-409-'))
+  const sock = path.join(helperDir, 'helper.sock')
+  const helper = http.createServer((req, res) => {
+    req.resume()
+    res.writeHead(409, { 'content-type': 'text/plain; charset=utf-8' }).end(`${helperText}\n`)
+  })
+  await new Promise((resolve) => helper.listen(sock, resolve))
+  t.after(async () => {
+    publishRedactionForTests(null)
+    helper.closeAllConnections?.()
+    await new Promise((resolve) => helper.close(resolve))
+    fs.rmSync(helperDir, { recursive: true, force: true })
+    await fx.close()
+  })
+  fx.exec.vm.runtime.codex_kernel_socket = fx.exec.vm.runtime.worker_socket
+  const policy = normalizeRedaction({ enabled: true, secrets: true, personal: false })
+  publishRedactionForTests({
+    enabled: true,
+    ready: true,
+    policy,
+    client: createRedactionClient({ socketPath: sock, capability: 'cap' }),
+  })
+  const run = async (call) => {
+    const body =
+      call === callCodexKernel || call === streamCodexKernel
+        ? { input: 'fixture' }
+        : { model: 'claude-sonnet-5', messages: [{ role: 'user', content: 'fixture' }] }
+    let selections = 0
+    const scheduler = {
+      async selectAndReserve() {
+        selections++
+        assert.equal(selections, 1, 'a local redaction conflict must not select another account')
+        return { ok: true, accountId: 'fixture', vmId: 'vm-fixture', release() {} }
+      },
+      markCooldown() {
+        assert.fail('a local redaction conflict must not cool down an account')
+      },
+    }
+    const runner = new FailoverRunner({
+      scheduler,
+      schedulerRuntime: createFailoverMockSchedulerRuntime({ scheduler }),
+    })
+    const result = await runner.run({
+      requestId: `redaction-409-${call.name}`,
+      model: 'fixture-model',
+      canonicalBody: body,
+      callAttempt: () =>
+        call({
+          exec: fx.exec,
+          envelope: { body },
+          routing: { redaction: policy, failover: { max_request_mib: 64 } },
+          redactionPrincipal: 'fixture-principal',
+        }),
+    })
+    return { result, selections }
+  }
+
+  for (const call of [callGoWorker, streamGoWorker, callCodexKernel, streamCodexKernel]) {
+    const { result, selections } = await run(call)
+    assert.equal(result.status, 409, call.name)
+    assert.equal(result.body.error.code, 'redaction_signed_history_requires_reset', call.name)
+    assert.equal(result.body.error.details.retryable, false, call.name)
+    assert.match(result.body.error.message, /signed thinking/i, call.name)
+    assert.match(result.body.error.message, /new conversation/i, call.name)
+    assert.notEqual(result.body.error.message, result.body.error.code, call.name)
+    assert.equal(result.transportError, false, call.name)
+    assert.equal(result.attemptCount, 0, call.name)
+    assert.equal(selections, 1, call.name)
+    // 非 strict 透传时对外信封仍带着终态标记（errors.mjs 据此给 x-should-retry: false）。
+    assert.equal(mapUpstreamError(result.status, result.body).body.error.details.retryable, false, call.name)
+  }
+
+  // 同样是 409 的 continuation 不符：终态标记照给，文案保持 helper 原样（只有签名历史有专门提示）。
+  helperText = 'redaction_context_mismatch'
+  const { result: mismatch } = await run(callGoWorker)
+  assert.equal(mismatch.status, 409)
+  assert.equal(mismatch.body.error.code, 'redaction_context_mismatch')
+  assert.equal(mismatch.body.error.details.retryable, false)
+  assert.equal(mismatch.body.error.message, 'redaction_context_mismatch')
+  assert.equal(requests, 0)
+})
+
 unixTest('invalid Messages are rejected before either kernel accepts a turn', async (t) => {
   let requests = 0
   const fx = await fixture((req, res) => {
@@ -2648,4 +2767,353 @@ test('V4: CRAG V4 happy-path and repaired retries never forward spoofed caller h
     'x-client-request-id': 'creq-ok',
     'x-claude-code-session-id': '11111111-1111-4111-8111-111111111111',
   })
+
+  // Slot-switched hop purifies x-claude-code-session-id, parent-session-id, prompt-id, and client-request-id
+  const purifiedOfficial = await workerEnvelope({
+    body: {
+      model: 'claude-sonnet-5-5',
+      max_tokens: 256,
+      messages: [{ role: 'user', content: 'continue after failover' }],
+    },
+    reqHeaders: {
+      'user-agent': 'claude-cli/2.1.321 (external, cli-bg)',
+      'x-app': 'cli-bg',
+      'x-client-request-id': 'creq-old-slot1',
+      'x-claude-code-prompt-id': 'prompt-old-slot1',
+      'x-claude-code-session-id': '11111111-1111-4111-8111-111111111111',
+      'x-claude-code-parent-session-id': '22222222-2222-4222-8222-222222222222',
+    },
+    exec,
+    routing: {},
+    stream: true,
+    cliHop: true,
+    cragPrint: true,
+    officialTraffic: true,
+    officialPassthrough: true,
+    outboundSessionId: '99999999-9999-4999-8999-999999999999',
+    slotSwitched: true,
+    sessionPurified: true,
+  })
+  assert.equal(purifiedOfficial.envelope.headers['x-claude-code-session-id'], '99999999-9999-4999-8999-999999999999')
+  assert.notEqual(
+    purifiedOfficial.envelope.headers['x-claude-code-parent-session-id'],
+    '22222222-2222-4222-8222-222222222222',
+  )
+  assert.notEqual(purifiedOfficial.envelope.headers['x-claude-code-prompt-id'], 'prompt-old-slot1')
+  assert.notEqual(purifiedOfficial.envelope.headers['x-client-request-id'], 'creq-old-slot1')
+})
+
+test('slot machine_profile isolates x-claude-code-session-id, respects strictPassthrough boundary, avoids M3 double-derive, and gates /internal/v1/slot/reset', async () => {
+  const { deriveSlotMachineProfile, ensureVmSlotMachineProfile } = await import(
+    '../../src/lib/identity/slot-machine-profile.mjs'
+  )
+  const { deriveAccountSlotSessionId } = await import('../../src/lib/identity/tool-id-mapping.mjs')
+  const { resetSlotSessionState } = await import('../../src/lib/protocol/issued-tool-replay.mjs')
+  const { notifyRustKernelSlotReset } = await import('../../src/lib/transport/rust-kernel-client.mjs')
+
+  const vmA = {
+    id: 'vm-slot-a',
+    dataplane: 'crag',
+    crag_kernel_version: 'v2',
+    claude: { account_uuid: 'acct-a', email: 'a@example.com' },
+  }
+  const vmB = {
+    id: 'vm-slot-b',
+    dataplane: 'crag',
+    crag_kernel_version: 'v2',
+    claude: { account_uuid: 'acct-b', email: 'b@example.com' },
+  }
+  ensureVmSlotMachineProfile(vmA, { accountUuid: 'acct-a', email: 'a@example.com' })
+  ensureVmSlotMachineProfile(vmB, { accountUuid: 'acct-b', email: 'b@example.com' })
+
+  const callerSession = '11111111-1111-4111-8111-111111111111'
+  const parentSession = '22222222-2222-4222-8222-222222222222'
+  const reqHeaders = {
+    'user-agent': 'claude-cli/2.1.321 (external, cli)',
+    'x-app': 'cli',
+    'x-client-request-id': 'creq-keep-under-strict',
+    'x-claude-code-prompt-id': 'prompt-keep-under-strict',
+    'x-claude-code-session-id': callerSession,
+    'x-claude-code-parent-session-id': parentSession,
+  }
+  const baseBody = {
+    model: 'claude-sonnet-5-5',
+    max_tokens: 256,
+    messages: [{ role: 'user', content: 'hello' }],
+  }
+  const makeExec = (vm) => ({
+    vmId: vm.id,
+    homeDir: `/tmp/${vm.id}-nonexistent`,
+    vm,
+    workerStatus: {
+      runtime_variant: 'crag-v2',
+      capabilities: ['generation_controls_v3', 'headless_claude_bridge_v1', 'slot_machine_profile_v1'],
+    },
+  })
+
+  const envA1 = await workerEnvelope({
+    body: baseBody,
+    reqHeaders,
+    exec: makeExec(vmA),
+    routing: {},
+    stream: true,
+    cliHop: true,
+    cragPrint: true,
+    officialTraffic: true,
+    officialPassthrough: false,
+  })
+  const envB1 = await workerEnvelope({
+    body: baseBody,
+    reqHeaders,
+    exec: makeExec(vmB),
+    routing: {},
+    stream: true,
+    cliHop: true,
+    cragPrint: true,
+    officialTraffic: true,
+    officialPassthrough: false,
+  })
+  const sidA1 = envA1.envelope.headers['x-claude-code-session-id']
+  const pidA1 = envA1.envelope.headers['x-claude-code-parent-session-id']
+  const sidB1 = envB1.envelope.headers['x-claude-code-session-id']
+  assert.notEqual(sidA1, callerSession)
+  assert.notEqual(pidA1, parentSession)
+  assert.notEqual(sidA1, sidB1)
+
+  // strictPassthrough: true MUST bypass session derivation and purifyCragCallerHeaders completely
+  const strictEnv = await workerEnvelope({
+    body: baseBody,
+    reqHeaders,
+    exec: makeExec(vmA),
+    routing: {},
+    stream: true,
+    cliHop: true,
+    cragPrint: true,
+    strictPassthrough: true,
+    officialTraffic: true,
+    officialPassthrough: true,
+    slotSwitched: true,
+    sessionPurified: true,
+    outboundSessionId: '99999999-9999-4999-8999-999999999999',
+  })
+  assert.equal(strictEnv.envelope.headers['x-claude-code-session-id'], callerSession)
+  assert.equal(strictEnv.envelope.headers['x-claude-code-parent-session-id'], parentSession)
+  assert.equal(strictEnv.envelope.headers['x-claude-code-prompt-id'], 'prompt-keep-under-strict')
+  assert.equal(strictEnv.envelope.headers['x-client-request-id'], 'creq-keep-under-strict')
+
+  // resetSlotSessionState rotates derived session ID
+  resetSlotSessionState({ sessionId: callerSession })
+  const envA2 = await workerEnvelope({
+    body: baseBody,
+    reqHeaders,
+    exec: makeExec(vmA),
+    routing: {},
+    stream: true,
+    cliHop: true,
+    cragPrint: true,
+    officialTraffic: true,
+    officialPassthrough: false,
+  })
+  assert.notEqual(envA2.envelope.headers['x-claude-code-session-id'], sidA1)
+
+  // purifyCragCallerHeaders preserves sibling parent correlation across distinct outboundSessionId
+  const p1 = purifyCragCallerHeaders(
+    { 'x-claude-code-session-id': callerSession, 'x-claude-code-parent-session-id': parentSession },
+    {
+      outboundSessionId: 'aaaa1111-1111-4111-8111-111111111111',
+      slotSwitched: true,
+      accountId: 'acct-b',
+      vmId: 'vm-b',
+    },
+  )
+  const p2 = purifyCragCallerHeaders(
+    { 'x-claude-code-session-id': callerSession, 'x-claude-code-parent-session-id': parentSession },
+    {
+      outboundSessionId: 'bbbb2222-2222-4222-8222-222222222222',
+      slotSwitched: true,
+      accountId: 'acct-b',
+      vmId: 'vm-b',
+    },
+  )
+  assert.equal(p1['x-claude-code-parent-session-id'], p2['x-claude-code-parent-session-id'])
+
+  // M3: CLI hop derives x-claude-code-session-id ONCE so header === body metadata.user_id.session_id
+  const profile = deriveSlotMachineProfile({
+    accountUuid: 'acct-m3-single-derive-1',
+    email: 'm3@example.com',
+    osFamily: 'darwin',
+    pepper: 'test-pepper-m3',
+  })
+  const vmM3 = {
+    id: 'vm-m3-cli-hop',
+    dataplane: 'wrap',
+    claude: { account_uuid: 'acct-m3-single-derive-1' },
+    machine_profile: profile,
+  }
+  const expectedD1 = deriveAccountSlotSessionId({
+    sessionIdSeed: profile.session_id_seed,
+    clientSessionId: callerSession,
+    vmId: vmM3.id,
+    slotEpoch: 0,
+  })
+  const preparedM3 = prepareWorkerPayload({
+    body: {
+      model: 'claude-sonnet-4-6',
+      max_tokens: 128,
+      metadata: {
+        user_id: JSON.stringify({
+          device_id: profile.device_id,
+          account_uuid: 'acct-m3-single-derive-1',
+          session_id: expectedD1,
+        }),
+      },
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+    reqHeaders: {
+      'user-agent': 'claude-cli/2.1.321 (external, cli)',
+      'x-app': 'cli',
+      'x-claude-code-session-id': callerSession,
+    },
+    exec: { vmId: vmM3.id, homeDir: '/tmp/vm-m3-nonexistent', vm: vmM3 },
+    identity: {
+      deviceId: profile.device_id,
+      machineId: profile.machine_id,
+      callerSessionId: expectedD1,
+      fingerprint: { locale: 'en_US.UTF-8' },
+    },
+    routing: {},
+    cliHop: true,
+    cragPrint: false,
+    officialTraffic: true,
+    slotEpoch: 0,
+  })
+  assert.equal(preparedM3.headers['x-claude-code-session-id'], expectedD1)
+  assert.equal(JSON.parse(preparedM3.gated.metadata.user_id).session_id, expectedD1)
+
+  // Capability gate on notifyRustKernelSlotReset (Unix socket only)
+  if (process.platform !== 'win32') {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-slot-reset-cap-'))
+    try {
+      const sock = path.join(tmp, 'kernel.sock')
+      const tok = path.join(tmp, 'internal.token')
+      fs.writeFileSync(tok, 'reset-tok\n')
+      let advertiseCap = false
+      const resetBodies = []
+      const srv = http.createServer(async (req, res) => {
+        if (req.url === '/internal/health') {
+          res.setHeader('content-type', 'application/json')
+          res.end(
+            JSON.stringify({
+              ok: true,
+              engine: 'rust',
+              ready_slots: 1,
+              capabilities: advertiseCap ? ['slot_machine_profile_v1'] : ['headless_claude_bridge_v1'],
+            }),
+          )
+          return
+        }
+        if (req.url === '/internal/v1/slot/reset') {
+          const chunks = []
+          for await (const c of req) chunks.push(c)
+          resetBodies.push(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+          res.setHeader('content-type', 'application/json')
+          res.end(JSON.stringify({ ok: true }))
+          return
+        }
+        res.statusCode = 404
+        res.end()
+      })
+      await new Promise((resolve) => srv.listen(sock, resolve))
+      try {
+        const resetExec = {
+          vmId: 'vm-reset-1',
+          vm: { id: 'vm-reset-1', runtime: { kernel_socket: sock, worker_token_file: tok, worker_run_dir: tmp } },
+        }
+        const skipped = await notifyRustKernelSlotReset(resetExec, { sessionId: 'sess-1', wipeDisk: false })
+        assert.equal(skipped.skipped, true)
+        assert.equal(skipped.reason, 'capability_missing')
+        advertiseCap = true
+        const sent = await notifyRustKernelSlotReset(resetExec, { sessionId: 'sess-1', wipeDisk: false })
+        assert.equal(sent.ok, true)
+        assert.deepEqual(resetBodies, [{ session_id: 'sess-1', wipe_disk: false }])
+      } finally {
+        await new Promise((resolve) => srv.close(resolve))
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  }
+})
+
+test('2.1.337 x-claude-1p-* headers forward on verified official CRAG hops, strip on third-party hops, and reject control-char keys', async () => {
+  const callerReqHeaders = {
+    authorization: 'Bearer secret',
+    'user-agent': 'claude-cli/2.1.337 (external, cli)',
+    'x-app': 'cli',
+    'x-client-request-id': 'creq-1p-test',
+    'x-claude-code-session-id': 'sess-1p-test',
+    'x-claude-code-request-class': 'subagent',
+    'x-claude-1p-request-class': 'main',
+    'x-claude-1p-evil-key\r\n': 'injected',
+    'x-claude-1p-evil-val': 'ok\r\ninjected',
+  }
+  const exec = {
+    vmId: 'vm-1p-headers',
+    homeDir: '/tmp/vm-1p-headers-nonexistent',
+    vm: { id: 'vm-1p-headers', dataplane: 'crag', crag_kernel_version: 'v2', claude: {} },
+    workerStatus: {
+      runtime_variant: 'crag-v2',
+      capabilities: ['generation_controls_v3', 'headless_claude_bridge_v1'],
+    },
+  }
+  const baseBody = {
+    model: 'claude-sonnet-5-5',
+    max_tokens: 256,
+    messages: [{ role: 'user', content: 'hello' }],
+  }
+
+  for (const strictPassthrough of [false, true]) {
+    const { envelope } = await workerEnvelope({
+      body: baseBody,
+      reqHeaders: callerReqHeaders,
+      exec,
+      routing: {},
+      stream: true,
+      cliHop: true,
+      cragPrint: true,
+      strictPassthrough,
+      officialTraffic: true,
+    })
+    assert.equal(envelope.headers['x-claude-1p-request-class'], 'main')
+    assert.equal(envelope.headers['x-claude-code-request-class'], 'subagent')
+    assert.equal('x-claude-1p-evil-key\r\n' in envelope.headers, false)
+    assert.equal('x-claude-1p-evil-val' in envelope.headers, false)
+    assert.equal('authorization' in envelope.headers, false)
+  }
+
+  // Non-official hops strip spoofed x-claude-1p-* on both nativeOwnsHeaders (cragPrint=true) and stripClientNonCcHeaders (cragPrint=false) paths
+  for (const cragPrint of [true, false]) {
+    const { envelope } = await workerEnvelope({
+      body: baseBody,
+      reqHeaders: callerReqHeaders,
+      exec,
+      routing: {},
+      stream: true,
+      cliHop: true,
+      cragPrint,
+      strictPassthrough: false,
+      officialTraffic: false,
+    })
+    assert.equal(envelope.headers?.['x-claude-1p-request-class'], undefined)
+    assert.equal(envelope.headers?.['x-claude-code-request-class'], undefined)
+  }
+
+  const extracted = extractCragCallerHeaders({
+    authorization: 'Bearer secret',
+    'user-agent': 'OpenCode/1.2.3',
+    'x-claude-code-session-id': 'sess_3p',
+    'x-claude-1p-request-class': 'main',
+    'x-claude-1p-bad\nkey': 'nope',
+  })
+  assert.deepEqual(extracted, { 'x-claude-code-session-id': 'sess_3p', 'x-claude-1p-request-class': 'main' })
 })

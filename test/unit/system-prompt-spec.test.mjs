@@ -7,8 +7,10 @@ import {
   cragEnvFromSpec,
   isOfficialIdentityText,
   isPromptSpecV1Caps,
+  normalizeUnifiedPreset,
   resolveGlobalUnifiedPreset,
   resolveSystemPromptSpec,
+  resolveUnifiedPreset,
   sanitizePromptSpec,
   stripOfficialIdentityBlocks,
 } from '../../src/lib/identity/system-prompt-spec.mjs'
@@ -17,6 +19,8 @@ import {
   isPresetEnvEnabled,
   isPresetGuidanceEnabled,
   isPresetHarnessEnabled,
+  normalizePersonaPreset,
+  parsePersonaPreset,
   presetFlagEnabled,
   selectedTemplateBlocks,
 } from '../../src/lib/identity/persona-template.mjs'
@@ -24,16 +28,23 @@ import {
   CRS_OFFICIAL_AGENT_PROMPT,
   CRS_OFFICIAL_CLI_SYSTEM,
   applyCrsUnofficialPersona,
+  personaPresetFromHopMode,
   personaPreviewVars,
+  personaTemplateSettingsFromRouting,
 } from '../../src/lib/identity/crs-persona.mjs'
 import { OFFICIAL_303_AGENT_IDENTITY, OFFICIAL_303_HARNESS } from '../../src/lib/identity/official-profiles.mjs'
 import { prepareCragPrintBody, resolveCragPrintPersona } from '../../src/lib/protocol/crag-print-prompt.mjs'
 import { sanitizeCragBodyWhitelist } from '../../src/lib/protocol/crag-whitelist.mjs'
 import { prepareCliNodeRequest, prepareCragRequest } from '../../src/lib/protocol/kernel-request.mjs'
-import { resolvePoolSystemPromptPolicy } from '../../src/lib/protocol/pool-prompt-policy.mjs'
+import { shouldPreserveCliNodeZeroRoleSystem } from '../../src/lib/protocol/handle-protocol.mjs'
+import { normalizePoolPromptPreset, resolvePoolSystemPromptPolicy } from '../../src/lib/protocol/pool-prompt-policy.mjs'
 import { resolveGlobalPromptPolicy } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import { workerEnvelope } from '../../src/lib/transport/go-worker-client.mjs'
-import { resolveCliSystemLayout, resolveSlotPersonaPreset } from '../../src/lib/vm/slot-engine.mjs'
+import {
+  normalizeSlotPersonaPreset,
+  resolveCliSystemLayout,
+  resolveSlotPersonaPreset,
+} from '../../src/lib/vm/slot-engine.mjs'
 import { validatePersonaRoutingPatch } from '../../src/lib/admin/panel-api.mjs'
 
 const ALL_THREE_IDENTITIES = [
@@ -112,10 +123,10 @@ test('SSOT precedence: pool > slot > global persona_preset > legacy fallback, ca
   assert.equal(spec.identity.in_billing, false)
 })
 
-test('Mode 1 (official) defaults to billing + CLI_IDENTITY only, with independent section toggles', () => {
+test('Mode 1 (official) defaults to billing + CLI_IDENTITY + behavior_guidance, with independent section toggles', () => {
   const compat = { persona_preset: 'official' }
   assert.equal(isPresetHarnessEnabled(compat, 'official'), false)
-  assert.equal(isPresetGuidanceEnabled(compat, 'official'), false)
+  assert.equal(isPresetGuidanceEnabled(compat, 'official'), true)
   assert.equal(isPresetEnvEnabled(compat, 'official'), false)
   assert.equal(presetFlagEnabled(compat, 'persona_env_presets', 'official'), false)
 
@@ -126,7 +137,7 @@ test('Mode 1 (official) defaults to billing + CLI_IDENTITY only, with independen
     identity: { text: CLI_IDENTITY, in_system: true, in_billing: false },
     sections: {
       core_prompt: false,
-      behavior_guidance: false,
+      behavior_guidance: true,
       environment: {
         enabled: false,
         instructions: false,
@@ -142,16 +153,18 @@ test('Mode 1 (official) defaults to billing + CLI_IDENTITY only, with independen
     passthrough: false,
   })
 
-  // Render default Mode 1: ONLY [billing, CLI_IDENTITY], no harness, no guidance, no dynamic_boundary, no env, no legacy agent prompt
+  // Render default Mode 1: [billing, CLI_IDENTITY, dynamic_boundary, guidance], no harness, no env, no legacy agent prompt
   const rendered = applyCrsUnofficialPersona(sampleBody(), {
     forceConfigured: true,
     routing: { compatibility: compat },
     sessionId: 'mode1-default',
     entrypoint: 'sdk-cli', // must STILL use CLI_IDENTITY, never Agent SDK identity!
   })
-  assert.equal(rendered.system.length, 2)
+  assert.equal(rendered.system.length, 4)
   assert.match(rendered.system[0].text, /^x-anthropic-billing-header:/i)
   assert.equal(rendered.system[1].text, CLI_IDENTITY)
+  assert.equal(rendered.system[2].text, '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__')
+  assert.equal(rendered.system[3].text.includes('When you use a pronoun for someone'), true)
   assert.equal(
     rendered.system.some((b) => b.text.includes(OFFICIAL_303_AGENT_IDENTITY)),
     false,
@@ -162,10 +175,6 @@ test('Mode 1 (official) defaults to billing + CLI_IDENTITY only, with independen
   )
   assert.equal(
     rendered.system.some((b) => b.text.includes(CRS_OFFICIAL_AGENT_PROMPT.slice(0, 40))),
-    false,
-  )
-  assert.equal(
-    rendered.system.some((b) => b.text.includes('__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__')),
     false,
   )
   assert.equal(
@@ -186,7 +195,30 @@ test('Mode 1 (official) defaults to billing + CLI_IDENTITY only, with independen
     true,
   )
 
-  // Toggle ON behavior_guidance via EITHER persona_block_presets.official.guidance OR persona_guidance_presets.official (no double-gate bug!)
+  // Explicit opt-out via EITHER persona_block_presets.official.guidance=false OR persona_guidance_presets.official=false
+  for (const guidanceOffCompat of [
+    { persona_preset: 'official', persona_block_presets: { official: { guidance: false } } },
+    { persona_preset: 'official', persona_guidance_presets: { official: false } },
+  ]) {
+    const gOffSpec = resolveSystemPromptSpec({ routing: { compatibility: guidanceOffCompat } })
+    assert.equal(gOffSpec.sections.behavior_guidance, false)
+    const gOffRendered = applyCrsUnofficialPersona(sampleBody(), {
+      forceConfigured: true,
+      routing: { compatibility: guidanceOffCompat },
+      sessionId: 'mode1-guidance-off',
+    })
+    assert.equal(gOffRendered.system.length, 2)
+    assert.equal(
+      gOffRendered.system.some((b) => b.text.includes('When you use a pronoun for someone')),
+      false,
+    )
+    assert.equal(
+      gOffRendered.system.some((b) => b.text.includes('__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__')),
+      false,
+    )
+  }
+
+  // Explicit opt-in remains enabled with zero-width placeholder absent
   for (const guidanceCompat of [
     { persona_preset: 'official', persona_block_presets: { official: { guidance: true } } },
     { persona_preset: 'official', persona_guidance_presets: { official: true } },
@@ -258,7 +290,7 @@ test('Mode 2 (official_full) keeps full official CC prompt and never swaps CLI_I
   assert.equal(spec.identity.in_system, true)
   assert.equal(spec.identity.in_billing, false)
   assert.equal(spec.sections.core_prompt, true)
-  assert.equal(spec.sections.behavior_guidance, false)
+  assert.equal(spec.sections.behavior_guidance, true)
   assert.equal(spec.sections.environment.enabled, true)
 
   const rendered = applyCrsUnofficialPersona(sampleBody(), {
@@ -273,9 +305,30 @@ test('Mode 2 (official_full) keeps full official CC prompt and never swaps CLI_I
     true,
   )
   assert.equal(
+    rendered.system.some((b) => b.text.includes('When you use a pronoun for someone')),
+    true,
+  )
+  assert.equal(
     rendered.messages.some((m) => m.role === 'system' && String(m.content).includes('# Environment')),
     true,
   )
+
+  // Explicit opt-out disables guidance on official_full via either persona_block_presets or persona_guidance_presets
+  for (const offCompat of [
+    { persona_preset: 'official_full', persona_block_presets: { official_full: { guidance: false } } },
+    { persona_preset: 'official_full', persona_guidance_presets: { official_full: false } },
+  ]) {
+    assert.equal(resolveSystemPromptSpec({ routing: { compatibility: offCompat } }).sections.behavior_guidance, false)
+    const gOff = applyCrsUnofficialPersona(sampleBody(), {
+      forceConfigured: true,
+      routing: { compatibility: offCompat },
+      sessionId: 'mode2-guidance-off',
+    })
+    assert.equal(
+      gOff.system.some((b) => b.text.includes('When you use a pronoun for someone')),
+      false,
+    )
+  }
 
   // guidance enabled solely via persona_block_presets.official_full.guidance = true renders real guidance
   const gBlockOnly = applyCrsUnofficialPersona(sampleBody(), {
@@ -295,7 +348,7 @@ test('Mode 2 (official_full) keeps full official CC prompt and never swaps CLI_I
   )
 })
 
-test('Mode 3 (zero) strips all 3 official identities, preserves caller business blocks verbatim, and places CLI_IDENTITY in billing prompt_version', () => {
+test('Mode 3 (zero) strips all 3 official identities, preserves caller business blocks verbatim, and places CLI_IDENTITY in billing prompt', () => {
   const businessA = {
     type: 'text',
     text: 'You are my custom SQL tutor.',
@@ -324,7 +377,13 @@ test('Mode 3 (zero) strips all 3 official identities, preserves caller business 
     slot: { timezone: 'Asia/Shanghai', locale: 'zh-CN' },
   })
   assert.equal(spec.mode, 'zero')
-  assert.deepEqual(spec.identity, { text: CLI_IDENTITY, in_system: false, in_billing: true })
+  assert.deepEqual(spec.identity, {
+    text: CLI_IDENTITY,
+    in_system: false,
+    in_billing: true,
+    billing_key: 'prompt',
+    billing_format: 'angle',
+  })
   assert.equal(spec.sections.core_prompt, false)
   assert.equal(spec.sections.behavior_guidance, false)
   assert.equal(spec.sections.environment.enabled, false)
@@ -340,8 +399,8 @@ test('Mode 3 (zero) strips all 3 official identities, preserves caller business 
   })
   assert.equal(rendered.system.length, 3)
   assert.ok(
-    rendered.system[0].text.endsWith(`prompt_version=<${CLI_IDENTITY}>`),
-    `expected billing prompt_version=<CLI_IDENTITY>, got: ${rendered.system[0].text}`,
+    rendered.system[0].text.endsWith(`prompt=<${CLI_IDENTITY}>`),
+    `expected billing prompt=<CLI_IDENTITY>, got: ${rendered.system[0].text}`,
   )
   assert.deepEqual(rendered.system.slice(1), [businessA, businessB])
   assert.equal(
@@ -367,6 +426,67 @@ test('Mode 3 (zero) strips all 3 official identities, preserves caller business 
   assert.deepEqual(cragOut.crag_prompt_spec, spec)
   assert.deepEqual(cragOut.system, [businessA, businessB])
   assert.equal('crag_env' in cragOut, false)
+})
+
+test('Mode 3 (zero) forwards panel-configured zero_billing_key/format/value dynamically to cli-node, CRAG, and HTTP without kernel rebuild', () => {
+  const routing = {
+    compatibility: {
+      persona_preset: 'zero',
+      zero_billing_key: 'custom_tag',
+      zero_billing_format: 'bare',
+      zero_billing_value: 'Custom Zero Identity',
+    },
+  }
+  const spec = resolveSystemPromptSpec({ routing })
+  assert.deepEqual(spec.identity, {
+    text: 'Custom Zero Identity',
+    in_system: false,
+    in_billing: true,
+    billing_key: 'custom_tag',
+    billing_format: 'bare',
+  })
+
+  const { promptSpec } = compileSpecForCliNode(spec, sampleBody())
+  assert.deepEqual(promptSpec.identity, spec.identity)
+
+  const cragOut = prepareCragPrintBody(sampleBody(), {
+    preset: 'zero',
+    promptSpec: spec,
+    capabilities: ['headless_claude_bridge_v1', 'prompt_spec_v1'],
+    routing,
+  })
+  assert.deepEqual(cragOut.crag_prompt_spec.identity, spec.identity)
+  assert.equal(cragOut.crag_prompt_version, 'Custom Zero Identity')
+
+  const rendered = applyCrsUnofficialPersona(sampleBody(), {
+    forceConfigured: true,
+    routing,
+    sessionId: 'dynamic-zero-field',
+  })
+  assert.ok(
+    rendered.system[0].text.endsWith('custom_tag=Custom Zero Identity'),
+    `expected dynamic custom_tag=Custom Zero Identity, got: ${rendered.system[0].text}`,
+  )
+  assert.equal(rendered.system[0].text.includes('prompt='), false)
+
+  // Template fallback when zero_billing_key is omitted but persona_templates.zero overrides the key
+  const fromTplSpec = resolveSystemPromptSpec({
+    routing: {
+      compatibility: {
+        persona_preset: 'zero',
+        persona_templates: {
+          zero: [{ id: 'billing', type: 'text', text: '{{billing_semi}} tpl_key=<{{identity_cli}}>' }],
+        },
+      },
+    },
+  })
+  assert.deepEqual(fromTplSpec.identity, {
+    text: CLI_IDENTITY,
+    in_system: false,
+    in_billing: true,
+    billing_key: 'tpl_key',
+    billing_format: 'angle',
+  })
 })
 
 test('cli-node envelope carries top-level prompt_spec and NEVER leaks prompt_spec inside body', async () => {
@@ -425,7 +545,18 @@ test('CRAG V4 prompt_spec_v1 capability detection, whitelist, and legacy CRAG fa
   assert.equal('crag_prompt_spec' in legacyCrag, false)
   assert.equal('crag_persona_preset' in legacyCrag, false)
   assert.equal('crag_prompt_version' in legacyCrag, false)
-  assert.deepEqual(legacyCrag.crag_prompt, {
+  assert.equal(legacyCrag.crag_prompt.mode, 'replace')
+  assert.equal(legacyCrag.crag_prompt.blocks.length, 2)
+  assert.deepEqual(legacyCrag.crag_prompt.blocks[0], { type: 'text', text: CLI_IDENTITY })
+  assert.ok(legacyCrag.crag_prompt.blocks[1].text.includes('When you use a pronoun for someone'))
+
+  // With guidance explicitly disabled, legacy Mode 1 emits identity-only replace
+  const legacyCragGuidanceOff = prepareCragPrintBody(sampleBody(), {
+    preset: 'official',
+    capabilities: ['headless_claude_bridge_v1'],
+    routing: { compatibility: { persona_preset: 'official', persona_guidance_presets: { official: false } } },
+  })
+  assert.deepEqual(legacyCragGuidanceOff.crag_prompt, {
     mode: 'replace',
     blocks: [{ type: 'text', text: CLI_IDENTITY }],
   })
@@ -450,10 +581,47 @@ test('personaPreviewVars returns real guidance_303 and CLI_IDENTITY; validatePer
   }
   assert.ok(validatePersonaRoutingPatch({ compatibility: { crag_persona_preset: 'bogus' } }).length > 0)
   assert.equal(sanitizePromptSpec({ version: 2, mode: 'official' }), null)
+  // sanitizePromptSpec strips scope: 'global' from custom_blocks when ttl is 5m or omitted, retaining it only for 1h
+  const sanitizedScope = sanitizePromptSpec({
+    version: 1,
+    mode: 'custom',
+    identity: { text: CLI_IDENTITY, in_system: false, in_billing: false },
+    sections: { core_prompt: false, behavior_guidance: false, environment: { enabled: false } },
+    caller_system: { policy: 'preserve', strip_official_identity: false },
+    custom_blocks: {
+      action: 'replace',
+      blocks: [
+        { type: 'text', text: 'a', cache_control: { type: 'ephemeral', ttl: '5m', scope: 'global' } },
+        { type: 'text', text: 'b', cache_control: { type: 'ephemeral', scope: 'global' } },
+        { type: 'text', text: 'c', cache_control: { type: 'ephemeral', ttl: '1h', scope: 'global' } },
+      ],
+    },
+    passthrough: false,
+  })
+  assert.deepEqual(sanitizedScope.custom_blocks.blocks[0].cache_control, { type: 'ephemeral', ttl: '5m' })
+  assert.deepEqual(sanitizedScope.custom_blocks.blocks[1].cache_control, { type: 'ephemeral' })
+  assert.deepEqual(sanitizedScope.custom_blocks.blocks[2].cache_control, {
+    type: 'ephemeral',
+    ttl: '1h',
+    scope: 'global',
+  })
+
+  // Default official keeps guidance + dynamic_boundary (no harness); disabling guidance drops dynamic_boundary too
+  const defaultOfficialBlocks = selectedTemplateBlocks(DEFAULT_PERSONA_TEMPLATES.official, {}, 'official')
   assert.equal(
-    selectedTemplateBlocks(DEFAULT_PERSONA_TEMPLATES.official, {}, 'official').some(
-      (b) => b.id === 'harness' || b.id === 'guidance' || b.id === 'dynamic_boundary',
-    ),
+    defaultOfficialBlocks.some((b) => b.id === 'harness'),
+    false,
+  )
+  assert.equal(
+    defaultOfficialBlocks.some((b) => b.id === 'guidance'),
+    true,
+  )
+  assert.equal(
+    selectedTemplateBlocks(
+      DEFAULT_PERSONA_TEMPLATES.official,
+      { persona_guidance_presets: { official: false } },
+      'official',
+    ).some((b) => b.id === 'harness' || b.id === 'guidance' || b.id === 'dynamic_boundary'),
     false,
   )
 })
@@ -698,4 +866,107 @@ test('Cross-repo parity fixes (items 1-8): pool append/override, cli-node env de
   assert.deepEqual(reqPrepared.crag_prompt_spec, specMode1)
   const reqWithoutFlag = prepareCragRequest(withHealthFlag, { capabilities: ['headless_claude_bridge_v1'] })
   assert.equal('crag_prompt_spec' in reqWithoutFlag, false)
+})
+
+test('L1-08: shouldPreserveCliNodeZeroRoleSystem honors capability & override toggle, and validatePersonaRoutingPatch validates boolean', () => {
+  assert.equal(shouldPreserveCliNodeZeroRoleSystem({}, []), false)
+  assert.equal(shouldPreserveCliNodeZeroRoleSystem({ compatibility: {} }, ['headless_claude_bridge_v1']), false)
+  assert.equal(shouldPreserveCliNodeZeroRoleSystem({}, ['zero_role_system_passthrough_v1']), true)
+  assert.equal(
+    shouldPreserveCliNodeZeroRoleSystem({ compatibility: { cli_node_preserve_zero_role_system: true } }, []),
+    true,
+  )
+  assert.equal(
+    shouldPreserveCliNodeZeroRoleSystem({ compatibility: { cli_node_preserve_zero_role_system: false } }, [
+      'zero_role_system_passthrough_v1',
+    ]),
+    false,
+  )
+
+  assert.deepEqual(validatePersonaRoutingPatch({ compatibility: { cli_node_preserve_zero_role_system: true } }), [])
+  assert.deepEqual(validatePersonaRoutingPatch({ compatibility: { cli_node_preserve_zero_role_system: false } }), [])
+  assert.match(
+    validatePersonaRoutingPatch({ compatibility: { cli_node_preserve_zero_role_system: 'yes' } })[0],
+    /cli_node_preserve_zero_role_system/,
+  )
+})
+
+test('Batch A0: unified preset normalization converges zero aliases, slot custom rejection, legacy crag_persona_preset fallback, and pool preset aliases', () => {
+  for (const alias of ['0', 'zero', 'zero_inject', '0inject', '0-inject', ' ZERO ']) {
+    assert.equal(parsePersonaPreset(alias), 'zero', alias)
+    assert.equal(normalizePersonaPreset(alias), 'zero', alias)
+    assert.equal(normalizeUnifiedPreset(alias), 'zero', alias)
+    assert.equal(personaPresetFromHopMode(alias), 'zero', alias)
+    assert.equal(normalizeSlotPersonaPreset(alias), 'zero', alias)
+  }
+
+  assert.equal(normalizeSlotPersonaPreset('custom'), null)
+  assert.equal(normalizeSlotPersonaPreset('custom', { inherit: true }), '')
+  const slotCustomUnified = resolveUnifiedPreset({
+    slot: { persona_preset: 'custom' },
+    routing: { compatibility: { persona_preset: 'official' } },
+  })
+  assert.equal(slotCustomUnified.mode, 'official')
+  assert.equal(slotCustomUnified.source, 'global')
+  const slotCustomSpec = resolveSystemPromptSpec({
+    slot: { persona_preset: 'custom' },
+    routing: { compatibility: { persona_preset: 'official' } },
+  })
+  assert.equal(slotCustomSpec.mode, 'official')
+
+  assert.equal(personaTemplateSettingsFromRouting({ compatibility: { crag_persona_preset: 'zero' } }).preset, 'zero')
+  assert.equal(normalizePoolPromptPreset('official_prompt'), 'official')
+  assert.equal(normalizePoolPromptPreset('OFFICIAL_303'), 'official_full')
+})
+
+test('personaPreviewVars aligns with 2.1.337 per-model Lean 5.5 vs Full 4.x samples and primary env block opt-out flows into PromptSpec', () => {
+  const sonnet55 = personaPreviewVars({ timezone: 'Asia/Shanghai', model: 'claude-sonnet-5-5' })
+  assert.equal(sonnet55.cli_version, '2.1.337')
+  assert.equal(sonnet55.prompt_shape, 'lean')
+  assert.ok(sonnet55.harness_303.includes('Text inside <pasted_content> tags'))
+  assert.ok(
+    sonnet55.guidance_303.includes('You must treat information you learn about the user and their project as private.'),
+  )
+  assert.equal(sonnet55.guidance_303.includes('Do build original games'), false)
+  assert.match(sonnet55.model_sentence, /Sonnet 5\.5/)
+  assert.equal(sonnet55.env_instructions_303, '')
+
+  const opus55 = personaPreviewVars({ timezone: 'Asia/Shanghai', model: 'claude-opus-5-5' })
+  assert.equal(opus55.prompt_shape, 'lean')
+  assert.equal(opus55.guidance_303.includes('Do build original games'), true)
+  assert.match(opus55.model_sentence, /Opus 5\.5/)
+
+  const opus46 = personaPreviewVars({ timezone: 'Asia/Shanghai', model: 'claude-opus-4-6' })
+  assert.equal(opus46.prompt_shape, 'full')
+  assert.ok(opus46.harness_303.length > 10_000)
+  assert.ok(opus46.harness_303.includes('# Executing actions with care'))
+  assert.equal(opus46.guidance_303, '')
+  assert.match(opus46.model_sentence, /Opus 4\.6/)
+
+  // Disabling primary `env` block alone (with no other env sub-switches) disables PromptSpec environment.enabled
+  const specPrimaryEnvOff = resolveSystemPromptSpec({
+    routing: {
+      compatibility: {
+        persona_preset: 'official_full',
+        persona_block_presets: { official_full: { env: false } },
+      },
+    },
+    slot: { timezone: 'Asia/Shanghai', locale: 'zh-CN' },
+  })
+  assert.equal(specPrimaryEnvOff.sections.environment.enabled, false)
+
+  // Disabling primary `env` block while enabling `timezone` keeps environment.enabled=true + timezone=true
+  const specTzOnly = resolveSystemPromptSpec({
+    routing: {
+      compatibility: {
+        persona_preset: 'official_full',
+        persona_block_presets: { official_full: { env: false } },
+        persona_timezone_presets: { official_full: true },
+      },
+    },
+    slot: { timezone: 'Asia/Shanghai', locale: 'zh-CN' },
+  })
+  assert.equal(specTzOnly.sections.environment.enabled, true)
+  assert.equal(specTzOnly.sections.environment.timezone, true)
+  assert.equal(specTzOnly.sections.environment.timezone_value, 'Asia/Shanghai')
 })

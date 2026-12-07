@@ -29,6 +29,12 @@ export type ProviderChainItem = {
   vmId: string | null
   /** 槽位展示名（`vms.name`），缺失回落 vmId。 */
   vmName: string | null
+  /** 槽位短编号（`vm-a-01` / `vm-c-01` / `g-01`）。 */
+  vmCode?: string | null
+  /** 槽位对应账号邮箱。 */
+  vmEmail?: string | null
+  /** 槽位展示标题（后端汇总，供详情/提示用）。 */
+  vmDisplayName?: string | null
   accountId: string | null
   /** 账号展示名：email → name → accountId。 */
   providerName: string | null
@@ -121,6 +127,8 @@ export type UsageLogLiveMeta = {
   ttftMs?: number | null
   vm_id?: string | null
   vmId?: string | null
+  vm_code?: string | null
+  vmCode?: string | null
   account_id?: string | null
   accountId?: string | null
   active_provider?: string | null
@@ -159,6 +167,9 @@ export type UsageLogRow = {
   accountId: string | null
   vmId: string | null
   vmName: string | null
+  vmCode?: string | null
+  vmEmail?: string | null
+  vmDisplayName?: string | null
   /** 计费/生效模型。 */
   model: string | null
   /** 客户端请求的模型（重定向前，`requested_model`）。 */
@@ -174,6 +185,8 @@ export type UsageLogRow = {
   statusCode: number | null
   logMode: 'normal' | 'debug' | null
   inputTokens: number
+  /** 面板展示用实际加载总输入（含缓存写/读与上游原始注入提示词；不动计费）。 */
+  actualInputTokens?: number
   outputTokens: number
   /** null = 上游未报告写入量，不等于明确写入 0。 */
   cacheCreationInputTokens: number | null
@@ -246,6 +259,17 @@ export type UsageLogRow = {
   specialSettings: SpecialSetting[]
   /** 列表接口按页一次性批量带出（单条 IN 查询），无尝试记录时为 `[]`。 */
   providerChain: ProviderChainItem[]
+  /** 折叠进本请求的零 token 工具续接明细（有合并时非空）。 */
+  toolContinuations?: ToolContinuationItem[]
+}
+
+/** 被折叠进父请求的零 token 本地工具续接记录（Gemini ACP 多工具派发）。 */
+export type ToolContinuationItem = {
+  requestId: string | null
+  ts: string | null
+  durationMs: number | null
+  conversationId: string | null
+  tools: string[]
 }
 
 /** 游标：按 `(created_at DESC, id DESC)` 键集分页。 */
@@ -340,7 +364,13 @@ export type UsageLogsSummary = {
 export type UsageLogFilterOptions = {
   users: { id: string; name: string }[]
   keys: { id: string; name: string; userId: string | null }[]
-  vms: { id: string; name: string }[]
+  vms: {
+    id: string
+    name: string
+    code?: string | null
+    email?: string | null
+    provider?: string | null
+  }[]
   accounts: { id: string; name: string }[]
   models: string[]
   protocols: string[]
@@ -354,15 +384,20 @@ export type UsageLogSessionSuggestions = string[]
 /** 近 N 分钟内有请求（含进行中请求）的出站会话。 */
 export type ActiveSession = {
   sessionId: string
-  /** 窗口内仅 1 次请求且无工具（旁路请求），不与其它会话合并。 */
+  /** 窗口内仅 1 次请求、无工具，且窗口开始前该会话没有记录（旁路请求），不与其它会话合并。 */
   oneOff: boolean
   /** 该出站会话最近一行对应的客户端会话 id。 */
   clientSessionId: string | null
+  /** 按会话筛选日志时用的值：没带会话 id 的对话换过账号时，是各账号出站会话 id 的逗号列表。 */
+  filterId?: string
   userName: string | null
   keyName: string | null
   providerName: string | null
   vmId: string | null
   vmName: string | null
+  vmCode?: string | null
+  vmEmail?: string | null
+  vmDisplayName?: string | null
   model: string | null
   /** 该会话首/末次请求完成时刻（ISO）。 */
   firstAt: string
@@ -385,7 +420,7 @@ export type ActiveSessionsData = {
   minutes: number
   /** 窗口内去重会话数（不受 limit 截断）。 */
   total: number
-  /** total 中「单次、无工具」的会话数。 */
+  /** total 中 oneOff 的会话数（窗口内单次、无工具、窗口前无记录）。 */
   oneOffTotal: number
   sessions: ActiveSession[]
 }

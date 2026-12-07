@@ -10,6 +10,7 @@ import {
   DEFAULT_AGENT_STANDING,
   agentStandingVar,
   extractTemplateVars,
+  formatZeroBillingField,
   normalizeOverlayPreset,
   normalizePersonaPreset,
   parsePersonaHides,
@@ -20,6 +21,9 @@ import {
   renderPersonaTemplate,
   resolveOverlayTemplate,
   resolvePersonaTemplate,
+  resolveZeroBillingConfig,
+  sanitizeZeroBillingKey,
+  sanitizeZeroBillingValue,
   selectedTemplateBlocks,
   stringifyPersonaTemplate,
   templateHidesAnything,
@@ -39,6 +43,7 @@ import {
   buildZeroBillingText,
   overlayPresetFromCompat,
   personaHidesUsageFromRoutingFile,
+  personaUsagePassthroughFromRouting,
   personaUsagePassthroughFromRoutingFile,
   personaPresetFromHopMode,
   personaTemplateSettingsFromRouting,
@@ -46,7 +51,7 @@ import {
   wrapMandatoryConstraint,
 } from '../../src/lib/identity/crs-persona.mjs'
 import { OFFICIAL_303_HARNESS, renderOfficial303Guidance } from '../../src/lib/identity/official-profiles.mjs'
-import { prepareCliHopBody } from '../../src/lib/protocol/outbound-attempt.mjs'
+import { isCliOwnedSystemText, prepareCliHopBody } from '../../src/lib/protocol/outbound-attempt.mjs'
 import { validatePersonaRoutingPatch } from '../../src/lib/admin/panel-api.mjs'
 import {
   buildOfficialEnvironmentSection,
@@ -228,11 +233,45 @@ test('agent standing preset flags default off and isolate per preset', () => {
   assert.equal(agentStandingVar({ agent_standing: '', agent_standing_presets: { official: true } }, 'official'), '')
 })
 
-test('zero prompt_version uses the interactive CLI identity', () => {
+test('zero billing prompt uses the interactive CLI identity', () => {
   const billing = buildZeroBillingText('ping', '2.1.241', 's-2')
-  assert.ok(billing.includes(`prompt_version=<${CRS_OFFICIAL_CLI_SYSTEM}>`))
+  assert.ok(billing.includes(`prompt=<${CRS_OFFICIAL_CLI_SYSTEM}>`))
+  assert.ok(!billing.includes('prompt_version='))
   assert.ok(!billing.includes(CRS_OFFICIAL_SYSTEM))
   assert.ok(!billing.includes(CRS_COMPACT_IDENTITY))
+})
+
+test('zero billing field: reserved attribution keys, bad key shapes, and field-forging values are each rejected on their own', () => {
+  // Reserved billing attribution keys can never be configured (case-insensitive) — each is its own violation.
+  for (const reserved of ['cch', 'cc_version', 'CC_ENTRYPOINT', 'cc_workload']) {
+    assert.equal(sanitizeZeroBillingKey(reserved), null, reserved)
+  }
+  // Key shape: charset and length are separate rules, and a non-reserved well-formed key passes.
+  assert.equal(sanitizeZeroBillingKey('bad key'), null)
+  assert.equal(sanitizeZeroBillingKey('a'.repeat(65)), null)
+  assert.equal(sanitizeZeroBillingKey('custom_tag'), 'custom_tag')
+  // A reserved key falls back to the default instead of reaching the header.
+  assert.equal(resolveZeroBillingConfig({ zero_billing_key: 'cch' }).key, 'prompt')
+  // A value cannot smuggle a second attribution field: ';' and control characters are stripped.
+  assert.equal(sanitizeZeroBillingValue('Zero; cch=00000'), 'Zero cch=00000')
+  assert.equal(sanitizeZeroBillingValue('Zero\nIdentity'), 'ZeroIdentity')
+  assert.ok(!formatZeroBillingField('x; cch=00000').includes(';'))
+  // Length and emptiness are their own rules; an angle-wrapped value is unwrapped once.
+  assert.equal(sanitizeZeroBillingValue('v'.repeat(513)), null)
+  assert.equal(sanitizeZeroBillingValue(' ; '), null)
+  assert.equal(sanitizeZeroBillingValue('<Custom Zero Identity>'), 'Custom Zero Identity')
+})
+
+test('zero billing line written with the legacy prompt_version field is still recognised as CLI-owned zero billing', () => {
+  const legacy = `x-anthropic-billing-header: cc_version=2.1.321.abc; cc_entrypoint=cli; cch=00000; prompt_version=<${CRS_OFFICIAL_CLI_SYSTEM}>`
+  const current = legacy.replace('prompt_version=', 'prompt=')
+  // Zero billing lines (either field name) are kept as caller-visible; plain attribution lines are CLI-owned.
+  assert.equal(isCliOwnedSystemText(legacy), false)
+  assert.equal(isCliOwnedSystemText(current), false)
+  assert.equal(
+    isCliOwnedSystemText('x-anthropic-billing-header: cc_version=2.1.321.abc; cc_entrypoint=cli; cch=00000;'),
+    true,
+  )
 })
 
 test('whole-preset usage mask: persona_hide_presets > persona_hides > template hide flags', () => {
@@ -274,6 +313,34 @@ test('usage passthrough is isolated by preset and honors slot overrides', () => 
       compatibility: { usage_passthrough_presets: { zero: true, official_full: false } },
     }),
     [],
+  )
+  // In-memory routing helper defaults to false for all presets and honors per-preset booleans.
+  for (const preset of ['official', 'official_full', 'custom', 'zero']) {
+    assert.equal(personaUsagePassthroughFromRouting({ compatibility: { persona_preset: preset } }, preset), false)
+  }
+  assert.equal(
+    personaUsagePassthroughFromRouting(
+      {
+        compatibility: {
+          persona_preset: 'official_full',
+          usage_passthrough_presets: { zero: true, official_full: true },
+        },
+      },
+      'official_full',
+    ),
+    true,
+  )
+  assert.equal(
+    personaUsagePassthroughFromRouting(
+      {
+        compatibility: {
+          persona_preset: 'official_full',
+          usage_passthrough_presets: { zero: true, official_full: false },
+        },
+      },
+      'official_full',
+    ),
+    false,
   )
 })
 
@@ -416,7 +483,7 @@ test('zero preset ignores a stored overlay_preset and never parks', () => {
     assert.equal(out.messages, messages)
     assert.ok(!firstUserText(out).includes('MANDATORY'))
     assert.equal(out.system.length, 1)
-    assert.match(out.system[0].text, /prompt_version=<You are Claude Code, Anthropic's official CLI for Claude\.>/)
+    assert.match(out.system[0].text, /prompt=<You are Claude Code, Anthropic's official CLI for Claude\.>/)
     assert.equal(
       out.system.some((block) => block.text === '\u200b'),
       false,
@@ -441,28 +508,23 @@ test('official preset with overlay official parks the mandatory reminder without
     assert.ok(!out.system.some((b) => String(b?.text || '').includes(DEFAULT_AGENT_STANDING)))
     assert.match(out.system[0].text, /^x-anthropic-billing-header: /)
     assert.equal(out.system[1].text, CRS_OFFICIAL_CLI_SYSTEM)
-    assert.equal(out.system.length, 2)
-    assert.equal(
-      out.system.some((block) => String(block.text).startsWith('Write code that reads like the surrounding code')),
-      false,
-    )
+    assert.equal(out.system.length, 4)
+    assert.equal(out.system[2].text, '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__')
+    assert.equal(out.system[3].text.startsWith('When you use a pronoun for someone'), true)
   })
 })
-test('official_full routing preset writes the 303 harness, Environment as role=system, and guidance only on opt-in', () => {
+test('official_full routing preset writes the 303 harness, guidance, and Environment as role=system by default, honoring guidance opt-out', () => {
   withRoutingFile({ persona_preset: 'official_full', overlay_preset: 'off' }, (file) => {
     const out = applyCrsUnofficialPersona(
       { model: 'claude-opus-5-5', messages: [{ role: 'user', content: 'hello' }] },
-      { routingFile: file },
+      { routingFile: file, cacheTtl: '1h' },
     )
     assert.match(out.system[0].text, /^x-anthropic-billing-header: /)
     assert.equal(out.system[1].text, CRS_OFFICIAL_CLI_SYSTEM)
     assert.equal(out.system[2].text, OFFICIAL_303_HARNESS)
-    assert.deepEqual(out.system[2].cache_control, { type: 'ephemeral', scope: 'global' })
+    assert.deepEqual(out.system[2].cache_control, { type: 'ephemeral', ttl: '1h', scope: 'global' })
     assert.equal(out.system[3].text, '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__')
-    assert.equal(
-      out.system.some((block) => String(block.text).startsWith('Write code that reads like the surrounding code')),
-      false,
-    )
+    assert.equal(out.system[4].text, renderOfficial303Guidance())
     assert.equal(
       out.system.some((block) => String(block.text).startsWith('# Environment')),
       false,
@@ -474,11 +536,14 @@ test('official_full routing preset writes the 303 harness, Environment as role=s
     assert.match(envMessages(out)[0], /^# Environment/)
   })
   withRoutingFile(
-    { persona_preset: 'official_full', overlay_preset: 'off', persona_guidance_presets: { official_full: true } },
+    { persona_preset: 'official_full', overlay_preset: 'off', persona_guidance_presets: { official_full: false } },
     (file) => {
-      const out = applyCrsUnofficialPersona({ messages: [{ role: 'user', content: 'hello' }] }, { routingFile: file })
+      const out = applyCrsUnofficialPersona(
+        { model: 'claude-opus-5-5', messages: [{ role: 'user', content: 'hello' }] },
+        { routingFile: file },
+      )
       assert.equal(out.system[3].text, '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__')
-      assert.equal(out.system[4].text, renderOfficial303Guidance())
+      assert.equal(out.system.length, 4)
     },
   )
 })
@@ -514,7 +579,7 @@ test('cli-hop renders official and official_full from the configured template, t
         preset,
       )
       assert.equal(
-        texts.some((text) => /# Environment/.test(text)),
+        texts.some((text) => /^# Environment/.test(text)),
         preset === 'official_full',
         preset,
       )
@@ -573,7 +638,7 @@ test('hop mode official_full is a template preset, not overwrite', () => {
     assert.equal(out.system[2].text, OFFICIAL_303_HARNESS)
     assert.equal(out.system[3].text, '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__')
     assert.match(envMessages(out)[0], /^# Environment/)
-    assert.doesNotMatch(out.system[0].text, /prompt_version=/)
+    assert.doesNotMatch(out.system[0].text, /\b(?:prompt|prompt_version)=/)
   })
 })
 
@@ -774,8 +839,13 @@ test('edited built-in templates saved with the old global-scope default stop sen
     },
     (file) => {
       const out = applyCrsUnofficialPersona({ messages: [{ role: 'user', content: 'hi' }] }, { routingFile: file })
-      assert.ok(
+      // 5m TTL strips scope: 'global' so illegal 5m + global combinations never reach upstream
+      assert.equal(
         out.system.some((block) => block?.cache_control?.scope === 'global' && block.cache_control.ttl === '5m'),
+        false,
+      )
+      assert.ok(
+        out.system.some((block) => block?.cache_control?.ttl === '5m' && block?.cache_control?.scope === undefined),
       )
     },
   )
@@ -826,7 +896,7 @@ test('template edits are hot-read without a restart', () => {
       },
       { routingFile: file },
     )
-    assert.match(after.system[0].text, /prompt_version=</)
+    assert.match(after.system[0].text, /\bprompt=</)
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
@@ -855,12 +925,10 @@ test('agent standing: default off, explicit per-preset on, and custom text repla
   )
   withRoutingFile({ persona_preset: 'official', overlay_preset: 'off' }, (file) => {
     const out = applyCrsUnofficialPersona({ messages: [{ role: 'user', content: 'hi' }] }, { routingFile: file })
-    assert.equal(out.system.length, 2)
+    assert.equal(out.system.length, 4)
     assert.equal(out.system[1].text, CRS_OFFICIAL_CLI_SYSTEM)
-    assert.equal(
-      out.system.some((block) => String(block.text).startsWith('Write code that reads like the surrounding code')),
-      false,
-    )
+    assert.equal(out.system[2].text, '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__')
+    assert.equal(out.system[3].text.startsWith('When you use a pronoun for someone'), true)
   })
   withRoutingFile({ persona_preset: 'official_full', overlay_preset: 'off' }, (file) => {
     const out = applyCrsUnofficialPersona(body(), { routingFile: file })
@@ -939,7 +1007,7 @@ test('official env block goes to a role=system message and is switchable per pre
       const out = applyCrsUnofficialPersona(body(), { routingFile: file, identity })
       assert.match(envMessages(out)[0], /^# Environment/)
       assert.equal(
-        out.system.some((block) => String(block.text).includes('# Environment')),
+        out.system.some((block) => String(block.text).startsWith('# Environment')),
         false,
       )
     },
@@ -1117,24 +1185,24 @@ test('official preset preserves caller system verbatim in a reminder at the fron
   })
 })
 
-test('routing persona_guidance_presets turns the 303 guidance block on; default leaves it off', () => {
+test('routing persona_guidance_presets defaults the 303 guidance block on; explicit false turns it off', () => {
   const guidance = (out) =>
     out.system.filter((block) => String(block.text).startsWith('When you use a pronoun for someone'))
   withRoutingFile({ persona_preset: 'official_full', overlay_preset: 'off' }, (file) => {
     const out = applyCrsUnofficialPersona({ messages: [{ role: 'user', content: 'hi' }] }, { routingFile: file })
-    assert.equal(guidance(out).length, 0)
+    const [block] = guidance(out)
+    assert.equal(block?.text, renderOfficial303Guidance({ model: 'claude-sonnet-5-5' }))
+    assert.deepEqual(block.cache_control, { type: 'ephemeral', ttl: '5m' })
+    assert.equal(
+      out.system.indexOf(block),
+      out.system.findIndex((b) => b.text === '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__') + 1,
+    )
   })
   withRoutingFile(
-    { persona_preset: 'official_full', overlay_preset: 'off', persona_guidance_presets: { official_full: true } },
+    { persona_preset: 'official_full', overlay_preset: 'off', persona_guidance_presets: { official_full: false } },
     (file) => {
       const out = applyCrsUnofficialPersona({ messages: [{ role: 'user', content: 'hi' }] }, { routingFile: file })
-      const [block] = guidance(out)
-      assert.equal(block?.text, renderOfficial303Guidance())
-      assert.deepEqual(block.cache_control, { type: 'ephemeral', ttl: '5m' })
-      assert.equal(
-        out.system.indexOf(block),
-        out.system.findIndex((b) => b.text === '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__') + 1,
-      )
+      assert.equal(guidance(out).length, 0)
     },
   )
 })
@@ -1173,7 +1241,7 @@ test('Environment is a role=system message only for models that accept mid-conve
       )
       assert.match(out.messages[1].content, /^# Environment/, model)
       assert.equal(
-        out.system.some((block) => String(block.text).includes('# Environment')),
+        out.system.some((block) => String(block.text).startsWith('# Environment')),
         false,
         model,
       )

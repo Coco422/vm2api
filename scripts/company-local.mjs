@@ -58,6 +58,21 @@ async function clean() {
   if (!fs.existsSync(sandbox)) return console.log('No company test artifacts.')
   ensure()
   await stop()
+  const pgFixture = path.join(sandbox, 'data/pg-fixture.json')
+  if (fs.existsSync(pgFixture)) {
+    if (fs.lstatSync(pgFixture).isSymbolicLink()) throw new Error('Refusing symlink PostgreSQL fixture marker')
+    const { schema, baseUrl } = JSON.parse(fs.readFileSync(pgFixture, 'utf8'))
+    const url = new URL(baseUrl)
+    if (
+      !/^company_demo_[0-9]+_[a-f0-9]{8}$/.test(schema) ||
+      url.protocol !== 'postgresql:' ||
+      !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)
+    )
+      throw new Error('Refusing nonlocal or unowned PostgreSQL fixture cleanup')
+    const { dropPgTestSchema } = await import('../test/lib/pg-test-db.mjs')
+    await dropPgTestSchema(schema, { baseUrl })
+    record('pg-fixture-dropped', { schema })
+  }
   fs.rmSync(sandbox, { recursive: true, force: true })
   console.log('Removed only .local/company-tests (including its owned local server).')
 }
@@ -73,8 +88,17 @@ function run(name, executable, args, cwd = root) {
     TSR_TMP_DIR: path.join(sandbox, 'router-tmp'),
   }
   // These tasks never use actual env credentials or external service URLs.
+  const localTestServices = new Set(['VM2API_TEST_PG_URL', 'VM2API_TEST_REDIS_URL'])
+  for (const key of localTestServices) {
+    if (!env[key]) continue
+    const url = new URL(env[key])
+    const protocol = key === 'VM2API_TEST_PG_URL' ? 'postgresql:' : 'redis:'
+    if (url.protocol !== protocol || !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname))
+      throw new Error(`${key} must identify a loopback test service`)
+  }
   for (const key of Object.keys(env))
-    if (/^(VM2API_|KIN_|ANTHROPIC_|OPENAI_)/.test(key) && key !== 'KIN_DATA_DIR') delete env[key]
+    if (/^(VM2API_|KIN_|ANTHROPIC_|OPENAI_)/.test(key) && key !== 'KIN_DATA_DIR' && !localTestServices.has(key))
+      delete env[key]
   // Native tests use only the scheduler built into this owned sandbox.
   for (const mode of ['release', 'debug']) {
     const schedulerBin = path.join(sandbox, `artifacts/quota-scheduler-target/${mode}/kin-scheduler`)
@@ -283,7 +307,7 @@ else {
       const prior = JSON.parse(fs.readFileSync(processFile, 'utf8'))
       if (processIdentity(prior.pid) === prior.identity) throw new Error('Local acceptance server already running')
     }
-    record('serve', { outputs: ['data/demo.db', 'fixture/', 'server.json'], bind: '127.0.0.1' })
+    record('serve', { outputs: ['data/pg-fixture.json', 'fixture/', 'server.json'], bind: '127.0.0.1' })
     const { startSandbox } = await import('./company-sandbox.mjs')
     await startSandbox({ root, sandbox, record })
     fs.writeFileSync(

@@ -729,10 +729,12 @@ test('Step 4 ANT/CHAT/RESP/GEM table-driven canonicalization & fail-closed 400 a
     assert.doesNotMatch(serialized, /cch=deadbeef|You are Claude Code|\x1b\[31m|<identity>|<\/user_information>/)
     assert.match(serialized, /Promise<Identity>/)
     assert.match(serialized, /_client_toolSummary/)
-    assert.match(serialized, /<system-reminder>/)
+    assert.ok(first.calibration.mid_turn_reminder_folded >= 1, `${proto} must fold mid-turn developer reminder`)
+    assert.doesNotMatch(serialized, /<\/?system-reminder>/i, `${proto} must unwrap <system-reminder> shell tags`)
   }
 
-  // Exact 190,000B passes, 190,001B fails with details.reason === 'prompt_part_too_long'
+  // Default `truncate` policy allows 190,000B & 190,001B (delegated to CRAGGemini layered truncation)
+  // while keeping the 4 MiB OOM cap; explicit `reject` policy still enforces exact 190,000B.
   const exact190k = {
     model: 'gemini-4-neon',
     max_tokens: 64,
@@ -745,10 +747,25 @@ test('Step 4 ANT/CHAT/RESP/GEM table-driven canonicalization & fail-closed 400 a
     max_tokens: 64,
     messages: [{ role: 'user', content: 'a'.repeat(190_001) }],
   }
+  assert.doesNotThrow(() =>
+    validateAntigravityTargetAdmission('anthropic', over190k, { ir: parseInboundToGemini('anthropic', over190k) }),
+  )
   assert.throws(
     () =>
-      validateAntigravityTargetAdmission('anthropic', over190k, { ir: parseInboundToGemini('anthropic', over190k) }),
+      validateAntigravityTargetAdmission('anthropic', over190k, {
+        ir: parseInboundToGemini('anthropic', over190k),
+        routingOverrides: { prompt_overflow_policy: 'reject' },
+      }),
     (err) => err.status === 400 && err.details?.reason === 'prompt_part_too_long' && err.details?.limit === 190_000,
+  )
+  const over4m = {
+    model: 'gemini-4-neon',
+    max_tokens: 64,
+    messages: [{ role: 'user', content: 'a'.repeat(4 * 1024 * 1024 + 1) }],
+  }
+  assert.throws(
+    () => validateAntigravityTargetAdmission('anthropic', over4m, { ir: parseInboundToGemini('anthropic', over4m) }),
+    (err) => err.status === 400 && err.details?.reason === 'prompt_part_too_long' && err.details?.limit === 4_194_304,
   )
 
   // Table-driven 400 rejection cases across all 4 protocols
@@ -1384,7 +1401,7 @@ test('Step 4 E2E Parity Checklist P-01..P-10 over real Mock UDS kernel.sock (pas
   const rPtFb = await send('/v1/messages', pToolBody)
   assert.equal(rPtFb.json().content.filter((b) => b.type === 'tool_use').length, 1)
 
-  // P-08: /v1/responses multi-turn previous_response_id (same account 200 -> account switch delta 404 -> full history 200 + _r1)
+  // P-08: /v1/responses multi-turn previous_response_id (same account 200 -> account switch delta 404 -> full history 200 + fresh uncorrelated cs_<24hex>)
   udsScenario = 'default'
   useDirect = true
   forceAccountB = false
@@ -1428,8 +1445,13 @@ test('Step 4 E2E Parity Checklist P-01..P-10 over real Mock UDS kernel.sock (pas
     ],
   })
   assert.equal(rTurn3Full.status, 200)
-  assert.equal(udsRequests[udsRequests.length - 1].headers['x-craggemini-conversation-id'], `${baseConvId}_r1`)
-  assert.equal(udsRequests[udsRequests.length - 1].headers['x-craggemini-session-reset'], '1')
+  const turn3Uds = udsRequests[udsRequests.length - 1]
+  const turn3ConvId = turn3Uds.headers['x-craggemini-conversation-id']
+  assert.match(turn3ConvId, /^cs_[a-f0-9]{24}$/)
+  assert.notEqual(turn3ConvId, baseConvId)
+  assert.equal(turn3ConvId.startsWith(baseConvId), false)
+  assert.equal(turn3Uds.headers['x-craggemini-session-reset'], '1')
+  assert.equal(turn3Uds.body?.previous_response_id, undefined)
 })
 
 test('Antigravity cache metadata removal preserves opaque schemas, arguments and tool results', async () => {
@@ -1572,4 +1594,107 @@ test('Antigravity cache metadata removal also strips markers inside an inline to
     body,
     'idempotent',
   )
+})
+
+test('evaluateRawSseFastPathParity enforces all 10 raw-SSE blockers and capability unlocks', async () => {
+  const { evaluateRawSseFastPathParity } = await import('../../src/lib/protocol/handle-protocol.mjs')
+
+  assert.deepEqual(evaluateRawSseFastPathParity({ stream: true, protocol: 'anthropic.messages', toolNames: {} }), {
+    eligible: true,
+    blockers: [],
+  })
+
+  assert.deepEqual(evaluateRawSseFastPathParity({ stream: false }), {
+    eligible: false,
+    blockers: ['non_streaming_request'],
+  })
+  assert.deepEqual(evaluateRawSseFastPathParity({ protocol: 'openai.chat' }), {
+    eligible: false,
+    blockers: ['protocol_not_anthropic_messages'],
+  })
+  assert.deepEqual(evaluateRawSseFastPathParity({ protocol: 'anthropic.messages', apiNonAnthropic: true }), {
+    eligible: false,
+    blockers: ['protocol_not_anthropic_messages'],
+  })
+  assert.deepEqual(evaluateRawSseFastPathParity({ replayScope: 'sess:1' }), {
+    eligible: false,
+    blockers: ['replay_tracking_active'],
+  })
+  assert.deepEqual(evaluateRawSseFastPathParity({ slotRewrite: { vmId: 'vm-1' } }), {
+    eligible: false,
+    blockers: ['slot_rewrite_active'],
+  })
+  assert.deepEqual(evaluateRawSseFastPathParity({ toolIdKey: 'key-1' }), {
+    eligible: false,
+    blockers: ['tool_id_restore_active'],
+  })
+  assert.deepEqual(evaluateRawSseFastPathParity({ toolNames: { mcp_x: 'x' } }), {
+    eligible: false,
+    blockers: ['tool_name_restore_active'],
+  })
+  assert.deepEqual(evaluateRawSseFastPathParity({ personaResponseMask: { active: true } }), {
+    eligible: false,
+    blockers: ['persona_mask_active'],
+  })
+  assert.deepEqual(evaluateRawSseFastPathParity({ personaHideTokens: 64 }), {
+    eligible: false,
+    blockers: ['persona_token_hide_active'],
+  })
+
+  // strictPassthrough alone (without panelDiagnostics) MUST still block when errorRemapperActive is true
+  assert.deepEqual(
+    evaluateRawSseFastPathParity({ errorRemapperActive: true, strictPassthrough: true, panelDiagnostics: false }),
+    {
+      eligible: false,
+      blockers: ['error_remapper_active'],
+    },
+  )
+  assert.deepEqual(
+    evaluateRawSseFastPathParity({ errorRemapperActive: true, strictPassthrough: true, panelDiagnostics: true }),
+    {
+      eligible: true,
+      blockers: [],
+    },
+  )
+  assert.deepEqual(evaluateRawSseFastPathParity({ redactionEnabled: true }), {
+    eligible: false,
+    blockers: ['redaction_active'],
+  })
+
+  const allCaps = [
+    'protocol_transcode',
+    'replay_tracking',
+    'slot_rewrite',
+    'tool_id_restore',
+    'tool_name_restore',
+    'persona_mask',
+    'persona_token_hide',
+    'error_remapper',
+    'redaction',
+  ]
+  const heavyInputs = {
+    stream: true,
+    protocol: 'openai.responses',
+    apiNonAnthropic: true,
+    replayScope: 'sess:1',
+    slotRewrite: { vmId: 'vm-1' },
+    toolIdKey: 'k1',
+    toolNames: { a: 'b' },
+    personaResponseMask: { active: true },
+    personaHideTokens: 32,
+    errorRemapperActive: true,
+    redactionEnabled: true,
+  }
+  assert.deepEqual(evaluateRawSseFastPathParity({ ...heavyInputs, rustCapabilities: allCaps }), {
+    eligible: true,
+    blockers: [],
+  })
+  assert.deepEqual(evaluateRawSseFastPathParity({ ...heavyInputs, rustCapabilities: new Set(allCaps) }), {
+    eligible: true,
+    blockers: [],
+  })
+  assert.deepEqual(evaluateRawSseFastPathParity({ ...heavyInputs, stream: false, rustCapabilities: allCaps }), {
+    eligible: false,
+    blockers: ['non_streaming_request'],
+  })
 })

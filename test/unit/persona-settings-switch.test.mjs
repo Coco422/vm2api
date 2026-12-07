@@ -60,7 +60,11 @@ function envText(out) {
 
 function envTextAt(out) {
   const sys = Array.isArray(out.system) ? out.system : []
-  const block = sys.find((b) => String(b?.text || '').includes('# Environment'))
+  const block = sys.find(
+    (b) =>
+      String(b?.text || '').includes('# Environment') &&
+      !String(b?.text || '').startsWith('When you use a pronoun for someone'),
+  )
   return String(block?.text || '')
 }
 
@@ -133,8 +137,10 @@ test('settings save rewrite/official_prompt/overwrite/zero/none hot-reads withou
 
     persistSettings(file, { persona_inject: 'official_prompt', persona_park: true })
     const official = applyFromSettings(file)
-    assert.equal(official.system.length, 2)
+    assert.equal(official.system.length, 4)
     assert.equal(official.system[1].text, CRS_OFFICIAL_CLI_SYSTEM)
+    assert.equal(official.system[2].text, '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__')
+    assert.equal(official.system[3].text.startsWith('When you use a pronoun for someone'), true)
     assert.ok(!official.system.some((b) => String(b?.text || '').includes(DEFAULT_AGENT_STANDING)))
     assert.ok(!official.system.some((b) => b?.text === CRS_AGENT_EXPANSION))
     assert.equal(envTextAt(official), '')
@@ -155,7 +161,7 @@ test('settings save rewrite/official_prompt/overwrite/zero/none hot-reads withou
     const zero = applyFromSettings(file)
     assert.equal(zero.system.length, 1)
     assert.match(zero.system[0].text, /x-anthropic-billing-header:/)
-    assert.match(zero.system[0].text, /prompt_version=<You are Claude Code, Anthropic's official CLI for Claude\.>/)
+    assert.match(zero.system[0].text, /prompt=<You are Claude Code, Anthropic's official CLI for Claude\.>/)
     assert.ok(!zero.system.some((b) => b?.text === CRS_EMPTY_IDENTITY_TEXT))
     assert.ok(!JSON.stringify(zero).includes('# Environment'))
     assert.ok(!zero.system.some((b) => b?.text === CRS_AGENT_EXPANSION))
@@ -191,7 +197,7 @@ test('persona_agent does not change zero; leftover rewrite agent does not flip d
     persistSettings(file, { persona_inject: 'zero', persona_agent: 'default' })
     const zeroDefault = applyFromSettings(file)
     assert.equal(zeroDefault.system.length, 1)
-    assert.match(zeroDefault.system[0].text, /prompt_version=</)
+    assert.match(zeroDefault.system[0].text, /\bprompt=</)
 
     persistSettings(file, { persona_inject: 'zero', persona_agent: 'rewrite' })
     const full = applyFromSettings(file)
@@ -294,9 +300,9 @@ test('official_prompt puts standing before the 303 harness when enabled and move
       ...UNOFFICIAL,
       system: [{ type: 'text', text: CRS_OFFICIAL_AGENT_PROMPT }],
     })
-    assert.equal(withAgent.system.length, 4)
+    assert.equal(withAgent.system.length, 5)
     assert.equal(withAgent.system[2].text, `${DEFAULT_AGENT_STANDING}\n${OFFICIAL_303_HARNESS}`)
-    assert.deepEqual(withAgent.system[2].cache_control, { type: 'ephemeral', scope: 'global' })
+    assert.deepEqual(withAgent.system[2].cache_control, { type: 'ephemeral' })
     assert.equal(JSON.stringify(withAgent).includes(CRS_OFFICIAL_AGENT_PROMPT.slice(0, 60)), false)
     assert.match(roleSystemEnv(withAgent), /^# Environment\n/)
 
@@ -304,7 +310,7 @@ test('official_prompt puts standing before the 303 harness when enabled and move
       ...UNOFFICIAL,
       system: '你是一个高速收费员。',
     })
-    assert.equal(withLeftover.system.length, 4)
+    assert.equal(withLeftover.system.length, 5)
     assert.ok(!withLeftover.system.some((b) => b?.text === CRS_AGENT_EXPANSION))
     assert.ok(!withLeftover.system.some((b) => String(b?.text || '').includes('你是一个高速收费员。')))
     assert.ok(

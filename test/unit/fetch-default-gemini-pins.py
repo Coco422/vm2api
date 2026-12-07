@@ -12,6 +12,8 @@ import hashlib
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
@@ -22,12 +24,17 @@ impl = module_from_spec(spec)
 spec.loader.exec_module(impl)
 
 MANIFEST = ROOT / "deploy/payload.json"
-RELEASE_PREFIX = "https://github.com/dofastted/vm2api/releases/download/"
+RELEASE_PREFIX = "https://dl.vm2api.org/v1/download/craggemini/linux-amd64/"
 
 
-def shipped_tag():
-    with MANIFEST.open(encoding="utf-8") as stream:
-        return json.load(stream)["geminiDefaultLinuxAmd64"]["tag"]
+def legacy_default():
+    return {
+        "tag": "payload-2030.01.02-gemini-9.8.7",
+        "assets": {
+            name: {"size": 1, "sha256": "a" * 64}
+            for name in impl.NATIVE_ASSETS
+        },
+    }
 
 
 def write_manifest(directory, default):
@@ -36,19 +43,38 @@ def write_manifest(directory, default):
     return path
 
 
-def test_derives_the_shipped_tag():
-    """The regression itself: whatever the manifest pins is what gets fetched."""
-    tag = shipped_tag()
-    pins = impl.read_pins(MANIFEST)
-    assert pins["release"] == RELEASE_PREFIX + tag, pins["release"]
-    assert tag.endswith("-" + pins["version"]), (tag, pins["version"])
-    assert set(pins["assets"]) == set(impl.NATIVE_ASSETS), sorted(pins["assets"])
+def test_shipped_manifest_is_local_only_and_keeps_public_key_trust():
+    data = json.loads(MANIFEST.read_text())
+    assert "geminiDefaultLinuxAmd64" not in data
+    pin = data["geminiPublicKeyPin"]
+    assert pin["crag-license-public.pem"] == {
+        "size": 113,
+        "sha256": "f6e3ef3a50fd49abd4ce3519db512af74fc438b47b1bbec83f6602ebe4b3930a",
+    }
+    assert pin["issuer_public_key_id"] == "f9572077c22c290ce6e38df9f89d6da82bae08a84542645f2a9f67dff69e01c4"
+    assert hashlib.sha256(pin["issuer_public_key_pem"].encode("utf-8")).hexdigest() == pin["crag-license-public.pem"]["sha256"]
+    assert "tag" not in pin and "assets" not in pin
+    # The only Gemini metadata is the trust anchor, never a public download descriptor.
+    remainder = {key: value for key, value in data.items() if key != "geminiPublicKeyPin"}
+    assert "gemini" not in json.dumps(remainder).lower()
+
+
+def test_missing_default_exits_with_local_source_guidance_without_traceback():
+    with tempfile.TemporaryDirectory() as directory:
+        result = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "scripts/fetch-default-gemini.py"),
+             "--manifest", str(MANIFEST), "--dest", str(Path(directory) / "payload"),
+             "--subscription-dir", str(Path(directory) / "no-sub")],
+            capture_output=True, text=True, timeout=10,
+        )
+    assert result.returncode == 3, (result.returncode, result.stdout, result.stderr)
+    assert "gemini_purchase_required" in result.stderr, result.stderr
+    assert "Traceback" not in result.stderr, result.stderr
 
 
 def test_follows_the_manifest_to_a_different_version():
     """No constant left to drift: a manifest naming another release is honoured."""
-    with MANIFEST.open(encoding="utf-8") as stream:
-        default = json.load(stream)["geminiDefaultLinuxAmd64"]
+    default = legacy_default()
     moved = dict(default, tag="payload-2030.01.02-gemini-9.8.7")
     with tempfile.TemporaryDirectory() as directory:
         pins = impl.read_pins(write_manifest(directory, moved))
@@ -72,8 +98,7 @@ def test_rejects_tags_that_are_not_release_tags():
     )
     for tag in accepted:
         assert impl.TAG_PATTERN.fullmatch(tag), tag
-    with MANIFEST.open(encoding="utf-8") as stream:
-        default = json.load(stream)["geminiDefaultLinuxAmd64"]
+    default = legacy_default()
     for tag in refused:
         with tempfile.TemporaryDirectory() as directory:
             path = write_manifest(directory, dict(default, tag=tag))
@@ -86,8 +111,7 @@ def test_rejects_tags_that_are_not_release_tags():
 
 def test_still_requires_the_five_pinned_assets():
     """Deriving the tag must not have loosened the asset and digest checks."""
-    with MANIFEST.open(encoding="utf-8") as stream:
-        default = json.load(stream)["geminiDefaultLinuxAmd64"]
+    default = legacy_default()
     short = {name: pin for name, pin in list(default["assets"].items())[:4]}
     broken = dict(default["assets"])
     broken["manifest.json"] = {"size": 11, "sha256": "not-a-digest"}
@@ -222,16 +246,124 @@ def test_prepare_remote_tag_rejects_missing_member_digest():
     raise AssertionError("prepare_remote_tag accepted manifest missing libagy_bridge.so digest")
 
 
-def test_prepare_remote_tag_rejects_mismatched_pubkey_or_agy():
-    """Mismatched crag-license-public.pem or agy digests in remote manifest must fail."""
-    bad_hex = "0" * 64
-    for key in ("crag-license-public.pem", "agy"):
+def test_prepare_remote_tag_rejects_mismatched_pubkey_or_invalid_agy():
+    """Mismatched crag-license-public.pem or malformed agy digest in remote manifest must fail."""
+    try:
+        _run_remote_tag_case(lambda m: {**m, "crag-license-public.pem": "0" * 64})
+    except RuntimeError as error:
+        assert "pinned trust checks" in str(error), str(error)
+    else:
+        raise AssertionError("prepare_remote_tag accepted mismatched crag-license-public.pem digest")
+
+    try:
+        _run_remote_tag_case(lambda m: {**m, "agy": "not-a-hex-digest"})
+    except RuntimeError as error:
+        assert "pinned trust checks" in str(error), str(error)
+    else:
+        raise AssertionError("prepare_remote_tag accepted malformed agy digest")
+
+    # Dynamic agy binding: a newer valid 64-hex agy digest in manifest (or omitted) is accepted.
+    version, files, _ = _run_remote_tag_case(lambda m: {**m, "agy": "a" * 64})
+    assert version == "0.4.7" and "agy" in files
+    version2, files2, _ = _run_remote_tag_case(lambda m: {k: v for k, v in m.items() if k != "agy"})
+    assert version2 == "0.4.7" and "agy" in files2
+
+
+def test_resolve_latest_agy_manifest_and_upgrade_in_place():
+    """Dynamic agy updater validates manifest URL/SHA-512 and atomically upgrades + patches agy."""
+    import tarfile
+
+    agy_bin = b"fake-agy-1.5.20-payload"
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+        info = tarfile.TarInfo(name="antigravity")
+        info.size = len(agy_bin)
+        tf.addfile(info, io.BytesIO(agy_bin))
+    tar_bytes = tar_buf.getvalue()
+    sha512_hex = hashlib.sha512(tar_bytes).hexdigest()
+    archive_url = "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.20-6722198040346624/linux-x64/cli_linux_x64.tar.gz"
+    manifest_bytes = json.dumps(
+        {"version": "1.5.20", "url": archive_url, "sha512": sha512_hex}
+    ).encode("utf-8")
+
+    # Untrusted host in manifest must fail closed.
+    bad_manifest = json.dumps(
+        {"version": "1.5.20", "url": "https://evil.example/cli_linux_x64.tar.gz", "sha512": sha512_hex}
+    ).encode("utf-8")
+    try:
+        impl.resolve_latest_agy_manifest(_FakeOpener({impl.AGY_MANIFEST_URL: bad_manifest}))
+    except RuntimeError as error:
+        assert "untrusted agy archive URL" in str(error), str(error)
+    else:
+        raise AssertionError("resolve_latest_agy_manifest accepted untrusted host")
+
+    # Happy path: upgrade_agy_in_place downloads, verifies SHA-512, extracts, patches, and replaces atomically.
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = Path(tmp) / "agy"
+        dest.write_bytes(b"old-agy-1.5.9")
+        patched_paths = []
+        opener = _FakeOpener({impl.AGY_MANIFEST_URL: manifest_bytes, archive_url: tar_bytes})
+        ver, changed = impl.upgrade_agy_in_place(
+            dest,
+            opener=opener,
+            patch_agy=lambda p: patched_paths.append(p.name) or {"changed": True, "state": "patched"},
+        )
+        assert ver == "1.5.20" and changed is True
+        assert dest.read_bytes() == agy_bin
+        assert patched_paths == ["agy"]
+
+
+def test_agy_manifest_url_checks_each_reject_on_their_own():
+    """Every rule in the agy archive URL allowlist must reject independently (#2328 review)."""
+    good = (
+        "https://storage.googleapis.com/antigravity-public/antigravity-cli/"
+        "1.5.20-1/linux-x64/cli_linux_x64.tar.gz"
+    )
+
+    def resolve(url):
+        body = json.dumps({"version": "1.5.20", "url": url, "sha512": "a" * 128}).encode("utf-8")
+        return impl.resolve_latest_agy_manifest(_FakeOpener({impl.AGY_MANIFEST_URL: body}))
+
+    assert resolve(good)["url"] == good
+    # Each variant violates exactly one rule, so removing any single check must fail this test.
+    variants = {
+        "host": good.replace("storage.googleapis.com", "evil.example"),
+        "scheme": good.replace("https://", "http://"),
+        "username": good.replace("https://", "https://user@"),
+        "password": good.replace("https://", "https://:pw@"),
+        "port": good.replace("storage.googleapis.com", "storage.googleapis.com:8443"),
+        "query": good + "?x=1",
+        "fragment": good + "#x",
+        "prefix": good.replace("/antigravity-public/antigravity-cli/", "/antigravity-public/other/"),
+        "suffix": good.replace("cli_linux_x64.tar.gz", "cli_linux_x64.zip"),
+        "traversal": good.replace("/1.5.20-1/", "/../1.5.20-1/"),
+    }
+    for label, url in variants.items():
         try:
-            _run_remote_tag_case(lambda m, target=key: {**m, target: bad_hex})
+            resolve(url)
         except RuntimeError as error:
-            assert "pinned trust checks" in str(error), str(error)
-            continue
-        raise AssertionError(f"prepare_remote_tag accepted mismatched {key} digest")
+            assert "untrusted agy archive URL" in str(error), (label, str(error))
+        else:
+            raise AssertionError(f"agy manifest URL accepted despite bad {label}: {url}")
+
+
+def test_agy_archive_download_fails_closed_on_sha512_mismatch():
+    """A tampered archive must be rejected and must not be left on disk (#2328 review)."""
+    url = (
+        "https://storage.googleapis.com/antigravity-public/antigravity-cli/"
+        "1.5.20-1/linux-x64/cli_linux_x64.tar.gz"
+    )
+    tampered = b"not-the-archive-the-manifest-described"
+    manifest = {"version": "1.5.20", "url": url, "sha512": hashlib.sha512(b"the real archive").hexdigest()}
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = Path(tmp) / "cli_linux_x64.tar.gz"
+        try:
+            impl.download_agy_archive(_FakeOpener({url: tampered}), manifest, dest)
+        except RuntimeError as error:
+            assert "SHA-512 does not match" in str(error), str(error)
+        else:
+            raise AssertionError("agy archive with the wrong SHA-512 was accepted")
+        assert not dest.exists()
 
 
 def test_prepare_pinned_reuses_verified_agy_and_skips_gcs_download():
@@ -282,6 +414,66 @@ def test_prepare_pinned_reuses_verified_agy_and_skips_gcs_download():
             assert verified == [(sorted([*impl.NATIVE_ASSETS, "agy"]), "0.4.13")]
     finally:
         impl.AGY_BINARY_SHA256 = orig_agy_sha
+
+
+def test_prepare_downloaded_agy_cache_can_be_reused_offline():
+    """A fresh default cache must pass the next prepare without any downloads."""
+    import tarfile
+
+    agy_bytes = b"downloaded-agy-fixture"
+    archive_buffer = io.BytesIO()
+    with tarfile.open(fileobj=archive_buffer, mode="w:gz") as archive:
+        member = tarfile.TarInfo("antigravity")
+        member.size = len(agy_bytes)
+        archive.addfile(member, io.BytesIO(agy_bytes))
+    archive_bytes = archive_buffer.getvalue()
+    archive_url = (
+        "https://storage.googleapis.com/antigravity-public/antigravity-cli/"
+        "1.5.20-1/linux-x64/cli_linux_x64.tar.gz"
+    )
+    release_url = RELEASE_PREFIX + "payload-2026.11.30-gemini-0.5.7"
+    native_bytes = {name: name.encode("ascii") for name in impl.NATIVE_ASSETS}
+    pins = {
+        "version": "0.5.7",
+        "release": release_url,
+        "assets": {
+            name: {"size": len(raw), "sha256": _sha256_hex(raw)}
+            for name, raw in native_bytes.items()
+        },
+    }
+    assets_by_url = {f"{release_url}/{name}": raw for name, raw in native_bytes.items()}
+    assets_by_url[archive_url] = archive_bytes
+    assets_by_url[impl.AGY_MANIFEST_URL] = json.dumps({
+        "version": "1.5.20",
+        "url": archive_url,
+        "sha512": hashlib.sha512(archive_bytes).hexdigest(),
+    }).encode("utf-8")
+    verified = []
+
+    def verify(stage, version):
+        assert (stage / "agy").read_bytes() == agy_bytes
+        verified.append(version)
+
+    # Match the CLI's private creation mask. Signature validation is stubbed;
+    # download digests, extraction, permissions and cached validation are real.
+    old_umask = os.umask(0o077)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "cache"
+            impl.prepare(dest, pins, opener=_FakeOpener(assets_by_url), verify=verify)
+            assert os.access(dest / "agy", os.X_OK)
+            impl.prepare(dest, pins, opener=_FakeOpener({}), verify=verify)
+            assert verified == ["0.5.7", "0.5.7"]
+            # Reusing a cache must still reject newly granted group write access.
+            os.chmod(dest / "agy", 0o720)
+            try:
+                impl.prepare(dest, pins, opener=_FakeOpener({}), verify=verify)
+            except RuntimeError as error:
+                assert "have no group/other access" in str(error)
+            else:
+                raise AssertionError("prepare accepted a group-writable cached agy")
+    finally:
+        os.umask(old_umask)
 
 
 def test_download_retries_transient_error_but_not_digest_mismatch():
@@ -336,4 +528,4 @@ def test_download_retries_transient_error_but_not_digest_mismatch():
 for name, case in sorted(globals().items()):
     if name.startswith("test_"):
         case()
-print("fetch-default-gemini pin derivation verified")
+print(f"fetch-default-gemini: {sum(name.startswith('test_') for name in globals())} tests passed")

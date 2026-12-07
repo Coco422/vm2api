@@ -404,6 +404,22 @@ try:
 finally:
     host_mod.check_root_owned = orig_check
 
+# agy context overflow ("maxMessageTokens must be positive") and craggemini 0.6.12
+# direct HTTP 400 context_length_exceeded are non-failover 400s, whatever the wrapper status says.
+for _ctx_status, _ctx_payload, _expect_substr in (
+    (502, {"code": "acp_executor_error", "message": "agent executor error: generating and executing: serializing trajectory: maxMessageTokens must be positive, got 0"}, "maxMessageTokens"),
+    (502, {"code": "upstream_http", "upstream_status": 502, "retryable": True, "failoverable": True, "message": "Agent execution terminated due to error. serializing trajectory: maxMessageTokens must be positive, got 0"}, "maxMessageTokens"),
+    (400, {"code": "context_length_exceeded", "error": "The input token count exceeds the maximum number of tokens allowed for this model.", "retryable": False, "failoverable": False}, "input token count exceeds"),
+    (502, {"code": "context_length_exceeded", "retryable": True, "failoverable": True, "message": "Context length exceeded"}, "Context length exceeded"),
+):
+    _ctx_err = native._map_worker_error(_ctx_status, _ctx_payload)
+    assert _ctx_err.code == "gemini_invalid_request", _ctx_err.code
+    assert _ctx_err.status == 400 and _ctx_err.upstream_status == 400, (_ctx_err.status, _ctx_err.upstream_status)
+    assert _ctx_err.retryable is False and _ctx_err.failoverable is False
+    assert _expect_substr in _ctx_err.message
+    if _ctx_payload.get("code") == "context_length_exceeded":
+        assert _ctx_err.worker_code == "context_length_exceeded", _ctx_err.worker_code
+
 # Error mapping checks for all CRAG upstream_status codes
 assert native._map_worker_error(502, {"code": "upstream_http", "upstream_status": 429}).code == "gemini_quota_exhausted"
 assert native._map_worker_error(502, {"code": "upstream_http", "upstream_status": 403}).code == "gemini_location_unsupported"
@@ -975,6 +991,310 @@ for nf_code in ("conversation_not_found", "resume_not_found", "mcp_slot_not_foun
         False,
         False,
     )
+
+# #2436: prompt_part_too_long forwards strict safe-int (limit, actual) from top-level or nested error,
+# rejecting bools, floats, unsafe ints, partial pairs, and non-prompt_part_too_long codes.
+mapped_ppl_top = native.mapCragWorkerError(
+    400,
+    {
+        "code": "prompt_part_too_long",
+        "error": "prompt exceeds limit",
+        "limit": 190000,
+        "actual": 196215,
+    },
+)
+assert (mapped_ppl_top.status, mapped_ppl_top.code, mapped_ppl_top.worker_code) == (
+    400,
+    "gemini_invalid_request",
+    "prompt_part_too_long",
+)
+assert (mapped_ppl_top.limit, mapped_ppl_top.actual) == (190000, 196215)
+
+mapped_ppl_nested = native.mapCragWorkerError(
+    400,
+    {
+        "error": {
+            "code": "prompt_part_too_long",
+            "message": "nested prompt exceeds limit",
+            "limit": 190000,
+            "actual": 196215,
+        }
+    },
+)
+assert (mapped_ppl_nested.limit, mapped_ppl_nested.actual) == (190000, 196215)
+
+for bad_bounds_payload in (
+    {"code": "prompt_part_too_long", "error": "bool limit", "limit": True, "actual": 196215},
+    {"code": "prompt_part_too_long", "error": "bool actual", "limit": 190000, "actual": False},
+    {"code": "prompt_part_too_long", "error": "float", "limit": 190000.0, "actual": 196215},
+    {"code": "prompt_part_too_long", "error": "partial", "limit": 190000},
+    {"code": "prompt_part_too_long", "error": "unsafe", "limit": 190000, "actual": 2**53},
+    {"code": "invalid_messages", "error": "wrong code", "limit": 190000, "actual": 196215},
+):
+    bad_mapped = native.mapCragWorkerError(400, bad_bounds_payload)
+    assert (bad_mapped.limit, bad_mapped.actual) == (None, None), bad_bounds_payload
+
+# Verify real scripts/gemini-host.py Host._emit_json_error + ControlHandler.send_json_error JSON bytes.
+import io as _io
+
+host_spec = spec_from_file_location("gemini_host_mod_2436", ROOT / "scripts/gemini-host.py")
+host_mod = module_from_spec(host_spec)
+host_spec.loader.exec_module(host_mod)
+
+
+def _capture_host_error(**emit_kwargs):
+    ch = host_mod.ControlHandler.__new__(host_mod.ControlHandler)
+    ch._headers_sent = False
+    ch.wfile = _io.BytesIO()
+    ch.send_response = lambda _status: None
+    ch.send_header = lambda _k, _v: None
+    ch.end_headers = lambda: None
+    host_mod.Host._emit_json_error(ch, 400, "gemini_invalid_request", "too long", **emit_kwargs)
+    return json.loads(ch.wfile.getvalue().decode("utf-8"))
+
+
+emitted_ok = _capture_host_error(
+    worker_code="prompt_part_too_long",
+    retryable=False,
+    failoverable=False,
+    limit=190000,
+    actual=196215,
+)
+assert emitted_ok["worker_code"] == "prompt_part_too_long"
+assert emitted_ok["limit"] == 190000
+assert emitted_ok["actual"] == 196215
+assert type(emitted_ok["limit"]) is int and type(emitted_ok["actual"]) is int
+
+for bad_emit in (
+    {"limit": True, "actual": 196215},
+    {"limit": 190000, "actual": False},
+    {"limit": 190000, "actual": None},
+    {"limit": 190000, "actual": 2**53},
+):
+    emitted_bad = _capture_host_error(worker_code="prompt_part_too_long", **bad_emit)
+    assert "limit" not in emitted_bad and "actual" not in emitted_bad, bad_emit
+
+# Verify transport-reset -> *_hr1 reconnect -> cancel_infer targets *_hr1 (mid-stream AND during header wait)
+# across both DaemonShard and NativeSession paths.
+with tempfile.TemporaryDirectory() as _hr1_dir:
+    _hr1_sock = os.path.join(_hr1_dir, "kernel.sock")
+    _hr1_tok = "b" * 64
+    _hr1_seen_posts = []
+    _hr1_seen_cancels = []
+    _hr1_stream_open = threading.Event()
+    _hr1_hdr_wait_open = threading.Event()
+    _hr1_release_hold = threading.Event()
+
+    class _Hr1Handler(socketserver.StreamRequestHandler):
+        def handle(self):
+            req_line = self.rfile.readline().decode("ascii", "replace").strip()
+            if not req_line:
+                return
+            hdrs = {}
+            while True:
+                line = self.rfile.readline()
+                if line in (b"\r\n", b"\n", b""):
+                    break
+                k, _, v = line.decode("ascii", "replace").partition(":")
+                hdrs[k.lower()] = v.strip()
+            method, path, _ = req_line.split(" ", 2)
+            if method == "GET" and path == "/internal/health":
+                body = b'{"ready":true,"native_pid":42,"pool":{"enabled":true,"ready":true}}'
+                self.wfile.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                    + str(len(body)).encode()
+                    + b"\r\nConnection: close\r\n\r\n"
+                    + body
+                )
+                return
+            length = int(hdrs.get("content-length", "0"))
+            payload = json.loads(self.rfile.read(length)) if length else {}
+            if method == "POST" and path.endswith("/cancel"):
+                rid = payload.get("request_id")
+                _hr1_seen_cancels.append((path, rid))
+                if isinstance(rid, str) and rid.endswith("_hr1"):
+                    _hr1_release_hold.set()
+                body = b'{"cancelled":true}'
+                self.wfile.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                    + str(len(body)).encode()
+                    + b"\r\nConnection: close\r\n\r\n"
+                    + body
+                )
+                return
+            if method == "POST" and path.endswith("/messages"):
+                rid = payload.get("request_id")
+                _hr1_seen_posts.append((path, rid))
+                if not str(rid).endswith("_hr1"):
+                    # Simulate transport reset after worker receives initial request_id
+                    return
+                if str(rid).startswith("req-hdr-wait"):
+                    # Block BEFORE sending response headers until *_hr1 cancel arrives
+                    _hr1_hdr_wait_open.set()
+                    _hr1_release_hold.wait(timeout=3.0)
+                    return
+                self.wfile.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\n\r\n"
+                )
+                self.wfile.write(
+                    b'data: {"candidates":[{"content":{"parts":[{"text":"chunk-1"}]}}]}\n\n'
+                )
+                self.wfile.flush()
+                _hr1_release_hold.wait(timeout=3.0)
+                return
+
+    class _StreamCaptureHandler:
+        def __init__(self):
+            self._headers_sent = False
+            self.chunks = []
+            self.json_err = None
+
+        def begin_sse(self):
+            self._headers_sent = True
+
+        def write_sse_chunk(self, data):
+            self.chunks.append(data)
+            _hr1_stream_open.set()
+        def send_json_error(self, status, code=None, message=None, **_kw):
+            self._headers_sent = True
+            self.json_err = (status, code, message)
+
+    _hr1_srv = UnixHTTPServer(_hr1_sock, _Hr1Handler)
+    _hr1_thr = threading.Thread(target=_hr1_srv.serve_forever, daemon=True)
+    _hr1_thr.start()
+    _orig_check_root_hr1 = host_mod.check_root_owned
+    host_mod.check_root_owned = lambda *_a: None
+    try:
+        _hr1_host = host_mod.Host.__new__(host_mod.Host)
+        _hr1_host.lock = threading.Lock()
+        _hr1_host._session_locks = {}
+        _hr1_host.active_infers = {}
+        _hr1_host.daemon_shards = {}
+        _hr1_host.native_sessions = {}
+        _hr1_host.runtime_policy = {"daemon_fault_isolation": True, "accounts_per_daemon": 25}
+        _hr1_host._expose_direct_socket = lambda _w: None
+        _hr1_host._clear_shard_fault = lambda _sid: None
+        _hr1_host._redact_bytes = lambda b, _c: b
+        _hr1_host._emit_json_error = lambda h, status, code, msg, **_kw: h.send_json_error(status, code, msg)
+
+        # 1) DaemonShard: transport reset -> *_hr1 SSE stream -> cancel_infer cancels *_hr1
+        _shard = host_mod.CragDaemonShard.__new__(host_mod.CragDaemonShard)
+        _shard.host = _hr1_host
+        _shard.shard_id = "s0-test"
+        _shard.native_dir = Path(_hr1_dir)
+        _shard.native_token = _hr1_tok
+        _shard._ever_ready = True
+        _shard._health_failures = 0
+        _shard._last_health = {"ok": True, "ready": True}
+        _shard.is_alive = lambda: True
+        _shard.is_severely_unhealthy = lambda: False
+        _shard.read_exit_detail = lambda: None
+        _shard.health = lambda timeout=0.5: {"ok": True, "ready": True}
+        _hr1_host._use_sharded_daemon = lambda: True
+        _hr1_host._acquire_shard_for_account = lambda _ctx: (_shard, "s0-test")
+
+        def _run_cancel_case(env_id, outer_req_id, wait_evt):
+            _hr1_seen_posts.clear()
+            _hr1_seen_cancels.clear()
+            _hr1_stream_open.clear()
+            _hr1_hdr_wait_open.clear()
+            _hr1_release_hold.clear()
+            entry = {
+                "request_id": outer_req_id,
+                "cancel_event": threading.Event(),
+                "cancel_fn": None,
+            }
+            _hr1_host.active_infers[env_id] = {outer_req_id: entry}
+            ctx = {
+                "identifier": env_id,
+                "entry": entry,
+                "auth": ((), b""),
+                "model": "gemini-test",
+                "request_id": outer_req_id,
+                "native_body": {
+                    "model": "gemini-test",
+                    "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                },
+            }
+            cap = _StreamCaptureHandler()
+            out = []
+            t = threading.Thread(
+                target=lambda: out.append(_hr1_host._stream_native_infer(ctx, cap)),
+                daemon=True,
+            )
+            t.start()
+            assert wait_evt.wait(timeout=3.0), f"stream did not reach target phase for {outer_req_id}"
+            t0 = time.monotonic()
+            assert _hr1_host.cancel_infer(env_id, outer_req_id) is True
+            t.join(timeout=2.0)
+            elapsed = time.monotonic() - t0
+            assert not t.is_alive(), f"_stream_native_infer hung after cancel_infer ({outer_req_id})"
+            assert elapsed < 1.5, f"cancel took too long ({elapsed:.3f}s)"
+            assert out == [("cancelled", "gemini_inference_cancelled")], out
+            return list(_hr1_seen_posts), list(_hr1_seen_cancels), cap
+
+        posts_1, cancels_1, cap_1 = _run_cancel_case("acc1", "req-retry-shard", _hr1_stream_open)
+        assert [r for _, r in posts_1] == ["req-retry-shard", "req-retry-shard_hr1"], posts_1
+        assert cancels_1 == [
+            ("/internal/v1/accounts/acc1/cancel", "req-retry-shard"),
+            ("/internal/v1/accounts/acc1/cancel", "req-retry-shard_hr1"),
+        ], cancels_1
+        assert len(cap_1.chunks) == 1
+
+        # 2) DaemonShard header-wait phase: transport reset -> *_hr1 blocked before headers -> cancel_infer cancels *_hr1
+        posts_2, cancels_2, cap_2 = _run_cancel_case("acc1", "req-hdr-wait", _hr1_hdr_wait_open)
+        assert [r for _, r in posts_2] == ["req-hdr-wait", "req-hdr-wait_hr1"], posts_2
+        assert cancels_2 == [
+            ("/internal/v1/accounts/acc1/cancel", "req-hdr-wait"),
+            ("/internal/v1/accounts/acc1/cancel", "req-hdr-wait_hr1"),
+        ], cancels_2
+        assert cap_2.json_err[0] == 499 and cap_2.json_err[1] == "gemini_inference_cancelled", cap_2.json_err
+
+        # 3) Resident NativeSession: transport reset -> *_hr1 SSE stream -> cancel_infer cancels *_hr1
+        _sess = host_mod.NativeSession.__new__(host_mod.NativeSession)
+        _sess.host = _hr1_host
+        _sess.native_dir = Path(_hr1_dir)
+        _sess.native_token = _hr1_tok
+        _sess.model = "gemini-test"
+        _sess.native_diagnostic = None
+        _sess._ever_ready = True
+        _sess._health_failures = 0
+        _sess._last_health = {"ok": True, "ready": True}
+        _sess.is_alive = lambda: True
+        _sess.is_severely_unhealthy = lambda: False
+        _sess.read_exit_detail = lambda: None
+        _sess.health = lambda timeout=0.5: {"ok": True, "ready": True}
+        _hr1_host._use_sharded_daemon = lambda: False
+        _hr1_host._acquire_native_session = lambda _ctx: _sess
+
+        posts_3, cancels_3, cap_3 = _run_cancel_case("acc1", "req-retry-sess", _hr1_stream_open)
+        assert [r for _, r in posts_3] == ["req-retry-sess", "req-retry-sess_hr1"], posts_3
+        assert cancels_3 == [
+            ("/internal/v1/cancel", "req-retry-sess"),
+            ("/internal/v1/cancel", "req-retry-sess_hr1"),
+        ], cancels_3
+        assert len(cap_3.chunks) == 1
+
+        # 4) NativeSession diagnostic header-wait loop: transport reset -> *_hr1 blocked before headers -> cancel_infer cancels *_hr1
+        class _NullDiag:
+            def poll(self, *, final=False):
+                return None
+
+            def clear_advisory(self):
+                pass
+
+        _sess.native_diagnostic = _NullDiag()
+        posts_4, cancels_4, cap_4 = _run_cancel_case("acc1", "req-hdr-wait-sess", _hr1_hdr_wait_open)
+        assert [r for _, r in posts_4] == ["req-hdr-wait-sess", "req-hdr-wait-sess_hr1"], posts_4
+        assert cancels_4 == [
+            ("/internal/v1/cancel", "req-hdr-wait-sess"),
+            ("/internal/v1/cancel", "req-hdr-wait-sess_hr1"),
+        ], cancels_4
+        assert cap_4.json_err[0] == 499 and cap_4.json_err[1] == "gemini_inference_cancelled", cap_4.json_err
+    finally:
+        host_mod.check_root_owned = _orig_check_root_hr1
+        _hr1_srv.shutdown()
+        _hr1_srv.server_close()
 
 print(
     "Native worker fixture: health, streaming, cancel, error mapping, pool concurrency, SSE completion and usage PASS"

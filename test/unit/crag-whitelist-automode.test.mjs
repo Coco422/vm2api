@@ -230,20 +230,58 @@ test('CRAG whitelist fails closed 400 on unrepresentable fields and silently str
   }
 })
 
-test('2.1.321 SSOT spec validates, pairs conditional features atomically with betas, and exposes x-kin-spec-stripped response header', () => {
-  assert.equal(CLAUDE_CODE_SPEC_VERSION, '2.1.321')
+test('2.1.337 SSOT spec validates, pairs conditional features atomically with betas, and exposes x-kin-spec-stripped response header', () => {
+  assert.equal(CLAUDE_CODE_SPEC_VERSION, '2.1.337')
   assert.match(CLAUDE_CODE_SPEC_SHA256, /^[0-9a-f]{64}$/)
   assert.deepEqual(validateClaudeCodeSpec(CLAUDE_CODE_SPEC), [])
 
   // Runtime path override works without code edits
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-spec-override-'))
+  const prevSpecEnv = process.env.KIN_CLAUDE_CODE_SPEC_PATH
   try {
     const altSpecPath = path.join(tmpDir, 'spec.json')
     const customSpec = { ...CLAUDE_CODE_SPEC, claude_version: '2.1.999' }
     fs.writeFileSync(altSpecPath, JSON.stringify(customSpec, null, 2))
     const reloaded = loadClaudeCodeSpecFromFile(altSpecPath)
     assert.equal(reloaded.spec.claude_version, '2.1.999')
+
+    // Single-file bundled runtimes (e.g. Bun /$bunfs/root/cli.js) have no on-disk
+    // default config file: ENOENT on the default path falls back to the embedded JSON spec.
+    delete process.env.KIN_CLAUDE_CODE_SPEC_PATH
+    const missingDefault = path.join(tmpDir, 'missing-default-spec.json')
+    const fallback = loadClaudeCodeSpecFromFile(null, { defaultSpecPath: missingDefault })
+    const fallbackAgain = loadClaudeCodeSpecFromFile(null, { defaultSpecPath: missingDefault })
+    assert.equal(fallback.filePath, 'embedded:claude-code-spec.json')
+    assert.equal(fallback.spec.claude_version, CLAUDE_CODE_SPEC_VERSION)
+    assert.deepEqual(fallback.spec, CLAUDE_CODE_SPEC)
+    assert.deepEqual(validateClaudeCodeSpec(fallback.spec), [])
+    assert.match(fallback.sha256, /^[0-9a-f]{64}$/)
+    assert.equal(fallback.sha256, fallbackAgain.sha256)
+
+    // Explicit filePath or KIN_CLAUDE_CODE_SPEC_PATH pointing to a missing file MUST still fail closed (ENOENT).
+    const missingExplicit = path.join(tmpDir, 'missing-explicit-spec.json')
+    assert.throws(() => loadClaudeCodeSpecFromFile(missingExplicit), { code: 'ENOENT' })
+    process.env.KIN_CLAUDE_CODE_SPEC_PATH = missingExplicit
+    assert.throws(() => loadClaudeCodeSpecFromFile(null, { defaultSpecPath: missingDefault }), { code: 'ENOENT' })
+
+    // Non-ENOENT errors on the default path (e.g. EISDIR) MUST NOT silently fall back on real disk.
+    delete process.env.KIN_CLAUDE_CODE_SPEC_PATH
+    assert.throws(() => loadClaudeCodeSpecFromFile(null, { defaultSpecPath: tmpDir }), { code: 'EISDIR' })
+
+    // Bun single-file virtual paths (/$bunfs/root/cli.js) MUST use the embedded spec directly
+    // without touching host/container /config (immune to shadowing or EACCES/EISDIR on /config).
+    const bunfsLoaded = loadClaudeCodeSpecFromFile(null, {
+      defaultSpecPath: altSpecPath,
+      modulePath: '/$bunfs/root/cli.js',
+    })
+    assert.equal(bunfsLoaded.filePath, 'embedded:claude-code-spec.json')
+    assert.equal(bunfsLoaded.spec.claude_version, CLAUDE_CODE_SPEC_VERSION)
+    // Explicit override still works under /$bunfs/
+    const bunfsExplicit = loadClaudeCodeSpecFromFile(altSpecPath, { modulePath: '/$bunfs/root/cli.js' })
+    assert.equal(bunfsExplicit.spec.claude_version, '2.1.999')
   } finally {
+    if (prevSpecEnv === undefined) delete process.env.KIN_CLAUDE_CODE_SPEC_PATH
+    else process.env.KIN_CLAUDE_CODE_SPEC_PATH = prevSpecEnv
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
 
@@ -484,14 +522,30 @@ test('CRAG whitelist preserves valid 2.1.321 cache_control scope/evict_on_comple
     { capabilities: V3_CAPS },
   )
   assert.doesNotThrow(() => validateCacheBreakpoints(zeroPromptBudget))
+  // 5m TTL strips scope: 'global' (scope: 'global' is only valid on 1h breakpoints)
   assert.deepEqual(zeroPromptBudget.crag_prompt.blocks[0].cache_control, {
     type: 'ephemeral',
     ttl: '5m',
-    scope: 'global',
   })
   assert.deepEqual(zeroPromptBudget.crag_prompt.blocks[1].cache_control, { type: 'ephemeral', ttl: '5m' })
   assert.equal(zeroPromptBudget.messages[0].content[0].cache_control, undefined)
   assert.deepEqual(zeroPromptBudget.messages[0].content[2].cache_control, { type: 'ephemeral', ttl: '5m' })
+
+  // Omitted TTL strips scope: 'global', and monotonic 5m -> 1h downgrade also strips scope: 'global'
+  const downgradedScope = prepareCragRequest(
+    {
+      model: 'claude-sonnet-5-5',
+      tools: [{ name: 'Read', input_schema: { type: 'object' }, cache_control: { type: 'ephemeral', ttl: '5m' } }],
+      system: [
+        { type: 'text', text: 'omitted-ttl', cache_control: { type: 'ephemeral', scope: 'global' } },
+        { type: 'text', text: 'hour-after-5m', cache_control: { type: 'ephemeral', ttl: '1h', scope: 'global' } },
+      ],
+      messages: [{ role: 'user', content: 'hi' }],
+    },
+    { capabilities: V3_CAPS },
+  )
+  assert.deepEqual(downgradedScope.system[0].cache_control, { type: 'ephemeral' })
+  assert.deepEqual(downgradedScope.system[1].cache_control, { type: 'ephemeral', ttl: '5m' })
 })
 
 test('#8 CRAG whitelist keeps thinking.block_binding so thinking-binding-controls can arm', () => {
@@ -783,7 +837,10 @@ test('third-party system relocation + prepareCragPrintBody omits redundant CLI i
   })
   assert.equal(printed.system, undefined)
   assert.equal(printed.crag_prompt, undefined)
-  assert.equal(printed.messages[0].content[0].text, 'You are OpenCode, an autonomous coding agent.')
+  assert.equal(
+    printed.messages[0].content[0].text,
+    '<system-reminder>\nYou are OpenCode, an autonomous coding agent.\n</system-reminder>',
+  )
 })
 
 test('Auto Mode 2.1.330 Path 1: safeguards are capability-gated, strictly rebuilt, and safeguard_results survive SSE assembly', () => {

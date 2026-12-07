@@ -39,6 +39,7 @@ import {
   ccEntrypointFromRouting,
 } from '../identity/crs-persona.mjs'
 import { sealClaudeCodeCch } from '../identity/cch.mjs'
+import { resolveZeroBillingConfig } from '../identity/persona-template.mjs'
 import {
   CRS_OFFICIAL_AGENT_PROMPT,
   CRS_AGENT_EXPANSION,
@@ -62,19 +63,30 @@ import { applyEagerToolStreaming } from './eager-tool-streaming.mjs'
 
 export const INFERENCE_UA = 'kin-inference/1.0'
 
-const CLI_IDENTITY = "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+const AGENT_SDK_IDENTITY = "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+const ZERO_BILLING_PROMPT_RE = /\b(?:prompt|prompt_version)=</i
+
+function hasZeroBillingPrompt(text, routing = null) {
+  const s = String(text || '')
+  if (!/^x-anthropic-billing-header/i.test(s.trim())) return false
+  if (ZERO_BILLING_PROMPT_RE.test(s)) return true
+  const customKey = routing ? resolveZeroBillingConfig(routing?.compatibility).key : null
+  if (!customKey || customKey === 'prompt' || customKey === 'prompt_version') return false
+  const escaped = customKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return new RegExp(`\\b${escaped}=`, 'i').test(s)
+}
 
 function systemBlockText(block) {
   if (typeof block === 'string') return block
   return String(block?.text || '')
 }
 
-export function isCliOwnedSystemText(text) {
+export function isCliOwnedSystemText(text, routing = null) {
   const t = String(text || '').trim()
   if (!t) return true
-  if (/^x-anthropic-billing-header/i.test(t)) return !/prompt_version=</.test(t)
+  if (/^x-anthropic-billing-header/i.test(t)) return !hasZeroBillingPrompt(t, routing)
   if (t.startsWith('# Environment')) return true
-  if (t === CLI_IDENTITY || t === CRS_OFFICIAL_SYSTEM || t === CRS_OFFICIAL_AGENT_IDENTITY) return true
+  if (t === AGENT_SDK_IDENTITY || t === CRS_OFFICIAL_SYSTEM || t === CRS_OFFICIAL_AGENT_IDENTITY) return true
   if (t === CRS_COMPACT_IDENTITY || t === CRS_OFFICIAL_CLI_SYSTEM) return true
   if (t.startsWith('You are Claude Code')) return true
   // Agent / expansion stay as leftover so wrap CLI identity/zero can still carry 官方完整提示词.
@@ -334,6 +346,7 @@ export function prepareCliHopBody(
     routing = null,
     personaPreset = null,
     officialTraffic = null,
+    fixedOfficial = false,
   } = {},
 ) {
   if (requestContext?.purpose === 'auto_mode_classifier') return prepareClassifierBody(canonicalBody, { stream })
@@ -347,9 +360,7 @@ export function prepareCliHopBody(
     personaPreset === 'zero' ||
     (personaPreset == null &&
       Array.isArray(canonicalBody.system) &&
-      canonicalBody.system.some(
-        (block) => /^x-anthropic-billing-header/i.test(textOf(block)) && /prompt_version=</.test(textOf(block)),
-      ))
+      canonicalBody.system.some((block) => hasZeroBillingPrompt(textOf(block), routing)))
   const preShaped =
     !prePreparedZero &&
     (personaPreset != null ||
@@ -378,9 +389,7 @@ export function prepareCliHopBody(
     personaPreset === 'zero' ||
     (personaPreset == null &&
       Array.isArray(body.system) &&
-      body.system.some(
-        (block) => /^x-anthropic-billing-header/i.test(textOf(block)) && /prompt_version=</.test(textOf(block)),
-      ))
+      body.system.some((block) => hasZeroBillingPrompt(textOf(block), routing)))
   // Zero may forward a caller's boundary literal; it must keep zero's fallback
   // policy rather than trigger the official template/tool-marker policy.
   // Mode 1 (`official`, default) omits dynamic_boundary when harness/guidance are off,
@@ -393,8 +402,11 @@ export function prepareCliHopBody(
           (body.system.length === 2 &&
             /^x-anthropic-billing-header:/i.test(textOf(body.system[0])) &&
             textOf(body.system[1]).trim() === CRS_OFFICIAL_CLI_SYSTEM))))
+  const fixedDirectSpec = fixedOfficial === true && !requestContext && !preserveSystem && !preparedZero
   if (!preserveSystem) {
-    if (!shaped && !preparedZero) {
+    if (fixedDirectSpec) {
+      delete body.system
+    } else if (!shaped && !preparedZero) {
       const leftover = stripCliOwnedSystem(body.system, { preserveCallerEnvironment })
       if (leftover == null) delete body.system
       else body.system = leftover
@@ -402,8 +414,12 @@ export function prepareCliHopBody(
     }
     body = stabilizeMessageBudgets(body)
   }
-  // cli-node sends mid-conversation-system. Only models that reject the role need the lift.
-  if (!modelSupportsMidConversationSystem(body.model)) body = liftMidConversationSystemMessages(body)
+  // cli-node sends mid-conversation-system. Only models that reject the role need folding/lifting.
+  // In fixed official mode (`official` / `official_full`), fold role=system text into user turns
+  // wrapped in `<system-reminder>` instead of lifting caller text into top-level `system[]`.
+  if (!modelSupportsMidConversationSystem(body.model)) {
+    body = fixedOfficial ? foldThirdPartyRoleSystemMessages(body) : liftMidConversationSystemMessages(body)
+  }
   if (!preserveSystem) body = collapseSystemBudgetReminders(body)
 
   // Native cli-node applies model policy and the medium effort default.
@@ -420,8 +436,10 @@ export function prepareCliHopBody(
   } else if (Object.prototype.hasOwnProperty.call(body, 'cache_control')) {
     delete body.cache_control
   }
+  const fixedReservedSystem = fixedDirectSpec ? (personaPreset === 'official_full' ? 2 : 0) : 0
+  const fixedBudgetLimit = fixedDirectSpec ? Math.max(0, 4 - fixedReservedSystem) : 4
   if (!requestContext) {
-    if (!shaped && !preparedZero) {
+    if (!shaped && !preparedZero && !fixedDirectSpec) {
       body = { ...body, system: officialSystemTemplate(body.system, cacheTtl) }
       body.messages = officialMessageMarker(body.messages, cacheTtl)
     }
@@ -446,37 +464,66 @@ export function prepareCliHopBody(
     // Rewritten hops fill omitted TTLs from the configured default so an
     // unmarked ttl does not fall back to implicit 5m and shorten later anchors.
     if (!preserveSystem && !preserveCacheTtl) body = fillMissingCacheTtl(body, cacheTtl)
-    // Assembled official templates own their system markers, not the growing
-    // conversation. Fill missing message anchors without moving caller markers.
-    const shapedFallback = shaped && !preserveSystem
-    if (shapedFallback) {
+    if (fixedDirectSpec) {
+      // cli-node renders the fixed 2.1.321 official system blocks from prompt_spec:
+      // `official_full` injects 2 cached system blocks, `official` injects 0.
+      // Never inject officialSystemTemplate here; preserve message/relocated markers
+      // within the remaining budget and supply a fallback message anchor only if none exists.
       const markers = listCacheMarkers(body)
-      if (!markers.some((marker) => marker.section === 'messages')) {
-        const available = Math.max(0, 4 - markers.length)
-        // A missing TTL means 5m. A later 1h marker would be rejected; keep
-        // existing prefix TTLs intact and only shorten our new message markers.
+      if (!markers.some((marker) => marker.section === 'messages') && fixedBudgetLimit > 0) {
         const ttl = markers.some((marker) => marker.ttl !== '1h') ? '5m' : cacheTtl
-        body.messages = officialMessageMarker(body.messages, ttl, Math.min(2, available))
+        body.messages = officialMessageMarker(body.messages, ttl, Math.min(2, fixedBudgetLimit))
       }
-      // These CLI presets always stamp both system boundaries, including one
-      // Node may have unmarked while preserving interpolated caller anchors.
-      // Budget the final wire shape, retaining the newest message anchors.
-      if (personaPreset === 'official' || personaPreset === 'official_full') {
-        const markers = listCacheMarkers(body)
-        const prefixCount = markers.filter((marker) => marker.section !== 'messages').length
-        const messages = markers.filter((marker) => marker.section === 'messages')
-        const excess = messages.length - Math.max(0, 4 - Math.max(2, prefixCount))
-        if (excess > 0) {
-          const drop = new Set(messages.slice(0, excess).map((marker) => `${marker.index}:${marker.blockIndex}`))
-          body.messages = body.messages.map((message, index) => {
-            if (!Array.isArray(message?.content)) return message
-            const content = message.content.map((block, blockIndex) => {
-              if (!drop.has(`${index}:${blockIndex}`)) return block
-              const { cache_control, ...rest } = block
-              return rest
-            })
-            return { ...message, content }
+      const afterMarkers = listCacheMarkers(body)
+      const prefixCount = afterMarkers.filter((marker) => marker.section !== 'messages').length
+      const msgMarkers = afterMarkers.filter((marker) => marker.section === 'messages')
+      const allowedMessages = Math.max(0, 4 - Math.max(fixedReservedSystem, prefixCount))
+      const excess = msgMarkers.length - allowedMessages
+      if (excess > 0) {
+        const drop = new Set(msgMarkers.slice(0, excess).map((marker) => `${marker.index}:${marker.blockIndex}`))
+        body.messages = body.messages.map((message, index) => {
+          if (!Array.isArray(message?.content)) return message
+          const content = message.content.map((block, blockIndex) => {
+            if (!drop.has(`${index}:${blockIndex}`)) return block
+            const { cache_control, ...rest } = block
+            return rest
           })
+          return { ...message, content }
+        })
+      }
+    } else {
+      // Assembled official templates own their system markers, not the growing
+      // conversation. Fill missing message anchors without moving caller markers.
+      const shapedFallback = shaped && !preserveSystem
+      if (shapedFallback) {
+        const markers = listCacheMarkers(body)
+        if (!markers.some((marker) => marker.section === 'messages')) {
+          const available = Math.max(0, 4 - markers.length)
+          // A missing TTL means 5m. A later 1h marker would be rejected; keep
+          // existing prefix TTLs intact and only shorten our new message markers.
+          const ttl = markers.some((marker) => marker.ttl !== '1h') ? '5m' : cacheTtl
+          body.messages = officialMessageMarker(body.messages, ttl, Math.min(2, available))
+        }
+        // These CLI presets always stamp both system boundaries, including one
+        // Node may have unmarked while preserving interpolated caller anchors.
+        // Budget the final wire shape, retaining the newest message anchors.
+        if (personaPreset === 'official' || personaPreset === 'official_full') {
+          const markers = listCacheMarkers(body)
+          const prefixCount = markers.filter((marker) => marker.section !== 'messages').length
+          const messages = markers.filter((marker) => marker.section === 'messages')
+          const excess = messages.length - Math.max(0, 4 - Math.max(2, prefixCount))
+          if (excess > 0) {
+            const drop = new Set(messages.slice(0, excess).map((marker) => `${marker.index}:${marker.blockIndex}`))
+            body.messages = body.messages.map((message, index) => {
+              if (!Array.isArray(message?.content)) return message
+              const content = message.content.map((block, blockIndex) => {
+                if (!drop.has(`${index}:${blockIndex}`)) return block
+                const { cache_control, ...rest } = block
+                return rest
+              })
+              return { ...message, content }
+            })
+          }
         }
       }
     }
@@ -484,7 +531,7 @@ export function prepareCliHopBody(
   const prepared = applyEagerToolStreaming(body, routing)
   return preserveSystem
     ? prepared
-    : repairCacheBreakpoints(prepared, { limit: 4, fallbackTtl: cacheTtl, fillMissing: false })
+    : repairCacheBreakpoints(prepared, { limit: fixedBudgetLimit, fallbackTtl: cacheTtl, fillMissing: false })
 }
 
 export function prepareOutboundAttempt({

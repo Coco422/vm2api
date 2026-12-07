@@ -14,6 +14,8 @@
  */
 
 import crypto from 'node:crypto'
+import { getDb } from '../db/database.mjs'
+import { resolveRepoPgPool } from '../db/pg/repo-helper.mjs'
 import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 import { decryptString, encryptString } from '../db/secure.mjs'
 import { DEFAULT_OPTIONS, buildOtpauthUri, generateSecret, matchCounter, normalizeSecret } from './totp.mjs'
@@ -27,9 +29,6 @@ const RECOVERY_GROUP = 5
 // more than a handful of tries; brute force does.
 const MAX_ATTEMPTS = 5
 const ATTEMPT_WINDOW_MS = 15 * 60 * 1000
-
-/** Sign-in codes accept a TOTP code or one of the single-use recovery codes. */
-export const TOTP_DIGITS = DEFAULT_OPTIONS.digits
 
 export class TwoFactorError extends Error {
   constructor(message, code, status = 400) {
@@ -50,8 +49,8 @@ export function twoFactorKey(username) {
   )
 }
 
-function settings(db) {
-  return new SettingsRepo(db)
+function settings(db, pgPool = null) {
+  return new SettingsRepo(db, pgPool ? { pgPool } : undefined)
 }
 
 function nowIso() {
@@ -103,11 +102,21 @@ export function isTwoFactorEnabled(username) {
 
 /** Batch form of {@link isTwoFactorEnabled} for the user list. */
 export function twoFactorEnabledFor(usernames = []) {
-  const repo = settings()
   const out = new Map()
+  if (!Array.isArray(usernames) || !usernames.length) return out
+  const rows = getDb().prepare("SELECT key, value FROM settings WHERE key LIKE 'panel_2fa:%'").all()
+  const enabledKeys = new Set()
+  for (const row of rows) {
+    try {
+      const rec = row?.value ? JSON.parse(row.value) : null
+      if (rec && typeof rec === 'object' && rec.enabled && rec.secret) {
+        enabledKeys.add(String(row.key))
+      }
+    } catch {}
+  }
   for (const name of usernames) {
-    const rec = loadRecord(name, repo)
-    out.set(name, !!(rec?.enabled && rec?.secret))
+    const trimmed = String(name || '').trim()
+    out.set(name, !!trimmed && enabledKeys.has(twoFactorKey(trimmed)))
   }
   return out
 }
@@ -222,12 +231,47 @@ export function confirmTwoFactorSetup(username, code) {
   return { recovery_codes: plain }
 }
 
+/** Async PG-native batch form of {@link isTwoFactorEnabled} for the user list. */
+export async function twoFactorEnabledForAsync(usernames = [], { db = getDb(), pgPool = null } = {}) {
+  const out = new Map()
+  if (!Array.isArray(usernames) || !usernames.length) return out
+  const pool = resolveRepoPgPool(db, pgPool)
+  if (!pool) return twoFactorEnabledFor(usernames)
+  const res = await pool.query("SELECT key, value FROM settings WHERE key LIKE 'panel_2fa:%'")
+  const enabledKeys = new Set()
+  for (const row of res?.rows || []) {
+    try {
+      const rec = row?.value ? JSON.parse(row.value) : null
+      if (rec && typeof rec === 'object' && rec.enabled && rec.secret) {
+        enabledKeys.add(String(row.key))
+      }
+    } catch {}
+  }
+  for (const name of usernames) {
+    const trimmed = String(name || '').trim()
+    out.set(name, !!trimmed && enabledKeys.has(twoFactorKey(trimmed)))
+  }
+  return out
+}
+
 /** Turns 2FA off and drops the secret and recovery codes. */
 export function disableTwoFactor(username, { db } = {}) {
   const name = String(username || '').trim()
   const repo = settings(db)
   if (!loadRecord(name, repo)) return false
   repo.remove(twoFactorKey(name))
+  clearAttempts(name)
+  return true
+}
+
+/** Async PG-native form of {@link disableTwoFactor}. */
+export async function disableTwoFactorAsync(username, { db, pgPool = null } = {}) {
+  const name = String(username || '').trim()
+  if (!name) return false
+  const repo = settings(db, pgPool)
+  const rec = await repo.getAsync(twoFactorKey(name), null)
+  if (!rec || typeof rec !== 'object') return false
+  await repo.removeAsync(twoFactorKey(name))
   clearAttempts(name)
   return true
 }

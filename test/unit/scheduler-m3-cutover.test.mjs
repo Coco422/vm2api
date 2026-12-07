@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import { Readable } from 'node:stream'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
@@ -23,6 +24,7 @@ import {
   formatNodeKey,
 } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import { listVms } from '../../src/lib/vm/vm-registry.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '../..')
@@ -154,7 +156,7 @@ async function startRuntime(t, opts = {}) {
     getVms: opts.getVms || (() => (opts.projectRoot ? listVms(opts.projectRoot) : [])),
     apiEndpointStore: opts.apiEndpointStore || null,
     geminiScheduler: opts.geminiScheduler || opts.getGeminiScheduler || null,
-    getRoutingConfig: opts.getRoutingConfig || (() => ({})),
+    getRoutingConfig: opts.getRoutingConfig || (opts.routingConfig ? () => opts.routingConfig : () => ({})),
     settings: opts.settings || null,
     telemetryIntervalMs: 0,
     clientOptions: {
@@ -232,7 +234,6 @@ async function startMockCragHealth(t, root) {
 }
 
 function makeFakeGeminiHost(envs, { delayMs = 0, onRun = null } = {}) {
-  const runs = new Map()
   return {
     async callHost(action, payload) {
       if (action === 'list') {
@@ -251,28 +252,23 @@ function makeFakeGeminiHost(envs, { delayMs = 0, onRun = null } = {}) {
           })),
         }
       }
-      if (action === 'test-chat') {
-        const runId = 'a'.repeat(32)
-        const envId = payload.id
-        onRun?.({ phase: 'start', envId, payload })
-        runs.set(runId, { envId, startedAt: Date.now() })
-        return { run_id: runId, id: envId, state: 'running', conversation_id: 'gc_test_conv_1' }
-      }
-      if (action === 'test-chat-status') {
-        const entry = runs.get(payload.run_id)
-        if (delayMs > 0 && Date.now() - entry.startedAt < delayMs) {
-          return { run_id: payload.run_id, id: entry.envId, state: 'running' }
-        }
-        onRun?.({ phase: 'done', envId: entry.envId })
-        return {
-          run_id: payload.run_id,
-          id: entry.envId,
-          state: 'completed',
-          text: `gemini-from-${entry.envId}`,
-          usage: { input_tokens: 5, output_tokens: 3 },
-        }
-      }
+      if (action === 'infer-cancel') return { cancelled: true }
       throw new Error(`unexpected callHost action: ${action}`)
+    },
+    async callHostStream(action, payload) {
+      if (action !== 'infer') throw new Error(`unexpected callHostStream action: ${action}`)
+      const envId = payload.id
+      onRun?.({ phase: 'start', envId, payload })
+      if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs))
+      onRun?.({ phase: 'done', envId })
+      const chunk = JSON.stringify({
+        candidates: [{ content: { role: 'model', parts: [{ text: `gemini-from-${envId}` }] }, finishReason: 'STOP' }],
+        usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 3, totalTokenCount: 8 },
+      })
+      return Object.assign(Readable.from([`data: ${chunk}\n\n`]), {
+        statusCode: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      })
     },
   }
 }
@@ -368,7 +364,7 @@ test('M3 Acceptance #1: All 4 execution planes (Claude, Codex, Gemini, API Direc
   // Plane 3: Gemini Env via createGeminiScheduler
   geminiSchedulerRef = createGeminiScheduler({
     callHost: gemHost.callHost,
-    callHostStream: null,
+    callHostStream: gemHost.callHostStream,
     resolveProxy: () => 'socks5://127.0.0.1:1080',
     schedulerRuntime: rt,
     directClient: null,
@@ -540,7 +536,7 @@ test('M3 Acceptance #3: 1-week machine_id sticky and D2 zero-cooldown immediate 
   writeClaudeVm(root, 'vm-home', { priority: 9, maxConcurrency: 1 })
   writeClaudeVm(root, 'vm-standin', { priority: 4, maxConcurrency: 2 })
 
-  const { rt } = await startRuntime(t, { projectRoot: root })
+  const { rt } = await startRuntime(t, { projectRoot: root, routingConfig: { pool: { strategy: 'cache_first' } } })
   const machineId = 'mac-home-sticky-7d'
 
   // Turn 1: binds machine_id -> vm-home (tier 9) on commit.
@@ -642,13 +638,13 @@ test('M3 Acceptance #5 & #6: Anthropic Official vs Zero-Inject prompt isolation,
   const vmDown = writeClaudeVm(root, 'vm-down-1', { priority: 8, runtime: mockCrag.runtime, omitTokens: true })
   writeCodexVm(root, 'vm-codex-pt', { priority: 8 })
 
-  const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'm3-prompt-db-'))
-  const keyStore = new ApiKeyStore({ dataDir: dbDir })
-  t.after(() => {
+  const pg = await openTestDatabase({ global: true, prefix: 'm3_prompt_db' })
+  const keyStore = new ApiKeyStore({ db: pg.db })
+  t.after(async () => {
     try {
       keyStore.close?.()
     } catch {}
-    fs.rmSync(dbDir, { recursive: true, force: true })
+    await pg.close()
   })
   const poolsRepo = new SchedulerPoolsRepo(keyStore.db)
   poolsRepo.insert({
@@ -944,7 +940,7 @@ test('M3 Acceptance #7: D4 Strict Fail-Closed 503 scheduler_unavailable (Retry-A
   })
   const gemSched = createGeminiScheduler({
     callHost: gemHost.callHost,
-    callHostStream: null,
+    callHostStream: gemHost.callHostStream,
     resolveProxy: () => 'socks5://127.0.0.1:1080',
     schedulerRuntime: rt,
     directClient: null,
@@ -1044,13 +1040,13 @@ test('M3 Acceptance #7b (B1): Stage 4 fallback_pool_id routes exhausted pool_a -
     { id: 'g-b', models: ['gemini-4-neon'], priority: 8 },
   ])
 
-  const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'm3-stage4-db-'))
-  const keyStore = new ApiKeyStore({ dataDir: dbDir })
-  t.after(() => {
+  const pg = await openTestDatabase({ global: true, prefix: 'm3_stage4_db' })
+  const keyStore = new ApiKeyStore({ db: pg.db })
+  t.after(async () => {
     try {
       keyStore.close?.()
     } catch {}
-    fs.rmSync(dbDir, { recursive: true, force: true })
+    await pg.close()
   })
   const poolsRepo = new SchedulerPoolsRepo(keyStore.db)
 
@@ -1126,7 +1122,7 @@ test('M3 Acceptance #7b (B1): Stage 4 fallback_pool_id routes exhausted pool_a -
   })
   geminiSchedRef = createGeminiScheduler({
     callHost: gemHost.callHost,
-    callHostStream: null,
+    callHostStream: gemHost.callHostStream,
     resolveProxy: () => 'socks5://127.0.0.1:1080',
     schedulerRuntime: rt,
     directClient: null,
@@ -1303,11 +1299,178 @@ test('M3 Acceptance #7b (B1): Stage 4 fallback_pool_id routes exhausted pool_a -
   assert.equal(gemRes.body?.candidates?.[0]?.content?.parts?.[0]?.text, 'gemini-from-g-b')
 })
 
+test('L2-14 real bin/kin-scheduler: stickyStats, hasLiveStickyForNode, and BatchGroups.onExpire delete Rust sticky SSOT', async (t) => {
+  const { scopeStickyKey } = await import('../../src/lib/pool/sticky-router.mjs')
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'm3-l2-14-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const routingFile = path.join(root, 'routing.json')
+  const routing = {
+    compatibility: {},
+    batch_group: { enabled: true, enabled_for_all: true, min: 1, max: 2, per_member_concurrency: 1, idle_ttl_s: 1 },
+  }
+  fs.writeFileSync(routingFile, JSON.stringify(routing))
+  const mockCrag = await startMockCragHealth(t, root)
+  const vm = writeClaudeVm(root, 'vm-sticky-1', { priority: 8, runtime: mockCrag.runtime, omitTokens: true })
+
+  const { rt } = await startRuntime(t, { projectRoot: root, getRoutingConfig: () => routing })
+  const runner = new FailoverRunner({
+    schedulerRuntime: rt,
+    scheduler: {
+      resolveCandidateForNode(selectedNode, extra = {}) {
+        return {
+          ok: true,
+          vmId: vm.id,
+          accountId: vm.id,
+          vm,
+          exec: { vmId: vm.id, vm, homeDir: mockCrag.homeDir },
+          nodeKey: selectedNode.node_key,
+          ...extra,
+          release() {},
+        }
+      },
+      markSuccess() {},
+      markCooldown() {},
+      releaseAccountSessions() {},
+    },
+    config: { max_same_account_retries: 0 },
+  })
+
+  const protocolDeps = {
+    json: jsonResponder,
+    writeSSEHeaders() {},
+    readBody: async (req) => req.body,
+    requireAuth: () => true,
+    cfg: {
+      rewrite: { enabled: false },
+      intercept: { rules: [] },
+      distill: { enabled: false },
+      limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 2000 },
+      paths: { data: root, project: root },
+    },
+    schedulerRuntime: rt,
+    vms: [vm],
+    requestLog: { start: () => ({ request_id: 'l2-14-bg-1' }), finish() {} },
+    stickyRouter: {
+      canonicalSessionKey: (s) => (s ? `sess:${s}` : null),
+      extractPoolKey: () => null,
+      collectPoolKeys: () => [],
+      canonicalDeviceKey: () => null,
+      canonicalFamilyKey: () => null,
+      familyKey: () => null,
+    },
+    accountQuota: { ingestHeaders() {} },
+    apiKeyStore: { acquire: () => ({ ok: true }), release() {}, recordUsage() {} },
+    apiScheduler: {},
+    apiEndpointStore: {},
+    stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
+    routingConfigPath: routingFile,
+    routingConfig: routing,
+    groupsRepo: { rateMultiplier: () => 1 },
+    failoverRunner: {
+      run(opts) {
+        return runner.run({
+          ...opts,
+          async callAttempt({ onFirstByte }) {
+            onFirstByte?.()
+            return {
+              ok: true,
+              status: 200,
+              committed: true,
+              terminalState: 'verified',
+              vmId: vm.id,
+              accountId: vm.id,
+              body: {
+                id: 'msg_bg_ok',
+                type: 'message',
+                role: 'assistant',
+                model: 'claude-sonnet-4-6',
+                content: [{ type: 'text', text: 'batch ok' }],
+                stop_reason: 'end_turn',
+                usage: { input_tokens: 1, output_tokens: 1 },
+              },
+            }
+          },
+        })
+      },
+    },
+  }
+  const handler = createHandleProtocol(protocolDeps)
+
+  // Instantiate createHandleProtocol's BatchGroups via one sessionless batch request.
+  const batchReq = Object.assign(new EventEmitter(), {
+    method: 'POST',
+    url: '/v1/messages',
+    headers: {},
+    apiKeyKind: 'managed',
+    apiKeyRecord: { id: 'k-l2-14', group_type: 'anthropic', allowed_vms: [vm.id] },
+    body: {
+      model: 'claude-sonnet-4-6',
+      max_tokens: 64,
+      messages: [
+        {
+          role: 'user',
+          content: 'Analyze this batch workload payload carefully with sufficient length for batch grouping.',
+        },
+      ],
+    },
+  })
+  const batchRes = makeRes()
+  await handler.handleProtocol(batchReq, batchRes, 'anthropic.messages', '/v1/messages')
+  assert.equal(batchRes.statusCode, 200, JSON.stringify(batchRes.body))
+  assert.ok(protocolDeps.batchGroups, 'createHandleProtocol must attach batchGroups onto deps')
+
+  // Grow a member (#1) above min=1 so BatchGroups.sweep drops it and fires its wired onExpire.
+  const groupKey = 'l214-expire-group'
+  const m0 = protocolDeps.batchGroups.acquire(groupKey, routing.batch_group)
+  const m1 = protocolDeps.batchGroups.acquire(groupKey, routing.batch_group)
+  assert.equal(m1.index, 1)
+  const memberSessionId = scopeStickyKey(m1.memberKey, 'anthropic')
+  m1.release()
+  m0.release()
+
+  const lease = await rt.acquireNode({
+    requestId: 'l2-14-lease',
+    originPoolId: VIRTUAL_POOL_IDS.claude,
+    model: 'claude-sonnet-4-6',
+    modelFamily: 'claude',
+    protocol: 'anthropic.messages',
+    sessionId: memberSessionId,
+  })
+  await rt.commitLease(lease.lease_id)
+  await rt.releaseLease(lease.lease_id, { outcome: 'ok', http_status: 200 })
+  await rt.drainPersistenceNow()
+
+  const nodeKey = formatNodeKey('claude_vm', vm.id)
+  const statsBefore = await rt.stickyStats({ includeSessions: true })
+  assert.equal(statsBefore.source, 'rust_scheduler')
+  assert.ok(statsBefore.active_sessions >= 1)
+  assert.ok(statsBefore.sessions[`claude:${memberSessionId}`], 'Rust stickyStats must expose the batch member session')
+  assert.equal(rt.hasLiveStickyForNode(nodeKey), true)
+
+  // Age member #1 beyond idle_ttl_s and sweep -> BatchGroups.onExpire must delete Rust sticky.
+  const entry1 = protocolDeps.batchGroups.groups.get(groupKey).get(m1.index)
+  entry1.lastUsed = Date.now() - 5_000
+  const dropped = protocolDeps.batchGroups.sweep(groupKey, routing.batch_group)
+  assert.deepEqual(dropped, [m1.memberKey])
+  await new Promise((resolve) => setTimeout(resolve, 40))
+
+  const statsAfter = await rt.stickyStats({ includeSessions: true })
+  assert.equal(
+    statsAfter.sessions[`claude:${memberSessionId}`],
+    undefined,
+    'BatchGroups.onExpire must remove member session from Rust sticky SSOT',
+  )
+
+  // Verify hasLiveStickyForNode returns false once all bindings for the node are cleared.
+  await rt.deleteSticky({ node_key: nodeKey })
+  assert.equal(rt.hasLiveStickyForNode(nodeKey), false)
+})
+
 // ===========================================================================
-// 8. Static source-code D4/M3 hygiene assertion across all Piece 6B files
+// 8. Static source-code D4/M3 & B2 SSOT hygiene assertions
 // ===========================================================================
 
-test('M3 Acceptance #8: Piece 6B source files contain zero legacy fallback switches or FailoverRunner.sessionTails', () => {
+test('M3 Acceptance #8: Piece 6B source files contain zero legacy fallback switches, StickyRouter state I/O, or openai-account-runtime imports', () => {
   const piece6bFiles = [
     'src/lib/pool/openai-account-selector.mjs',
     'src/lib/pool/codex-slot-pool.mjs',
@@ -1332,5 +1495,28 @@ test('M3 Acceptance #8: Piece 6B source files contain zero legacy fallback switc
     for (const pattern of forbidden) {
       assert.equal(pattern.test(content), false, `Forbidden pattern ${pattern} found in ${rel}`)
     }
+  }
+
+  const stateSsotFiles = [
+    'src/lib/pool/failover-runner.mjs',
+    'src/lib/protocol/handle-protocol.mjs',
+    'src/lib/protocol/handle-codex.mjs',
+    'src/lib/pool/pool-scheduler.mjs',
+    'src/lib/admin/panel-api.mjs',
+    'src/lib/admin/panel-routes.mjs',
+    'src/lib/admin/scheduler-pools-routes.mjs',
+    'src/lib/oauth/import-commit.mjs',
+    'src/server.mjs',
+  ]
+  const stickyStatePattern =
+    /stickyRouter\??\.(bind|unbind|resolve|stats|statsAsync|boundKeys|purgeExpired|flushPendingWrites|prewarmKeys|sessionPoolKeys|familyPoolKey|unbindByAccount|bindDeviceAffinity)\b/
+  for (const rel of stateSsotFiles) {
+    const content = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8')
+    assert.equal(stickyStatePattern.test(content), false, `Forbidden StickyRouter state call in ${rel}`)
+    assert.equal(
+      /openai-account-runtime\.mjs/.test(content),
+      false,
+      `Forbidden openai-account-runtime import in ${rel}`,
+    )
   }
 })

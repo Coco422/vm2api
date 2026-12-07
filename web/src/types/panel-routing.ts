@@ -1,4 +1,7 @@
+import type { MainPoolStrategy } from '@/types/panel-pools'
 import type { RuntimeType } from '@/types/panel-vm'
+
+export type PoolStrategy = MainPoolStrategy
 
 /** `routing.compatibility.persona_preset`。PUT 严格匹配，不做别名归一化。 */
 export type PersonaPreset = 'official' | 'official_full' | 'zero' | 'custom'
@@ -13,6 +16,30 @@ export type OverlayPreset = 'off' | 'official' | 'minimal' | 'custom'
 export const SESSION_IDLE_TTL_SECONDS_MIN = 1
 export const SESSION_IDLE_TTL_SECONDS_MAX = 86400
 export const SESSION_IDLE_TTL_SECONDS_DEFAULT = 600
+
+/**
+ * `routing.inference.mode_b_builder_profile` 与 `mode_b_max_builders`。
+ * CRAG 6.0.3+ Mode B 匿名 Builder 自适应并发策略与最大并发上限（null 表示跟随策略自动调整）。
+ */
+export const MODE_B_BUILDER_PROFILES = [
+  'auto',
+  'eco',
+  'balanced',
+  'performance',
+] as const
+export type ModeBBuilderProfile = (typeof MODE_B_BUILDER_PROFILES)[number]
+export const DEFAULT_MODE_B_BUILDER_PROFILE: ModeBBuilderProfile = 'auto'
+export const MODE_B_MAX_BUILDERS_MIN = 1
+export const MODE_B_MAX_BUILDERS_MAX = 20
+
+/**
+ * `routing.compatibility.tool_result_prune_cache_mib`。
+ * 控制面进程内「工具调用历史」原文缓存上限档位（MiB），默认 32。
+ */
+export const TOOL_RESULT_PRUNE_CACHE_MIB_OPTIONS = [16, 32, 64, 128] as const
+export type ToolResultPruneCacheMib =
+  (typeof TOOL_RESULT_PRUNE_CACHE_MIB_OPTIONS)[number]
+export const TOOL_RESULT_PRUNE_CACHE_MIB_DEFAULT: ToolResultPruneCacheMib = 32
 
 /**
  * persona / overlay 模板的一个 system 块。
@@ -85,7 +112,7 @@ export type DistillRules = {
     /** 结构收割用的赛题正则。空字符串表示不做这项。 */
     contest_pattern: string
   }
-  /** 官方客户端和 0 注入也拦。面板删掉即停，不会被代码补回。 */
+  /** 官方客户端和 0注入也拦。面板删掉即停，不会被代码补回。 */
   hard_needles: string[]
   needles: string[]
   /** Extra regexes. Built-in distillation / CoT patterns live on the hard rules. */
@@ -120,6 +147,30 @@ export type RefusalDeviceBlock = {
   expires_at: string | null
 }
 
+export type SessionBlockCopyScenarioId =
+  | 'third_party_client'
+  | 'flagged_session'
+  | 'api_error_refusal'
+  | 'unable_to_respond'
+  | 'upstream_400'
+  | 'gemini_upstream_unsupported'
+  | 'jev_session'
+
+export type SessionBlockCopyPresetId =
+  'commercial_warn' | 'gentle' | 'concise' | 'support' | 'bilingual'
+
+export type SessionBlockCopyPreset = {
+  id: SessionBlockCopyPresetId
+  label: string
+  description: string
+  messages: Record<SessionBlockCopyScenarioId, string>
+}
+
+export type SessionBlockCopyScenario = {
+  id: SessionBlockCopyScenarioId
+  label: string
+}
+
 export type RiskAuditPolicy = {
   ban_steps: number[]
   blocked_tools: { name: string; message: string }[]
@@ -130,6 +181,8 @@ export type RiskAuditPolicy = {
   downgrade_model: string
   route_margin: number
   model_margin: number
+  commercial_400_notice_enabled?: boolean
+  commercial_400_preset?: SessionBlockCopyPresetId
 }
 
 export type RefusalSessionBlock = {
@@ -153,6 +206,8 @@ export type RefusalGuardConfig = {
   risk_audit: RiskAuditPolicy
   /** 独立于 enabled：上游拒答过的会话永久停止转发。 */
   session_block_enabled: boolean
+  session_block_copy_presets?: SessionBlockCopyPreset[]
+  session_block_copy_scenarios?: SessionBlockCopyScenario[]
   count: number
   items: RefusalGuardItem[]
   device_count: number
@@ -191,16 +246,13 @@ export type JevScopeAccount = {
   platform: string | null
   plan_type: string | null
   account_tier?: string | null
-  /** `claude:max` / `gpt:plus`. The chip id. */
+  /** `claude:max` / `google:ultra` / `gpt:plus`. The chip id. */
   scope_key?: string
-  type?: string
   schedulable: boolean
 }
 
 export type JevScopeInventory = {
   account_platform_plan_options?: JevScopeOption[]
-  account_type_options?: JevScopeOption[]
-  account_plan_type_options?: JevScopeOption[]
   accounts_total: number
   accounts: JevScopeAccount[]
 }
@@ -219,6 +271,17 @@ export type JevEndpointKey = {
 export type JevEndpoint = {
   base_url: string
   keys: JevEndpointKey[]
+}
+
+export interface JevPrescreenConfig {
+  enabled: boolean
+  base_url: string
+  api_key?: string
+  api_key_set?: boolean
+  clear_api_key?: boolean
+  model: string
+  system_prompt: string
+  timeout_ms: number
 }
 
 /** `GET/PUT /api/panel/jev-intercept`。决策模型与硬正则。密钥只回 api_key_set。 */
@@ -252,6 +315,13 @@ export type JevInterceptConfig = {
     strip_reminders: boolean
     openai_platform_enabled: boolean
     timeout_ms: number
+    prescreen?: {
+      enabled: boolean
+      base_url: string
+      model: string
+      system_prompt: string
+      timeout_ms: number
+    }
   }
   base_url: string
   model: string
@@ -271,12 +341,15 @@ export type JevInterceptConfig = {
   expand_base64: boolean
   strip_reminders: boolean
   categories: string[]
-  builtin_patterns: string[]
   builtin_rules?: PolicyRule[]
   rules?: PolicyRule[]
   rules_customized?: boolean
   patterns: string[]
+  prescreen?: JevPrescreenConfig
 }
+
+export type NotifyQuotaScope = 'all' | 'hard_only'
+export type NotifyPoolQuotaMode = 'exhausted' | 'ratio' | 'min_available'
 
 export type NotifyEvents = {
   pool_empty: boolean
@@ -287,10 +360,58 @@ export type NotifyEvents = {
   invalid: boolean
   account_down: boolean
   account_up: boolean
+  account_quota_5h: boolean
+  account_quota_7d: boolean
+  account_quota_5h_recovered: boolean
+  account_quota_7d_recovered: boolean
+  pool_quota_5h: boolean
+  pool_quota_7d: boolean
+  pool_quota_5h_recovered: boolean
+  pool_quota_7d_recovered: boolean
   vm_down: boolean
   jev_paused: boolean
   jev_resumed: boolean
   jev_http_400_burst: boolean
+  anthropic_400_burst?: boolean
+  platform_error_spike?: boolean
+  server_resource_high?: boolean
+}
+
+export type NotifyQuietHoursConfig = {
+  enabled: boolean
+  start: string
+  end: string
+  allow_p0: boolean
+}
+
+export type NotifyAntiNoiseConfig = {
+  debounce_sec: number
+  aggregate_window_sec: number
+  escalation_multiplier: number
+  skip_healthy_digest: boolean
+  quiet_hours: NotifyQuietHoursConfig
+}
+
+export type NotifyThresholdsConfig = {
+  anthropic_400_window_min: number
+  anthropic_400_threshold: number
+  platform_error_rate_pct: number
+  platform_error_min_req: number
+  cpu_pct: number
+  mem_pct: number
+  disk_pct: number
+}
+
+export type NotifyReportSchedule = {
+  enabled: boolean
+  cron: string
+  skip_if_unchanged: boolean
+}
+
+export type NotifyReportsConfig = {
+  daily: NotifyReportSchedule
+  weekly: NotifyReportSchedule
+  monthly: NotifyReportSchedule
 }
 
 export type NotifyTelegramConfig = {
@@ -299,6 +420,13 @@ export type NotifyTelegramConfig = {
   bot_token: string
   bot_token_set?: boolean
   chat_id: string
+  thread_id?: string
+  parse_mode?: 'HTML' | 'TEXT'
+  proxy_url?: string
+  proxy_url_set?: boolean
+  proxy_url_has_auth?: boolean
+  clear_proxy_url?: boolean
+  disable_notification_low?: boolean
 }
 
 export type NotifyWecomConfig = {
@@ -318,6 +446,16 @@ export type NotifyFeishuConfig = {
   clear_secret?: boolean
 }
 
+export type NotifyDingtalkConfig = {
+  enabled: boolean
+  webhook: string
+  webhook_set?: boolean
+  secret: string
+  secret_set?: boolean
+  clear_secret?: boolean
+  mention_all: boolean
+}
+
 export type NotifyEmailConfig = {
   enabled: boolean
   host: string
@@ -334,30 +472,212 @@ export type NotifyEmailConfig = {
 /** `GET /routing -> notify` 与 `GET /notify -> config` 的脱敏通知配置。 */
 export type NotifyConfig = {
   enabled: boolean
+  timezone?: string
   interval_sec: number
   cooldown_sec: number
   digest_sec: number
   min_available: number
+  quota_scope?: NotifyQuotaScope
+  pool_quota_mode?: NotifyPoolQuotaMode
+  pool_quota_ratio_pct?: number
+  pool_quota_min_available?: number
   run_on_start: boolean
   console_url: string
+  anti_noise?: NotifyAntiNoiseConfig
+  thresholds?: NotifyThresholdsConfig
+  reports?: NotifyReportsConfig
   events: NotifyEvents
   telegram: NotifyTelegramConfig
   wecom: NotifyWecomConfig
   feishu: NotifyFeishuConfig
+  dingtalk: NotifyDingtalkConfig
   email?: NotifyEmailConfig
+}
+
+export type NotifyEfficiencyKpi = {
+  total_evaluated: number
+  sent: number
+  failed: number
+  suppressed: number
+  suppressed_debounce: number
+  suppressed_dedup: number
+  suppressed_cooldown: number
+  suppressed_quiet_hours: number
+  merged: number
+  skipped_healthy: number
+  noise_reduced: number
+  noise_reduction_rate: number
+  delivery_success_rate: number
+  effective_signal_rate: number
+  debounce_suppression_rate: number
+  active_incidents: number
+}
+
+export type NotifyIncidentItem = {
+  fingerprint: string
+  event_type: string
+  severity: string
+  platform: string
+  state: string
+  first_seen_at: string
+  last_seen_at: string
+  last_sent_at: string | null
+  last_sent_value: number | null
+  sent_count: number
+  resolved_at: string | null
+  meta?: { title?: string } | null
+}
+
+export type NotifyEfficiencyPayload = {
+  range: '24h' | '7d' | '30d'
+  window_start?: string
+  window_end?: string
+  kpi: NotifyEfficiencyKpi | null
+  series: {
+    bucket: string
+    label: string
+    sent: number
+    suppressed: number
+    merged: number
+    skipped_healthy: number
+    failed: number
+  }[]
+  by_decision: { decision: string; count: number; pct: number }[]
+  by_event_type: {
+    event_type: string
+    sent: number
+    suppressed: number
+    merged: number
+    failed: number
+    total: number
+  }[]
+  by_platform: {
+    platform: string
+    sent: number
+    suppressed: number
+    failed: number
+    total: number
+  }[]
+  active_incidents: NotifyIncidentItem[]
+}
+
+export type NotifyDeliveryItem = {
+  id: string
+  created_at: string
+  category: string
+  event_type: string
+  severity: string
+  platform: string
+  fingerprint: string
+  decision: string
+  channel: string
+  merged_count: number
+  reason: string | null
+  title: string | null
+  payload_preview: string | null
+  latency_ms: number | null
+  error_message: string | null
+}
+
+export type NotifyDeliveriesPayload = {
+  items: NotifyDeliveryItem[]
+  next_cursor: string | null
+  has_more: boolean
+}
+
+export type NotifyPreviewType =
+  'daily' | 'weekly' | 'monthly' | 'incident' | 'recovery'
+
+export type NotifyPreviewPayload = {
+  type: NotifyPreviewType
+  title: string
+  html: string
+  text: string
+  parse_mode: 'HTML' | 'TEXT'
+  char_count: number
+  max_chars: number
+  chunks: number
+}
+
+export type NotifyPlatformAccountStats = {
+  total: number
+  with_token: number
+  valid: number
+  limited: number
+  invalid: number
+  today_revoked: number
+  recoverable: number
+  no_token: number
+  available?: number
+  restricted?: number
+  unavailable?: number
+}
+
+export type NotifyOperationalSnapshot = Record<string, unknown> & {
+  platforms?: {
+    anthropic?: NotifyPlatformAccountStats
+    openai?: NotifyPlatformAccountStats
+    google?: NotifyPlatformAccountStats
+  }
+  periods?: {
+    daily?: {
+      cost_total?: number
+      cost_by_platform?: Record<string, number>
+      requests_total?: number
+      errors_total?: number
+      errors_by_platform?: Record<string, number>
+      sla_pct?: number | null
+      anthropic_400?: {
+        upstream_total?: number
+        risk_audit?: number
+        downstream_total?: number
+      }
+    }
+  }
+  rpm?: {
+    total?: number
+    by_platform?: Record<string, number>
+  }
+  anthropic_400_recent?: {
+    upstream_total?: number
+    risk_audit?: number
+    downstream_total?: number
+  }
+  servers?: {
+    count?: number
+    offline_count?: number
+    nodes?: {
+      id: string
+      name: string
+      local?: boolean
+      online?: boolean
+      stale?: boolean
+      cpu_pct: number
+      mem_pct: number
+      disk_pct: number
+    }[]
+  }
 }
 
 export type NotifyStatus = {
   config: NotifyConfig
-  snapshot?: Record<string, unknown> | null
+  snapshot?: NotifyOperationalSnapshot | null
   last_events?: { type?: string; title?: string }[]
   last_error?: string | null
   last_run_at?: string | null
+  summary_24h?: NotifyEfficiencyKpi | null
+  active_incidents?: number
+  next_reports?: {
+    daily?: string | null
+    weekly?: string | null
+    monthly?: string | null
+  }
   channels?: {
     email?: boolean
     telegram?: boolean
     wecom?: boolean
     feishu?: boolean
+    dingtalk?: boolean
     any?: boolean
   }
 }
@@ -410,4 +730,78 @@ export type CodexClientFeatures = {
 /** `routing.codex.analytics`：官方 analytics-events，默认关。 */
 export type CodexAnalyticsConfig = {
   enabled: boolean
+}
+
+/** `routing.codex.pool`：OpenAI 主池调度策略（null / 缺省回退全局 `routing.pool.strategy`）。 */
+export type CodexRoutingPoolConfig = {
+  strategy?: PoolStrategy | null
+}
+
+/** `routing.gemini.pool`：Gemini 账号池并发、超时与 `agy /usage` 额度轮询配置。 */
+export type GeminiRoutingPoolConfig = {
+  strategy?: PoolStrategy | 'round_robin'
+  accounts_per_daemon?: number
+  daemon_fault_isolation?: boolean
+  max_concurrency_per_account?: number
+  max_sessions_per_account?: number
+  min_warm_slots?: number
+  session_idle_ttl_secs?: number
+  max_queue?: number
+  queue_timeout_ms?: number
+  timeout_ms?: number
+  first_byte_timeout_ms?: number
+  idle_timeout_ms?: number
+  circuit_failure_threshold?: number
+  circuit_open_ms?: number
+  eligibility_probe_interval_secs?: number
+  account_check_interval_secs?: number
+  /** `agy -p /usage` 自动轮询间隔（秒），默认 60；0 表示关闭；非 0 范围 15..3600。 */
+  usage_probe_interval_secs?: number
+  /** `agy -p /usage` 并发探测上限，默认 2（1..8）。 */
+  usage_probe_concurrency?: number
+  /** 单账号 `agy -p /usage` 超时（毫秒），默认 20000（5000..60000）。 */
+  usage_probe_timeout_ms?: number
+  /** 指定轮询的 Gemini 账号 ID 列表；空数组表示默认轮询全部已授权 OAuth 账号。 */
+  usage_probe_account_ids?: string[]
+}
+
+/** `routing.failover`：全池共享的容灾与单请求账号总数上限（Web SSOT）。 */
+export type RoutingFailoverConfig = {
+  /** 单次请求最多尝试的不同账号总数（含首号，1..3，权威上限）。 */
+  max_accounts_per_request?: number
+  /** 切号次数上限（不含首号，受 `max_accounts_per_request - 1` 封顶）。 */
+  max_account_switches?: number
+  max_same_account_retries?: number
+  same_account_retry_delay_ms?: number
+  same_account_retry_max_hop_ms?: number
+  max_total_attempts?: number
+  total_retry_deadline_ms?: number
+  oauth_401_cooldown_ms?: number
+  signature_repair?: boolean
+  delivery_mode?: 'realtime' | 'verified'
+  stream_idle_timeout_ms?: number
+  eager_tool_streaming?: boolean
+}
+
+/** `routing.gemini`：Gemini 路由与账号池配置。 */
+export type GeminiRoutingConfig = {
+  enabled?: boolean
+  official_passthrough?: boolean
+  protocols?: Record<string, boolean>
+  pool?: GeminiRoutingPoolConfig
+  sticky?: {
+    enabled?: boolean
+    ttl_seconds?: number
+  }
+  failover?: {
+    max_accounts_per_request?: number
+    max_account_switches?: number
+    quota_cooldown_ms?: number
+    unschedulable_on_502?: boolean
+  }
+  shm?: {
+    require_shm?: boolean
+    request_mb?: number
+    response_mb?: number
+  }
 }

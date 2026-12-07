@@ -56,6 +56,8 @@ export type VmPool = {
 
 export type ApiKeysPayload = {
   keys?: ApiKeyItem[]
+  total?: number
+  active?: number
 }
 
 export type KeyUsageStats = {

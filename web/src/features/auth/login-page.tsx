@@ -225,6 +225,7 @@ export function LoginPage() {
                     <Input
                       id='login-totp'
                       className='h-10 rounded-lg font-mono tracking-widest'
+                      allowAutofill
                       autoComplete='one-time-code'
                       placeholder='XXXXX-XXXXX'
                       autoFocus
@@ -240,6 +241,7 @@ export function LoginPage() {
                     <InputOTP
                       id='login-totp'
                       maxLength={6}
+                      allowAutofill
                       autoFocus
                       value={code}
                       onChange={setCode}
@@ -298,6 +300,7 @@ export function LoginPage() {
                 <Input
                   id='login-username'
                   className='h-10 rounded-lg'
+                  allowAutofill
                   autoComplete='username'
                   placeholder='输入面板用户名'
                   value={username}
@@ -311,6 +314,7 @@ export function LoginPage() {
                     id='login-password'
                     type={showPassword ? 'text' : 'password'}
                     className='h-10 rounded-lg pe-10'
+                    allowAutofill
                     autoComplete='current-password'
                     placeholder='输入密码'
                     autoFocus

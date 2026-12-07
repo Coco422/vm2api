@@ -18,6 +18,17 @@ test('one-command cleanup is idempotent and rejects foreign folders and symlinks
   const sandbox = path.join(root, '.local/company-tests')
   assert.equal(run('status').status, 0)
   fs.writeFileSync(path.join(sandbox, 'data', 'fake.db'), 'owned data')
+  const pgMarker = path.join(sandbox, 'data', 'pg-fixture.json')
+  fs.writeFileSync(
+    pgMarker,
+    JSON.stringify({ schema: 'company_demo_123_abcd1234', baseUrl: 'postgresql://external.invalid/test' }),
+  )
+  assert.notEqual(run('cleanup').status, 0, 'cleanup cannot connect to an external database')
+  assert.equal(fs.existsSync(pgMarker), true, 'refused cleanup preserves the owner marker')
+  fs.writeFileSync(pgMarker, JSON.stringify({ schema: 'public', baseUrl: 'postgresql://127.0.0.1/test' }))
+  assert.notEqual(run('cleanup').status, 0, 'cleanup cannot delete a general schema')
+  fs.rmSync(pgMarker)
+
   const keep = path.join(root, 'keep.txt')
   fs.writeFileSync(keep, 'existing project data')
   assert.equal(run('cleanup').status, 0)
