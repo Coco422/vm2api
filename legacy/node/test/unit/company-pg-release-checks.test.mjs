@@ -14,6 +14,7 @@ async function fixture(t) {
     items = {},
     targets = {},
     allowed = {}
+  const versions = []
   let owners = [],
     healthCalls = 0
   for (const [name, c] of [
@@ -60,12 +61,14 @@ async function fixture(t) {
     directory,
     inspect: async (id) => structuredClone(items[id]),
     running: async () => owners,
-    health: async () => {
+    health: async ({ version }) => {
+      versions.push(version)
       healthCalls++
     },
   })
   return {
     checks,
+    versions,
     items,
     targets,
     pins,
@@ -150,4 +153,24 @@ test('wrong generation and public registry permissions fail closed', async (t) =
   await fs.chmod(path.join(f.directory, 'pins.json'), 0o644)
   await assert.rejects(f.checks.recoverInitial({ name: 'pg-a' }), /private/)
   assert.equal(f.healthCalls(), 0)
+})
+
+test('readiness follows the pinned release across upgrade and automatic fallback', async (t) => {
+  const f = await fixture(t)
+  f.pins.allowed['pg-b'].version = '2.0.253'
+  await f.write('pins.json', f.pins)
+  for (const name of ['pg-a', 'pg-b', 'pg-a']) {
+    const id = f.targets[name].containerId
+    f.items[id].State.Running = true
+    f.setOwners([id])
+    await f.checks.verify({ name, port: 18788 })
+    f.items[id].State.Running = false
+  }
+  assert.deepEqual(f.versions, ['2.0.31', '2.0.253', '2.0.31'])
+  f.setOwners([])
+  for (const version of ['', null, 253, 'latest']) {
+    f.pins.allowed['pg-b'].version = version
+    await f.write('pins.json', f.pins)
+    await assert.rejects(f.checks.beforeStart({ name: 'pg-b', target: f.targets['pg-b'] }), /version/)
+  }
 })

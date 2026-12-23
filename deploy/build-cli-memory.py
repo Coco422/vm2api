@@ -53,7 +53,7 @@ def patch_source(source):
     event: { type: "kin_outbound_headers", headers }
   }), () => runJob(''',
                           'withOutboundHeaders(makeJobOutboundReporter(jobId, slot.id), () => runJob(')
-    needle = 'function startJob(slots, slotIdArg, jobId, request3, hostOptions, requestContext, promptSpec, runTask) {'
+    needle = 'function startJob(slots, slotIdArg, jobId, request, hostOptions, requestContext, promptSpec, runTask) {'
     source = replace_once(source, needle, '''function makeJobOutboundReporter(jobId, slotId) {
   return (headers) => writeStdout({
     type: "stream_event", job_id: jobId, slot_id: slotId,
@@ -63,8 +63,8 @@ def patch_source(source):
 ''' + needle)
     if source.count('const abort3 = new AbortController;\n  slot.phase = "running";') != 1:
         raise ValueError('unsupported CLI running-phase guard')
-    source = replace_once(source, '    await emitRateLimitHeaders();\n    const failure =',
-                          '    await emitRateLimitHeaders();\n    if (abort3.signal.aborted)\n      return;\n    const failure =')
+    source = replace_once(source, '    await emitRateLimitHeaders();\n    const failure2 =',
+                          '    await emitRateLimitHeaders();\n    if (abort3.signal.aborted)\n      return;\n    const failure2 =')
     source = replace_once(source, '  await emitRateLimitHeaders();\n  await writeStdout({\n    type: "job_done",',
                           '  await emitRateLimitHeaders();\n  if (abort3.signal.aborted)\n    return;\n  await writeStdout({\n    type: "job_done",')
     return source

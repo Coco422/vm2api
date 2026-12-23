@@ -1,8 +1,8 @@
 {
   "schema": 1,
-  "cli_sha256": "33ce145af30eeb17c274aecd768306f76d6e94e55f3f3603696a83cb77b404d6",
-  "source_sha256": "f411c6e445c3c8b369c2b428ba3c8f23eda7a75ae239e2c06a3640da20e4ff44",
-  "patched_source_sha256": "0a316fcf2f4889265190a3aab48fc47b529f771edad81a22391856bb044b099e",
+  "cli_sha256": "984e8b099c646660986dd7ffdc29bfacfd7eacb1b40a54b7d5dfce6c6145215f",
+  "source_sha256": "7b22a7034b06d64fdd76ec0f65a9ad5f13f313ff33bb682c46b983e54e5ae230",
+  "patched_source_sha256": "0c0eee371c1f69531f14dce86cad258e4f13a2de14c4cf412cf2bd8d4d84bc42",
   "bun_version": "1.4.0",
   "bun": {
     "url": "https://github.com/oven-sh/bun/releases/download/bun-v1.4.0/bun-linux-x64-baseline.zip",

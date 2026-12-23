@@ -125,6 +125,14 @@ export function createPgReleaseChecks({
       throw Error('committed PG authority required')
     return { pins, phase, manifest }
   }
+  // Old schema-2 entries inherit the version in effect when the registry was created.
+  // Never fall back to the previous release's version after a failed candidate check.
+  function releaseVersion(name, pins) {
+    const pin = pins.allowed[name]
+    const version = Object.hasOwn(pin, 'version') ? pin.version : pins.version
+    if (typeof version !== 'string' || !/^\d+\.\d+\.\d+$/.test(version)) throw Error('invalid pinned PG version')
+    return version
+  }
   async function pinned(name, target, context) {
     const pin = context.pins.allowed?.[name]
     if (
@@ -141,6 +149,7 @@ export function createPgReleaseChecks({
       target.port > 65535
     )
       throw Error('pinned PG release required')
+    releaseVersion(name, context.pins)
     const item = await inspect(target.containerId)
     if (
       item.Id !== target.containerId ||
@@ -191,7 +200,7 @@ export function createPgReleaseChecks({
         owners[0] !== target.containerId
       )
         throw Error('unique pinned PG owner required')
-      await health({ port, signal, version: context.pins.version })
+      await health({ port, signal, version: releaseVersion(name, context.pins) })
     },
   }
 }
