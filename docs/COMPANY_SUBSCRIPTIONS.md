@@ -1,14 +1,14 @@
 # 公司订阅管理扩展
 
-## v2.0.253 整合候选（2026-12-23，未整版发布）
+## v2.0.253 整版发布（2026-12-23）
 
 本地以正式标签 `v2.0.253`（`5be196a40831`）为底，移植生产源码 `ffcf82c4` 相对 `f59df2e7` 的公司功能。生产部署状态仍以 [生产记录](PRODUCTION_STATUS.md) 为准。
 
-- 公司入口使用 `legacy/node/src/server.mjs` 和同版本独立 Rust 调度器 `kin-scheduler`。候选容器配置保留 `KIN_GATEWAY_ENABLED=0` 并显式选择 `KIN_LEGACY_NODE=1`。上游默认纯 Rust 网关尚未移植本分支的租户权限和账单保护，不能作为等价入口。
+- 公司入口使用 `legacy/node/src/server.mjs` 和同版本独立 Rust 调度器 `kin-scheduler`。生产容器配置保留 `KIN_GATEWAY_ENABLED=0` 并显式选择 `KIN_LEGACY_NODE=1`。上游默认纯 Rust 网关尚未移植本分支的租户权限和账单保护，不能作为等价入口。
 - 租户继续使用原生面板、本人 Key 和已授权 VM。面板沿用定制的 Key 编辑协议、个人统计、受限全局统计、重置券、5h/7d 闸线和租户暂停。管理员控制资源配置。账单按请求时归属保留，换号后当前账号不继承旧账号的金额或额度。
-- 同一 Key 的同一 Claude 会话仍串行。默认 Claude 虚拟池等待上限 120 秒，使用 `routing.pool.session_queue_timeout_ms` 可设为 1000 到 300000 毫秒。普通交互还受请求剩余重试预算限制，切换或重试不重新计时。当前用户轮次含带有效 `tool_use_id` 的 `tool_result` 时才标记为工具续接，按剩余预算处理。独立子代理使用独立会话，仍受 VM 容量和租户授权限制。生产 2.0.31 回移版仅改默认池单次等待上限。
+- 同一 Key 的同一 Claude 会话仍串行。默认 Claude 虚拟池等待上限 120 秒，使用 `routing.pool.session_queue_timeout_ms` 可设为 1000 到 300000 毫秒。普通交互还受请求剩余重试预算限制，切换或重试不重新计时。当前用户轮次含带有效 `tool_use_id` 的 `tool_result` 时才标记为工具续接，按剩余预算处理。独立子代理使用独立会话，仍受 VM 容量和租户授权限制。此前的 2.0.31 回移版仅改默认池单次等待上限。
 - 使用 Node 22、隔离的本地 PostgreSQL 18 和本工作树构建的调度器。将 `CARGO_TARGET_DIR` 指向 `.local/company-tests/artifacts/quota-scheduler-target`，执行 `cargo build --locked -p scheduler-daemon` 后通过 `node scripts/company-local.mjs test company-session-queue-native agent-summary-routing` 复测。单 VM 用例调用真实调度器，模拟上游回复，等待约 62 秒。控制台入口用 `node scripts/company-local.mjs console-e2e` 检查，需要支持文件描述符加锁的 `flock`。
-- 本地回归不覆盖真实供应商、Linux 镜像与 VM 出口、生产数据库迁移或双主控交接。发布前仍须按 [发布门禁](ROLLING_GATEWAY_RELEASE_GATE.md) 单独验收。
+- 本地回归不覆盖真实供应商、Linux 镜像与 VM 出口、生产数据库迁移或双主控交接。发布前仍须按 [发布门禁](PG18_UPGRADE.md#生产迁移与恢复验收顺序) 单独验收。
 
 
 > 2026-11-09 **1.4.054本地候选约定，尚未发布**：用户明确采用上游Key归属隔离，管理员/普通租户各自查看、创建和管理本人的Key，系统Master只管理未归属的平台Key。管理员创建用户、分配VM并控制用户/VM容量，不代建或管理租户Key；租户自行生成客户端Key，服务端继承其已有VM授权与用户并发，历史Key/账单不改归属。租户只开放调用、手动测试、用量/记录与重置券；创建/删除VM、启停、接单切换、配置、代理和账号管理仍关闭。测试使用本人有效Key，保持正常推理的归属/额度/并发与调度门禁，不用Master代调用，不提供定时测试配置、诊断恢复或账号刷新入口。后文11月5日行为是已部署1.4.038的历史说明，候选完成和部署状态以PRODUCTION_STATUS为准。
