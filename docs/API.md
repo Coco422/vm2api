@@ -17,8 +17,10 @@ flowchart LR
 | 密钥 | 来源 | 能调 |
 |------|------|------|
 | Master `VM2API_API_KEY` | 环境变量 | `/v1/*` + `/api/panel/*` + `/admin/*` |
-| `sk-vm-…` | 控制台签发 | **只** `/v1/*` |
+| `sk-vm-…` | 控制台签发 | `/v1/*`；启用公司扩展后，符合员工权限的 Key 也可调用 `/api/company/*` |
 | 面板会话 | 面板登录 | **只** `/api/panel/*` |
+
+员工 Key 的归属、VM 交集授权、上海自然日用量和逐笔请求查询见 [COMPANY_SUBSCRIPTIONS.md](COMPANY_SUBSCRIPTIONS.md)。该扩展不变更 `/v1` 的计价和调度。
 
 请求头任选其一：
 

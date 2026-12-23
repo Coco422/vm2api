@@ -11,14 +11,22 @@ export type VmPerms = {
   dashboard: boolean
   /** 开机 / 关机 / 探测。 */
   power: boolean
+  /** 查看诊断并按当前状态申请恢复服务。 */
+  recovery: boolean
   /** test-chat、定时测试。 */
   test: boolean
   /** GET /api/panel/test-models（后端目前只放行 admin）。 */
   testModels: boolean
   /** 手动刷新官方额度：管理员及槽位属主。 */
   usageQuery: boolean
-  /** oauth/*、导入凭证、额度刷新、重置券、诊断与恢复服务。租户只查看。 */
+  /** OAuth 凭证导入、授权和令牌刷新。 */
   credential: boolean
+  /** 查询和使用当前 VM 的上游重置券；不授予凭证管理权限。 */
+  resetCredits: boolean
+  /** 修改本人 Claude VM 的 5h / 7d 闸线。 */
+  quotaThresholds: boolean
+  /** 暂停本人 VM 的调度，以及解除租户暂停。 */
+  tenantSchedule: boolean
   /** 槽位出口页。租户不开放代理。 */
   proxy: boolean
   /** DELETE /vms/:id（仅管理员）。 */
@@ -30,10 +38,14 @@ const NONE: VmPerms = {
   admin: false,
   dashboard: false,
   power: false,
+  recovery: false,
   test: false,
   testModels: false,
   usageQuery: false,
   credential: false,
+  resetCredits: false,
+  quotaThresholds: false,
+  tenantSchedule: false,
   proxy: false,
   remove: false,
 }
@@ -48,25 +60,30 @@ export function vmPermsFor(
       admin: true,
       dashboard: true,
       power: true,
+      recovery: true,
       test: true,
       testModels: true,
       usageQuery: true,
       credential: true,
+      resetCredits: true,
+      quotaThresholds: true,
+      tenantSchedule: false,
       proxy: true,
       remove: true,
     }
   }
-  if (role === 'user') {
+  if (role === 'user')
     return {
       ...NONE,
       known: true,
-      power: true,
+      recovery: true,
       test: true,
+      testModels: true,
       usageQuery: true,
-      credential: false,
-      proxy: false,
+      resetCredits: true,
+      quotaThresholds: true,
+      tenantSchedule: true,
     }
-  }
   if (role === 'super')
     return { ...NONE, known: true, dashboard: true, proxy: true }
   return NONE
@@ -86,8 +103,8 @@ export type VmDetailTab =
   'overview' | 'account' | 'proxy' | 'test' | 'ops' | 'desktop' | 'seed'
 
 export function vmDetailTabs(perms: VmPerms): VmDetailTab[] {
-  const tabs: VmDetailTab[] = ['overview', 'account']
-  if (perms.proxy) tabs.push('proxy')
+  const tabs: VmDetailTab[] = ['overview']
+  if (perms.admin || perms.dashboard) tabs.push('account', 'proxy')
   if (perms.test) tabs.push('test')
   if (perms.admin) tabs.push('ops', 'desktop', 'seed')
   return tabs

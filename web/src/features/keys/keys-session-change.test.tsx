@@ -10,7 +10,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { LS_TOKEN, LS_USER, setSession } from '@/lib/session'
 import { KeysPage } from './index'
-import { keyDraftOf, type KeyDraft } from './key-payload'
+import type { KeyLimitsDraft as KeyDraft } from './key-payload'
 import type { RevealedKey } from './key-reveal-dialog'
 import { apiKeysQueryOptions } from './queries'
 
@@ -170,7 +170,18 @@ function installBrowser() {
 const CREATING = { seq: 1, open: true, item: null, image: false, name: '' }
 
 function makeDraft(name = 'Prod Key'): KeyDraft {
-  return { ...keyDraftOf(), name }
+  return {
+    name,
+    category: 'oauth',
+    max_concurrency: 0,
+    quota_requests: 0,
+    quota_usd: 0,
+    rpm: 0,
+    expires_in_days: 0,
+    group_type: 'all',
+    allowed_vms: [],
+    allowed_models: '',
+  }
 }
 
 describe('P2①: KeysPage create mutation during cross-tab session changes', () => {

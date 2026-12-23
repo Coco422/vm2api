@@ -138,7 +138,7 @@ import {
   resolveSlotPersonaPreset,
   slotPersonaModeOverride,
 } from '../vm/slot-engine.mjs'
-import { readJsonParsedCached } from '../vm/vm-file.mjs'
+import { isValidVmId, readJsonParsedCached } from '../vm/vm-file.mjs'
 import {
   makeError,
   mapUpstreamError,
@@ -2342,6 +2342,17 @@ export function createHandleProtocol(deps) {
       logBag.error_code = errorResult.body?.error?.code || 'model_not_supported'
       logBag.error_message = errorResult.body?.error?.message || null
       return json(res, errorResult.status, errorResult.body)
+    }
+    // Managed callers may narrow a normal request to one already-authorized VM.
+    // Keep owner, quota, seat and scheduling gates; master diagnostic pins remain separate.
+    const requestedVm = String(req.headers['x-kin-vm'] || '').trim()
+    if (req.apiKeyKind === 'managed' && isValidVmId(requestedVm)) {
+      const vm = getVm(cfg.paths.project, requestedVm)
+      const scope = ownerScopeFromRequest(req, apiKeyStore?.users)
+      if (!vm || !vmMatchesOwnerScope(vm, scope) || !keyAllowsVm(keyScope, vm)) {
+        return json(res, 404, { error: { type: 'not_found_error', code: 'vm_not_found', message: 'vm not found' } })
+      }
+      keyScope = { ...keyScope, group_type: vmGroupType(vm), allowed_vms: [requestedVm] }
     }
     const poolDenial = vmPoolDenial(keyScope)
     if (poolDenial) {

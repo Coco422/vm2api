@@ -407,6 +407,7 @@ export class ApiKeyStore {
 
   usageFlushStats() {
     return {
+      pending: this._pendingUsage.size,
       failures: this._usageFlushFailures,
       lastError: this._lastUsageFlushError,
       lastErrorAt: this._lastUsageFlushErrorAt || null,
@@ -977,7 +978,16 @@ export class ApiKeyStore {
     return { ...stored, key, _plain_key: key }
   }
 
-  _cleanupRemovedKey(id, prev) {
+  _cleanupRemovedKey(id, prev, { preserveHistory = false } = {}) {
+    if (preserveHistory) {
+      this.rpmBuckets.delete(id)
+      this._keySnapshots.delete(id)
+      if (prev?.key_hash) this._invalidateHash(prev.key_hash, 'removed')
+      const cache = getCacheRuntime()
+      cache.billing.invalidateApiKey(id).catch(() => {})
+      cache.entity.invalidatePoolAccess(id).catch(() => {})
+      return
+    }
     const keyInflight = this.inflight.get(id) || 0
     const ownerId = prev?.user_id || this.inflightOwner.get(id) || null
     if (keyInflight > 0 && ownerId) {
@@ -1005,19 +1015,32 @@ export class ApiKeyStore {
     cache.entity.invalidatePoolAccess(id).catch(() => {})
   }
 
-  remove(id) {
+  remove(id, { preserveHistory = false } = {}) {
     const prev = this.repo.getById(id)
-    const removed = this.repo.remove(id)
+    const removed = preserveHistory
+      ? this.db
+          .prepare('UPDATE api_keys SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL')
+          .run(nowIso(), nowIso(), id).changes > 0
+      : this.repo.remove(id)
     if (!removed) return false
-    this._cleanupRemovedKey(id, prev)
+    this._cleanupRemovedKey(id, prev, { preserveHistory })
     return true
   }
 
-  async removeAsync(id) {
+  async removeAsync(id, { preserveHistory = false } = {}) {
     const prev = await this.repo.getByIdAsync(id)
-    const removed = await this.repo.removeAsync(id)
+    const pool = this.repo._resolvePgPool()
+    if (preserveHistory && !pool) return this.remove(id, { preserveHistory })
+    const removed = preserveHistory
+      ? (
+          await pool.query(
+            'UPDATE api_keys SET deleted_at = $1, updated_at = $1 WHERE id = $2 AND deleted_at IS NULL',
+            [nowIso(), id],
+          )
+        ).rowCount > 0
+      : await this.repo.removeAsync(id)
     if (!removed) return false
-    this._cleanupRemovedKey(id, prev)
+    this._cleanupRemovedKey(id, prev, { preserveHistory })
     return true
   }
 

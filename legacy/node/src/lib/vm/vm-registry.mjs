@@ -5,6 +5,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
+import { applyTenantVmSchedule, TENANT_PAUSE_REASON } from '../../company/tenant-vm-schedule.mjs'
 import {
   atomicWriteJson,
   invalidateReadCache,
@@ -801,11 +802,12 @@ export function setScheduleOff(
   off,
   { reason = null, preserveStatus = true, lifecycleTracker = null, actor = null } = {},
 ) {
+  const operatorReason = String(reason ?? '').slice(0, 64) === TENANT_PAUSE_REASON ? null : reason
   let cancelledStop = null
   let snapshotVm = null
   const summary = writeSchedule(projectRoot, id, (vm) => {
     const prevAutoStop = sanitizeAutoStop(vm.auto_stop)
-    const res = applyScheduleOff(vm, off, { reason, preserveStatus })
+    const res = applyScheduleOff(vm, off, { reason: operatorReason, preserveStatus })
     if (res !== false && !off && prevAutoStop?.state === 'pending' && vm.auto_stop?.state !== 'pending') {
       cancelledStop = prevAutoStop
       snapshotVm = vm
@@ -836,6 +838,10 @@ export function setScheduleOff(
     } catch {}
   }
   return summary
+}
+
+export function setTenantScheduleOff(projectRoot, id, ownerUserId, off) {
+  return writeSchedule(projectRoot, id, (vm) => applyTenantVmSchedule(vm, ownerUserId, off))
 }
 
 /** A deterministic failure: the slot stays out until an operator action clears it. */

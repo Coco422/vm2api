@@ -1268,7 +1268,10 @@ export class SchedulerClient {
     const timeoutMs = computeAcquireTimeoutMs({
       timeoutMs: options.timeoutMs,
       no_queue: request?.no_queue,
-      sessionQueueTimeoutMs: options.sessionQueueTimeoutMs ?? options.session_queue_timeout_ms,
+      sessionQueueTimeoutMs:
+        request?.has_trailing_tool_results && request.max_wait_ms != null
+          ? request.max_wait_ms
+          : (options.sessionQueueTimeoutMs ?? options.session_queue_timeout_ms),
       sessionBusyWaitMs: options.sessionBusyWaitMs ?? options.session_busy_wait_ms,
       queueWaitMs: options.queueWaitMs ?? options.queue_wait_ms,
     })

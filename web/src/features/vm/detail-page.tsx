@@ -28,6 +28,7 @@ import {
   poolStatus,
   restrictionCopy,
   vmRunning,
+  overloadCooldown,
 } from '@/lib/vm-status'
 import { cacheHitPct } from '@/lib/vm-usage'
 import { useNow } from '@/hooks/use-now'
@@ -107,6 +108,7 @@ import {
   vmDetailTabs,
 } from '@/features/vm/vm-perms'
 import { readListPlatform } from '@/features/vm/vm-platform'
+import { VmRecoveryDialog } from '@/features/vm/vm-recovery-dialog'
 import { VmWriteGuard } from '@/features/vm/vm-write-guard'
 import { resetNotice } from './reset-start-copy'
 
@@ -158,6 +160,7 @@ export function VmDetailBody({
   // 第一次进入账号页签后保持挂载，切换到桌面登录时保留授权链接和输入。
   const [accountOpened, setAccountOpened] = useState(wantedTab === 'account')
   const [seedDebug, setSeedDebug] = useState(false)
+  const [recoveryOpen, setRecoveryOpen] = useState(false)
   const qc = useQueryClient()
   const perms = useVmPerms()
   const slots = useQuery({
@@ -421,6 +424,7 @@ export function VmDetailBody({
   const bindTarget = pickBindTarget(bindId, free)
   const tierKey = claudeTier(vm).key
   const now = useNow()
+  const overload = overloadCooldown(vm, now)
   const cost = vmCost(vm)
   const split = weeklySplitInfo(
     (acc.weekly_split ? acc : vm) as Record<string, unknown>
@@ -508,7 +512,7 @@ export function VmDetailBody({
           <RuntimeChip vm={vm} className='text-[11px]' />
           <NodeChip nodeId={vm.node_id} className='text-[11px]' />
           <NodePoolBadges pools={vm.pools} maxVisible={4} />
-          <StatusMark tone={accountStatus(vm)} variant='pill' />
+          {!overload && <StatusMark tone={accountStatus(vm)} variant='pill' />}
           {isCodexVm(vm) ? <OpenAiDegradationBadge vm={vm} /> : null}
           {claudeTier(vm).key !== 'none' ? (
             <StatusMark tone={claudeTier(vm)} variant='pill' />
@@ -528,6 +532,15 @@ export function VmDetailBody({
             调度
             <SchedulableSwitch {...vmSchedulableProps(vm)} />
           </div>
+          {perms.recovery ? (
+            <Button
+              size='sm'
+              variant='outline'
+              onClick={() => setRecoveryOpen(true)}
+            >
+              诊断与恢复
+            </Button>
+          ) : null}
           {perms.power ? (
             <div className='flex flex-wrap gap-2 sm:ms-auto'>
               <Tooltip>
@@ -588,6 +601,13 @@ export function VmDetailBody({
           saving={saveName.isPending}
           onSave={(name) => saveName.mutate(name)}
         />
+        {recoveryOpen ? (
+          <VmRecoveryDialog
+            vm={vm}
+            open={recoveryOpen}
+            onOpenChange={setRecoveryOpen}
+          />
+        ) : null}
         <Tabs
           value={tab}
           onValueChange={(next) => {
@@ -598,8 +618,12 @@ export function VmDetailBody({
         >
           <TabsList className='w-full justify-start sm:w-fit'>
             <TabsTrigger value='overview'>概览</TabsTrigger>
-            <TabsTrigger value='account'>账号</TabsTrigger>
-            <TabsTrigger value='proxy'>代理</TabsTrigger>
+            {tabs.includes('account') ? (
+              <TabsTrigger value='account'>账号</TabsTrigger>
+            ) : null}
+            {tabs.includes('proxy') ? (
+              <TabsTrigger value='proxy'>代理</TabsTrigger>
+            ) : null}
             {tabs.includes('test') ? (
               <TabsTrigger value='test'>测试</TabsTrigger>
             ) : null}
@@ -627,6 +651,7 @@ export function VmDetailBody({
             today={today}
             costByModel={data.billing?.by_model}
             billing={data.billing}
+            deliveryLifecycle={data.delivery_lifecycle}
           />
           {accountOpened && (
             <Suspense

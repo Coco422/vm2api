@@ -4,7 +4,12 @@ import os from 'node:os'
 import path from 'node:path'
 import { canClaudeResetCredits } from '../../src/lib/oauth/credential-mode.mjs'
 import test from 'node:test'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { buildClaudeResetQuery, buildClaudeResetRedeem } from '../../src/lib/admin/panel-api.mjs'
+import { createActiveUsageQuery } from '../../src/lib/oauth/active-usage-query.mjs'
+import { AccountQuota } from '../../src/lib/pool/account-quota.mjs'
+import { PoolScheduler } from '../../src/lib/pool/pool-scheduler.mjs'
+import { getVm } from '../../src/lib/vm/vm-registry.mjs'
 import {
   claudeResetCardRef,
   claudeResetGrantKind,
@@ -83,8 +88,158 @@ function scripted({
   return { transport, posts }
 }
 
-test.beforeEach(() => {
+test.beforeEach(async (t) => {
+  const { close } = await openTestDatabase({ global: true, prefix: 'claude_reset' })
+  t.after(close)
   resetClaudeResetLeasesForTest()
+})
+
+function resetUsageFixture() {
+  const root = rootDir()
+  const id = writeVm(root)
+  const vmPath = path.join(root, 'vms', `${id}.json`)
+  const accountId = 'synthetic-account'
+  const vm = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+  Object.assign(vm, { status: 'running', schedulable: true })
+  Object.assign(vm.claude, { account_uuid: accountId, org_uuid: ORG, has_access: true, has_refresh: true })
+  fs.writeFileSync(vmPath, JSON.stringify(vm))
+  const accountQuota = new AccountQuota({ dataDir: path.join(root, 'data') })
+  accountQuota.ensure({ account_id: accountId, vm_id: id })
+  const resetTime = Date.now() - 60_000
+  const windowEnd = new Date(resetTime + 17_280_000).toISOString()
+  const account = accountQuota.ingestHeaders(
+    accountId,
+    {
+      'anthropic-ratelimit-unified-7d-utilization': '0.95',
+      'anthropic-ratelimit-unified-7d-status': 'allowed_warning',
+      'anthropic-ratelimit-unified-7d-reset': windowEnd,
+    },
+    { input_tokens: 123, output_tokens: 20 },
+  )
+  const beforeReset = new Date(resetTime - 1000).toISOString()
+  account.unified.headers['7d'].sampled_at = beforeReset
+  account.unified.headers.sampled_at = beforeReset
+  accountQuota.repo.save(account)
+  const poolScheduler = new PoolScheduler({ projectRoot: root, accountQuota })
+  const fresh = {
+    ok: true,
+    usage_status: 200,
+    limits_present: true,
+    five_hour: { utilization: 0, status: 'allowed' },
+    seven_day: { utilization: 0, status: 'allowed', resets_at: windowEnd },
+    source: 'official-cc-usage',
+    probed_at: new Date(resetTime + 5000).toISOString(),
+  }
+  const args = { cfg: { paths: { project: root } }, id, accountQuota, poolScheduler, now: () => resetTime }
+  return { root, id, vmPath, accountId, accountQuota, poolScheduler, fresh, args }
+}
+
+test('redeeming a full card replaces a stale high reading at the same weekly reset and reopens admission', async () => {
+  const { root, accountId, accountQuota, poolScheduler, fresh, args } = resetUsageFixture()
+  const { transport, posts } = scripted()
+  let refreshes = 0
+  let changes = 0
+  poolScheduler.on('change', () => changes++)
+  const refreshUsage = createActiveUsageQuery({
+    probe: async () => {
+      refreshes++
+      const { operations } = JSON.parse(fs.readFileSync(path.join(root, 'data', 'claude-reset-state.json'), 'utf8'))
+      assert.equal(Object.values(operations)[0].outcome, 'reset')
+      return fresh
+    },
+  })
+
+  assert.equal(accountQuota.canAccept(accountId).ok, false)
+  const result = await buildClaudeResetRedeem({ ...args, refreshUsage, transport, idempotencyKey: 'same-week' })
+  const saved = accountQuota.repo.get(accountId)
+  assert.equal(result.data.outcome, 'reset')
+  assert.equal(saved.unified.headers['7d'].utilization, 0)
+  assert.equal(Date.parse(saved.unified.headers['7d'].reset), Date.parse(fresh.seven_day.resets_at))
+  assert.equal(accountQuota.canAccept(accountId).ok, true)
+  assert.equal(saved.tokens_in, 123)
+  assert.equal(saved.tokens_out, 20)
+  assert.equal(posts.length, 1)
+  assert.equal(refreshes, 1)
+  assert.equal(changes, 1)
+})
+
+test('a failed refresh preserves the successful receipt and an admin query can synchronize it later', async (t) => {
+  const { root, id, vmPath, accountId, accountQuota, poolScheduler, fresh, args } = resetUsageFixture()
+  const { transport, posts } = scripted()
+  t.mock.method(console, 'warn', () => {})
+  let reading = { usage_status: 502 }
+  const refreshUsage = createActiveUsageQuery({ probe: async () => reading })
+  const result = await buildClaudeResetRedeem({ ...args, refreshUsage, transport, idempotencyKey: 'retry-usage' })
+  assert.equal(result.data.outcome, 'reset')
+  assert.equal(accountQuota.repo.get(accountId).unified.headers['7d'].utilization, 0.95)
+
+  const vm = getVm(root, id)
+  vm.schedule_off = true
+  vm.schedule_off_reason = 'tenant_paused'
+  vm.schedulable = false
+  fs.writeFileSync(vmPath, JSON.stringify(vm))
+  reading = fresh
+  const refreshed = await refreshUsage({ projectRoot: root, vm, accountQuota, poolScheduler })
+  assert.equal(refreshed.status, 200)
+  assert.equal(accountQuota.repo.get(accountId).unified.headers['7d'].utilization, 0)
+  assert.equal(getVm(root, id).schedule_off_reason, 'tenant_paused')
+  const replay = await buildClaudeResetRedeem({ ...args, refreshUsage, transport, idempotencyKey: 'retry-usage' })
+  assert.equal(replay.data.replayed, true)
+  assert.equal(posts.length, 1)
+  reading = { ...fresh, seven_day: { ...fresh.seven_day, utilization: 0.08 }, probed_at: new Date().toISOString() }
+  await refreshUsage({ projectRoot: root, vm, accountQuota, poolScheduler })
+  assert.equal(accountQuota.repo.get(accountId).unified.headers['7d'].utilization, 0.08)
+})
+
+test('an unconfirmed claim does not change quota or refresh scheduling', async () => {
+  const { accountId, accountQuota, args } = resetUsageFixture()
+  const { transport, posts } = scripted({ claimStatus: 0 })
+  const result = await buildClaudeResetRedeem({
+    ...args,
+    transport,
+    idempotencyKey: 'indeterminate',
+    refreshUsage: () => assert.fail('unknown redemption must not refresh usage'),
+  })
+  assert.equal(result.data.outcome, 'unknown')
+  assert.equal(posts.length, 1)
+  assert.equal(accountQuota.repo.get(accountId).unified.headers['7d'].utilization, 0.95)
+})
+
+test('a session reset keeps the weekly reading and protects a five-hour sample taken after confirmation', async () => {
+  const { accountId, accountQuota, fresh, args } = resetUsageFixture()
+  const { transport, posts } = scripted({ claim: { result: 'reset', cleared: ['five_hour'] } })
+  const refreshUsage = createActiveUsageQuery({
+    probe: async () => {
+      accountQuota.ingestHeaders(
+        accountId,
+        {
+          'anthropic-ratelimit-unified-5h-utilization': '0.44',
+          'anthropic-ratelimit-unified-5h-status': 'allowed',
+          'anthropic-ratelimit-unified-5h-reset': new Date(Date.now() + 3_600_000).toISOString(),
+        },
+        null,
+        {
+          requestStartedAt: new Date().toISOString(),
+          resetGenerations: accountQuota.resetGenerations(accountId),
+        },
+      )
+      return { ...fresh, probed_at: new Date().toISOString() }
+    },
+  })
+  const result = await buildClaudeResetRedeem({
+    ...args,
+    refreshUsage,
+    transport,
+    idempotencyKey: 'session-only',
+    card: claudeResetCardRef(args.id, 'grant_other'),
+  })
+  assert.equal(result.data.outcome, 'reset')
+  await accountQuota.flushQuota()
+  const { headers } = accountQuota.repo.get(accountId).unified
+  assert.equal(headers['5h'].utilization, 0.44)
+  assert.equal(headers['7d'].utilization, 0.95)
+  assert.equal(accountQuota.canAccept(accountId).ok, false)
+  assert.equal(posts.length, 1)
 })
 
 test('query projects every held grant with an opaque card ref and hides grant ids', async () => {

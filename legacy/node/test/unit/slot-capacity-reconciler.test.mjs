@@ -28,7 +28,7 @@ function fixture({
   const reconciler = createSlotCapacityReconciler({
     projectRoot,
     listTargets: () => [...records.values()].map((vm) => structuredClone(vm)),
-    getRouting: () => routing,
+    getRouting: () => ({ ...routing, slot_capacity: { enabled: true, ...routing.slot_capacity } }),
     readStats: async (vm) => counters.get(vm.id) || { oomKills: 0, pidsMaxHits: 0, pidsLimit: 256 },
     raiseMemory: async (_root, vm, memory, { routing: r } = {}) => {
       if (validateRaise) {
@@ -76,7 +76,7 @@ const max20 = (id, machine = { memory: '512m' }) => ({
   claude: { rate_limit_tier: 'default_claude_max_20x' },
 })
 
-test.beforeEach(() => configureSlotCapacity())
+test.beforeEach(() => configureSlotCapacity({ enabled: true }))
 
 test('a native-multisession Max 20x CRAG slot is raised online to its 3g tier (#2789)', async () => {
   const fx = fixture({ vms: [nativeCrag(max20('cf-m', { memory: '1g' }))], validateRaise: true })

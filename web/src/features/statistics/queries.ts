@@ -16,12 +16,17 @@ const STATS_KEY = ['panel', 'statistics'] as const
 
 export const LEADERBOARD_DEFAULT_LIMIT = 50
 
-export function usageOverviewQueryOptions(tz: string) {
+export function usageOverviewQueryOptions(tz: string, global = false) {
   return queryOptions({
-    queryKey: [...STATS_KEY, 'overview', tz] as const,
+    queryKey: [
+      ...STATS_KEY,
+      'overview',
+      tz,
+      ...(global ? ['global'] : []),
+    ] as const,
     queryFn: ({ signal }) =>
       api<UsageLogsOverview>(
-        `/api/panel/usage-logs/overview?tz=${encodeURIComponent(tz)}`,
+        `/api/panel/usage-logs/overview?tz=${encodeURIComponent(tz)}${global ? '&visibility=global' : ''}`,
         { signal }
       ),
     staleTime: 10_000,
@@ -35,12 +40,21 @@ export function usageOverviewQueryOptions(tz: string) {
 export function statisticsQueryOptions(
   range: StatsRange,
   dimension: StatsDimension,
-  tz: string
+  tz: string,
+  global = false
 ) {
   return queryOptions({
-    queryKey: [...STATS_KEY, 'chart', range, dimension, tz] as const,
+    queryKey: [
+      ...STATS_KEY,
+      'chart',
+      range,
+      dimension,
+      tz,
+      ...(global ? ['global'] : []),
+    ] as const,
     queryFn: ({ signal }) => {
       const qs = new URLSearchParams({ range, dimension, tz })
+      if (global) qs.set('visibility', 'global')
       return api<StatisticsData>(`/api/panel/statistics?${qs}`, { signal })
     },
     staleTime: 30_000,
@@ -55,10 +69,19 @@ export function leaderboardQueryOptions(
   range: StatsRange,
   scope: LeaderboardScope,
   limit: number,
-  tz: string
+  tz: string,
+  global = false
 ) {
   return queryOptions({
-    queryKey: [...STATS_KEY, 'leaderboard', range, scope, limit, tz] as const,
+    queryKey: [
+      ...STATS_KEY,
+      'leaderboard',
+      range,
+      scope,
+      limit,
+      tz,
+      ...(global ? ['global'] : []),
+    ] as const,
     queryFn: ({ signal }) => {
       const qs = new URLSearchParams({
         range,
@@ -66,6 +89,7 @@ export function leaderboardQueryOptions(
         limit: String(limit),
         tz,
       })
+      if (global) qs.set('visibility', 'global')
       return api<LeaderboardData>(`/api/panel/statistics/leaderboard?${qs}`, {
         signal,
       })

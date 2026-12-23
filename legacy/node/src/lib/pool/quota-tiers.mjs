@@ -133,7 +133,6 @@ export function isNearLimit(acc, policy, { now = Date.now() } = {}) {
   const p = policy || resolveTierPolicy({}, accountTierKey(acc))
   const limit5 = Number(p.limit_5h ?? p.safety_ratio ?? 0.85)
   const limit7 = Number(p.limit_7d ?? p.weekly_safety_ratio ?? 0.8)
-  const gate = quotaGateOf(p)
   const u = acc?.unified || {}
   const listed = listQuotaFromHeaders(u, { now })
   const o5 = u.official?.['5h'] || u['5h'] || {}
@@ -148,7 +147,10 @@ export function isNearLimit(acc, policy, { now = Date.now() } = {}) {
     : listed.utilization_7d != null
       ? listed.utilization_7d
       : o7.utilization
-  return gateZone(utilRatio(u5), limit5, gate) !== GATE_OPEN || gateZone(utilRatio(u7), limit7, gate) !== GATE_OPEN
+  return (
+    gateZone(utilRatio(u5), limit5, quotaGateOf(p, '5h')) !== GATE_OPEN ||
+    gateZone(utilRatio(u7), limit7, quotaGateOf(p, '7d')) !== GATE_OPEN
+  )
 }
 
 /** Sync non-overridden slot concurrency and RPM to the resolved tier defaults when they drift. */

@@ -801,6 +801,19 @@ function isAbortErr(error, signal) {
   )
 }
 
+// Match the Rust gateway's bounded wait only for an actual tool response in
+// the current turn. A tool list or an earlier tool_result is not a continuation.
+function hasTrailingToolResults(body) {
+  const tail = Array.isArray(body?.messages) ? body.messages.at(-1) : null
+  return (
+    tail?.role === 'user' &&
+    Array.isArray(tail.content) &&
+    tail.content.some(
+      (block) => block?.type === 'tool_result' && typeof block.tool_use_id === 'string' && block.tool_use_id.trim(),
+    )
+  )
+}
+
 /**
  * Anthropic / Claude VM FailoverRunner backed solely by Rust `kin-scheduler` (M3 / D4).
  *
@@ -1203,6 +1216,21 @@ export class FailoverRunner {
         : undefined
     const resolvedAdminDiagnostic = isAdminDiagnostic !== undefined ? Boolean(isAdminDiagnostic) : Boolean(pinVmId)
 
+    const sessionTurn =
+      protocol === 'anthropic.messages' &&
+      !skipSessionSeat &&
+      !batchMember &&
+      !isEphemeralProbe &&
+      !inboundIdentity?.isEphemeralProbe
+    const toolReply = sessionTurn && hasTrailingToolResults(canonicalBody)
+    // A retry or node switch must not renew the time available to wait for the prior turn.
+    const sessionWaitBudget = () => {
+      if (!sessionTurn) return {}
+      const remaining = Math.max(0, deadline - Date.now())
+      if (toolReply) return { hasTrailingToolResults: true, isToolContinuation: true, maxWaitMs: remaining }
+      // noQueue skips capacity waits only. Same-session turns still use the FIFO.
+      return { maxWaitMs: remaining }
+    }
     const baseAcquireParams = {
       requestId: schedulerRequestId,
       originPoolId: resolvedOriginPoolId,
@@ -1260,7 +1288,7 @@ export class FailoverRunner {
     let acquired
     try {
       acquired = await rt.acquireNode(
-        { ...baseAcquireParams, attemptNo: 1, excludeNodes: [...excludedNodeKeys] },
+        { ...baseAcquireParams, ...sessionWaitBudget(), attemptNo: 1, excludeNodes: [...excludedNodeKeys] },
         { signal },
       )
     } catch (err) {
@@ -1482,6 +1510,7 @@ export class FailoverRunner {
             failure: failureReport,
             next_attempt: {
               ...baseAcquireParams,
+              ...sessionWaitBudget(),
               attemptNo: budget.hops + 1,
               excludeNodes: [...switchExclude],
             },
@@ -1519,6 +1548,7 @@ export class FailoverRunner {
             reacquired = await rt.acquireNode(
               {
                 ...baseAcquireParams,
+                ...sessionWaitBudget(),
                 attemptNo: budget.hops + 1,
                 excludeNodes: [...excludedNodeKeys],
               },

@@ -11,7 +11,8 @@
  * (writes the previous data/request-logs/YYYY-MM-DD.jsonl format alongside).
  *
  * Env: KIN_REQUEST_LOG_MODE=off|normal|debug (default normal)
- * Per-request override: X-Kin-Debug: 1 or X-Kin-Log: debug|normal|off
+ * Per-request diagnostic override: X-Kin-Debug: 1 or X-Kin-Log: debug|normal|off
+ * Owned/billable request summaries always persist, including in off mode.
  */
 
 import fs from 'node:fs'
@@ -56,7 +57,7 @@ export const LOGGING_RETAIN_DAYS_MAX = 90
 export const LOGGING_MAX_MB_MIN = 0
 export const LOGGING_MAX_MB_MAX = 102400
 
-const DEFAULT_RETAIN_DAYS = 7
+const DEFAULT_RETAIN_DAYS = 30
 const DEFAULT_DEBUG_RETAIN_DAYS = 3
 const DEFAULT_MAX_MB = 2048
 const DEFAULT_JSONL_MAX_PENDING = 10_000
@@ -652,9 +653,9 @@ export function resolveLogMode(envMode, req) {
   return MODES.has(base) ? base : 'normal'
 }
 
-export function newRequestId(req) {
-  const incoming = String(req?.headers?.['x-request-id'] || '').trim()
-  if (incoming && incoming.length <= 128) return incoming
+export function newRequestId(_req) {
+  // This is the ledger's deduplication key, so callers must not choose it.
+  // Repeated finish() calls share the context id; separate HTTP calls do not.
   return crypto.randomUUID()
 }
 
@@ -1014,7 +1015,9 @@ export class RequestLogStore {
     const method = req?.method || 'POST'
     const ip = safeIp(req)
     const userAgent = String(req?.headers?.['user-agent'] || '').slice(0, 512)
+    const callerUserId = user_id ?? req?.apiKeyRecord?.user_id ?? null
     const ctx = {
+      callerUserId,
       request_id: requestId,
       mode,
       t0,
@@ -1049,9 +1052,9 @@ export class RequestLogStore {
         try {
           const liveLogs = this._getCache()?.liveLogs
           if (liveLogs && typeof liveLogs.startRequest === 'function') {
-            const resolvedUserId = user_id ?? req?.apiKeyRecord?.user_id ?? null
-            const resolvedVmOwnerId = vm_id ? this._resolveVmOwner(vm_id) : null
-            const resolvedOwnerId = owner_user_id ?? resolvedUserId ?? resolvedVmOwnerId ?? null
+            const resolvedUserId = callerUserId
+            const resolvedVmOwnerId = vm_id ? (callerUserId ?? this._resolveVmOwner(vm_id)) : null
+            const resolvedOwnerId = callerUserId ?? owner_user_id ?? resolvedVmOwnerId ?? null
             const resolvedKeyId = api_key_id ?? req?.apiKeyRecord?.id ?? null
             const resolvedSessionKey = session_key || session_id || outbound_session_id || null
             Promise.resolve(
@@ -1198,10 +1201,17 @@ export class RequestLogStore {
     try {
       const liveLogs = this._getCache()?.liveLogs
       if (liveLogs && typeof liveLogs.updatePhase === 'function') {
-        const enrichedPatch =
-          patch.vm_id && patch.vm_owner_user_id === undefined
-            ? { ...patch, vm_owner_user_id: this._resolveVmOwner(patch.vm_id) }
-            : patch
+        const caller = liveLogs.getInflightUserId?.(id) ?? patch.user_id ?? null
+        const enrichedPatch = { ...patch }
+        if (caller != null) {
+          enrichedPatch.user_id = caller
+          enrichedPatch.owner_user_id = caller
+          if (patch.vm_id || patch.vm_owner_user_id != null) enrichedPatch.vm_owner_user_id = caller
+          else if (patch.user_id != null) enrichedPatch.vm_owner_user_id = null
+        } else if (patch.vm_id && patch.vm_owner_user_id === undefined) {
+          enrichedPatch.vm_owner_user_id = this._resolveVmOwner(patch.vm_id)
+        }
+        if (patch.vm_id === null) enrichedPatch.vm_owner_user_id = null
         liveLogs.updatePhase(id, enrichedPatch, heartbeat)
       }
     } catch {}
@@ -1284,11 +1294,11 @@ export class RequestLogStore {
   }
 
   /**
-   * Write normal summary always (unless off).
+   * Always persist owned/billable summaries; off may suppress only unowned access logs.
    * Write debug full record when mode===debug.
    */
   finish(ctx, extra = {}) {
-    if (!ctx || ctx.mode === 'off') return null
+    if (!ctx) return null
     ctx._liveSettled = true
     this._detachLifecycle(ctx)
     const duration_ms = Math.max(0, Date.now() - (ctx.t0 || Date.now()))
@@ -1439,7 +1449,7 @@ export class RequestLogStore {
         return detail?.length ? JSON.stringify(detail) : null
       })(),
       // Ownership and billing columns
-      user_id: extra.user_id ?? null,
+      user_id: extra.user_id ?? ctx.callerUserId ?? null,
       vm_owner_user_id: null,
       group_id: extra.group_id ?? 1,
       rate_multiplier: Number.isFinite(Number(extra.rate_multiplier)) ? Number(extra.rate_multiplier) : 1,
@@ -1450,10 +1460,27 @@ export class RequestLogStore {
     if (summary.total_cost != null) {
       summary.actual_cost = extra.actual_cost ?? summary.total_cost * summary.rate_multiplier
     }
+    // "off" controls diagnostic logging, never the accounting ledger.
+    // Record owned calls and usage/cost even when a caller suppresses bodies.
+    if (ctx.mode === 'off') {
+      const owned =
+        summary.vm_id || summary.account_id || summary.final_account_id || summary.api_key_id || summary.user_id
+      const billed =
+        summary.image_usage != null ||
+        Object.entries(summary).some(
+          ([key, value]) =>
+            (key.endsWith('_tokens') || key.endsWith('_cost') || key === 'web_search_requests') &&
+            Number(value) !== 0 &&
+            value != null,
+        )
+      if (!owned && !billed) return null
+      summary.log_mode = 'normal'
+    }
     const classified = classifyRequestError(summary)
     if (classified?.error_class) summary.error_class = classified.error_class
 
-    summary.vm_owner_user_id = this._resolveVmOwner(extra.vm_id)
+    // A transfer during a managed request must not expose its bill to a later VM owner.
+    summary.vm_owner_user_id = summary.vm_id ? (summary.user_id ?? this._resolveVmOwner(summary.vm_id)) : null
 
     const concurrency = getCacheRuntime()?.concurrency || null
     if (typeof concurrency?.recordRpmObservation === 'function') {
@@ -1524,8 +1551,7 @@ export class RequestLogStore {
 
     const pgWriter = this._activePgLogWriter()
     const debugRec = ctx.mode === 'debug' ? this._buildDebugRecord(ctx, summary, extra) : null
-    if (pgWriter) {
-      pgWriter.enqueueUsageLog(summary, debugRec)
+    if (pgWriter && pgWriter.enqueueUsageLog(summary, debugRec)) {
       if (this.jsonlMirror) this._appendJsonl(summary)
       return summary
     }
@@ -1533,11 +1559,9 @@ export class RequestLogStore {
     // Do not close over `extra` or `ctx` inside write-behind callbacks so large
     // request/response payloads are released immediately once normal finish runs.
     const persist = () => {
-      try {
-        withSavepoint(this.repo.db, 'reqlog_sum', () => {
-          this.repo.insertSummaryIfAbsent(summary)
-        })
-      } catch {}
+      withSavepoint(this.repo.db, 'reqlog_sum', () => {
+        this.repo.insertSummaryIfAbsent(summary)
+      })
       if (this.jsonlMirror) this._appendJsonl(summary)
       if (!debugRec) return
       try {

@@ -83,7 +83,7 @@ test('DNS type suppression persists both toggle states and rejects non-booleans'
   assert.equal(disabled.snapshot().config.dns_disable_svcb_https, false)
 })
 
-test('clampBindLimit defaults to 5 and stays in 1..32', () => {
+test('clampBindLimit defaults to 1 and stays in 1..32', () => {
   assert.equal(clampBindLimit(undefined), MAX_VMS_PER_PROXY)
   assert.equal(clampBindLimit(5), 5)
   assert.equal(clampBindLimit(1), 1)
@@ -93,12 +93,17 @@ test('clampBindLimit defaults to 5 and stays in 1..32', () => {
   assert.equal(clampBindLimit('x'), MAX_VMS_PER_PROXY)
 })
 
-test('bind_limit defaults to 5 and is configurable', () => {
+test('bind_limit defaults to 1 and explicit admin configuration persists', () => {
   const pool = makePool()
   pool.importLines('10.0.0.1:1080')
   const id = pool.snapshot().proxies[0].id
-  assert.equal(pool.bindLimit(), 5)
-  assert.equal(pool.snapshot().config.bind_limit, 5)
+  assert.equal(pool.bindLimit(), 1)
+  assert.equal(pool.snapshot().config.bind_limit, 1)
+  assert.equal(pool.bind(id, 'vm-default-1').ok, true)
+  assert.equal(pool.bind(id, 'vm-default-2').error, 'proxy_bind_limit')
+  pool.unbind(id)
+  assert.equal(pool.updateConfig({ bind_limit: 5 }).ok, true)
+  pool.stopScheduler()
   for (let i = 1; i <= 5; i++) {
     const r = pool.bind(id, `vm-0${i}`)
     assert.equal(r.ok, true, `bind vm-0${i}`)
@@ -396,6 +401,26 @@ test('a hold left by a previous proxy is retagged when the current one also fail
   assert.equal(f.get('vm-failing').schedulable, false)
 })
 
+test('binding a different proxy lifts only the old automatic hold and preserves a tenant pause', (t) => {
+  const f = holdFixture(t)
+  const oldHold = { tag: 'proxy-b', message: 'proxy_probe_failed:not_listening' }
+  const bind = (id, proxyId) => bindVmProxy(f.root, id, { id: proxyId, host: '127.0.0.1', port: 1080 })
+  f.save(f.held('vm-stale', oldHold))
+  assert.equal(bind('vm-stale', 'proxy-b').schedulable, false)
+  assert.equal(f.get('vm-stale').schedule_hold.detail.tag, 'proxy-b')
+  assert.equal(bind('vm-stale', 'proxy-c').schedulable, true)
+  assert.equal(f.get('vm-stale').schedule_hold, undefined)
+
+  f.save({ ...f.held('vm-paused', oldHold), schedule_off: true, schedule_off_reason: 'tenant_paused' })
+  assert.equal(bind('vm-paused', 'proxy-c').schedulable, false)
+  assert.equal(f.get('vm-paused').schedule_hold, undefined)
+  assert.equal(f.get('vm-paused').schedule_off_reason, 'tenant_paused')
+
+  f.save(f.held('vm-manual', { ...oldHold, message: 'proxy_manually_disabled' }))
+  assert.equal(bind('vm-manual', 'proxy-c').schedulable, false)
+  assert.equal(f.get('vm-manual').schedule_hold.detail.message, 'proxy_manually_disabled')
+})
+
 test('a failed host helper only restricts its local consumers and healthy probes clear persisted holds', async (t) => {
   const a = await listenSocks()
   const b = await listenSocks()
@@ -420,6 +445,8 @@ test('a failed host helper only restricts its local consumers and healthy probes
     onDisableVm: (id, reason, proxyId) => reconcileProxyScheduleHold(root, id, proxyId, reason),
     onEnableVm: (id, _reason, proxyId) => reconcileProxyScheduleHold(root, id, proxyId),
   })
+  pool.state.config.bind_limit = 6 // Explicit fan-out fixture; production stays one VM per proxy.
+  pool.stopScheduler()
   const tracked = ['vm-local', 'vm-remote', 'vm-codex', 'vm-off', 'vm-maintenance', 'vm-healthy']
   const [broken, healthy] = pool.importLines(`${a.host}:${a.port}\n${b.host}:${b.port}`).items.map((p) => p.id)
   const save = (id, record) => fs.writeFileSync(path.join(vms, `${id}.json`), JSON.stringify(record))

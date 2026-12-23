@@ -58,7 +58,7 @@ export const VIEW_TITLES: Record<ViewId, string> = {
 // 监控组四页的职责边界，避免同一块数据在多页重复出现。
 export const VIEW_DESCRIPTIONS: Partial<Record<ViewId, string>> = {
   overview: '集群健康、账号可用性与近 1 小时服务质量',
-  statistics: '今日与历史的请求、费用、Token 和缓存；租户可按每台可用 VM 查看',
+  statistics: '今日与历史的请求、费用、Token 和缓存；租户按个人归属查看',
   logs: '逐条请求记录，支持筛选、导出与查看详情',
   lifecycles: '每个账号从上号到下线的记录',
 }
@@ -82,13 +82,13 @@ export const ROUTE_VIEWS = {
   '/account': null,
   '/overview': 'overview',
   '/statistics': 'statistics',
+  '/global-statistics': 'statistics',
   '/logs': 'logs',
   '/cluster': 'cluster',
   '/machines': 'machines',
   '/vm': 'vm',
-  // 账号生命周期是独立视图（admin / super / user，租户后端按归属隔离）。后端还没有单独
-  // 下发它，normalizeMeViews 让它跟随 `vm`；扩展可以按自己的角色收紧。
-  '/lifecycles': 'lifecycles',
+  // Lifecycle administration follows the tenant management allowlist.
+  '/lifecycles': 'users',
   '/import': 'import',
   '/pools': 'pools',
   '/specs': 'specs',

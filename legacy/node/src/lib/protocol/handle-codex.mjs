@@ -105,6 +105,7 @@ import {
   resolveSchedulerIdentity,
 } from '../identity/identity-rewrite.mjs'
 import { clientIp } from '../pool/sticky-router.mjs'
+import { searchHistoryFallback } from './codex-search-history.mjs'
 import { withCredentialRefreshLock } from '../transport/go-worker-client.mjs'
 import { queueAllowedByHeaders } from './queue-hint.mjs'
 import {
@@ -762,7 +763,14 @@ export function reasoningHistoryFallback(args, result) {
   }
 }
 
-export async function runCodexKernelHop({ hop, args = {}, onEvent, onReasoningFallback, onAttempt } = {}) {
+export async function runCodexKernelHop({
+  hop,
+  args = {},
+  onEvent,
+  onReasoningFallback,
+  onSearchHistoryFallback,
+  onAttempt,
+} = {}) {
   let emitted = false
   const wrapped = async (line) => {
     emitted = true
@@ -787,6 +795,20 @@ export async function runCodexKernelHop({ hop, args = {}, onEvent, onReasoningFa
       ...(await invoke(fallback.args)),
       reasoning_history_retried: true,
       reasoning_history_fallback: fallback.info,
+    }
+  }
+  const searchFallback =
+    !emitted && !result?.transport_retried && !result?.reasoning_history_retried
+      ? searchHistoryFallback(args, result)
+      : null
+  if (searchFallback) {
+    if (onSearchHistoryFallback)
+      await onSearchHistoryFallback({ originalResult: result, body: searchFallback.args.body, ...searchFallback.info })
+    if (args.signal?.aborted) return result
+    result = {
+      ...(await invoke(searchFallback.args)),
+      search_history_retried: true,
+      search_history_fallback: searchFallback.info,
     }
   }
   return result
@@ -1703,6 +1725,9 @@ export async function handleCodexProtocol({
           onReasoningFallback: ({ body: retryBody }) => {
             if (captureOutbound) logBag.outbound_body = retryBody
           },
+          onSearchHistoryFallback: ({ body: retryBody }) => {
+            if (captureOutbound) logBag.outbound_body = retryBody
+          },
           onEvent: async (line) => {
             hopEmitted = true
             markCommitted()
@@ -1850,7 +1875,8 @@ export async function handleCodexProtocol({
           policyRefusal = healed.policyRefusal
         }
       }
-      let sameAccountRetries = result?.transport_retried || result?.reasoning_history_retried ? 1 : 0
+      let sameAccountRetries =
+        result?.transport_retried || result?.reasoning_history_retried || result?.search_history_retried ? 1 : 0
       while (
         !policyRefusal &&
         sameAccountRetries < failoverBudget.maxSameAccountRetries &&
@@ -1910,6 +1936,11 @@ export async function handleCodexProtocol({
       if (result?.reasoning_history_retried) {
         logBag.attempt_count += 1
         logBag.reasoning_history_retried = true
+      }
+      if (result?.search_history_retried) {
+        logBag.attempt_count += 1
+        logBag.search_history_retried = true
+        logBag.hop_meta = { ...logBag.hop_meta, search_history_fallback: result.search_history_fallback }
       }
       last = result
       const hopUsage = result.usage || result.body?.usage || result.body?.response?.usage || null

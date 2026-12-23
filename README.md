@@ -24,6 +24,10 @@
 
 ---
 
+本地 v2.0.253 定制候选使用 Node 控制面和同版本 Rust 调度器。租户权限及长期账单保留依赖该入口。上游默认纯 Rust 网关尚未移植这些定制。详见 [公司订阅管理扩展](docs/COMPANY_SUBSCRIPTIONS.md)。
+
+生产镜像、VM 分配及备份状态见 [生产部署记录](docs/PRODUCTION_STATUS.md)，故障恢复见 [恢复手册](docs/DISASTER_RECOVERY.md)。
+
 ## ❤️ 赞助商 / Sponsors
 
 <details>

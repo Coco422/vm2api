@@ -109,19 +109,12 @@ export function parseAllowedIds(value) {
 
 export function keyScopeFromRecord(rec) {
   if (!rec) return { group_type: 'all', allowed_vms: [], vm_pool_id: null }
-  const group_type = normalizeGroupType(rec.group_type) || 'all'
-  const vm_pool_id = group_type === 'gemini' ? null : poolIdOf(rec.vm_pool_id)
-  const owner_id = normalizeOwnerId(rec.owner_id)
-  const explicitTier = normalizePermissionTier(rec.permission_tier, { fallback: null })
-  let tier = explicitTier || (owner_id ? 'tenant' : 'platform')
-  if (owner_id && tier === 'platform') tier = 'tenant'
-  const pinnedVms = parseAllowedVms(rec.allowed_vms)
-  const keepAllVms = tier === 'resource' && group_type === 'all' && pinnedVms.length > 0
+  const { permission_tier, group_type, allowed_vms, vm_pool_id } = keyTierPolicyFromRecord(rec)
   return {
     group_type,
-    allowed_vms: vm_pool_id || group_type === 'gemini' || (group_type === 'all' && !keepAllVms) ? [] : pinnedVms,
+    allowed_vms,
     vm_pool_id,
-    ...(tier !== 'platform' ? { permission_tier: tier } : {}),
+    ...(permission_tier !== 'platform' ? { permission_tier } : {}),
   }
 }
 
@@ -367,7 +360,8 @@ export function keyTierPolicyFromRecord(rec) {
     owner_id,
     category,
     group_type,
-    allowed_vms: permission_tier === 'resource' || group_type !== 'all' ? allowed_vms : [],
+    // Legacy managed keys can have an explicit cross-platform VM grant predating 068.
+    allowed_vms: permission_tier === 'resource' || rec.user_id || group_type !== 'all' ? allowed_vms : [],
     vm_pool_id,
     api_endpoint_id,
     allowed_endpoints,
@@ -994,9 +988,17 @@ export function resolvePoolAccessForKey({
   const hasEndpoints = Array.isArray(apiEndpoints)
   const epById = hasEndpoints ? new Map(apiEndpoints.map((e) => [e.id, e])) : null
 
+  // A pool may narrow an existing resource grant. Its runtime membership must
+  // not replace the VM IDs a tenant key received at issuance.
+  const keyPolicy = isMaster ? null : keyTierPolicyFromRecord(key)
+  const poolGrantsResources = allowedPoolIds.length > 0
+  const checkVmGrant =
+    keyPolicy &&
+    (keyPolicy.allowed_vms.length > 0 || (keyPolicy.permission_tier === 'resource' && !poolGrantsResources))
   const admittedMembers = enabledMembers.filter((m) => {
     // 1. Owner & inventory intersection
     if (m.node_type === 'claude_vm' || m.node_type === 'codex_vm') {
+      if (checkVmGrant && !keyPolicy.allowed_vms.includes(m.node_id)) return false
       if (hasVms) {
         const vm = vmById.get(m.node_id)
         if (!vm) return false

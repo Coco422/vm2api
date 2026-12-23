@@ -34,6 +34,7 @@ function serverPanelHandlers(src) {
 const PANEL_ROUTE_SAMPLES = [
   ['POST', '/api/panel/login'],
   ['POST', '/api/panel/logout'],
+  ['PATCH', '/api/panel/me'],
   ['GET', '/api/panel/dashboard'],
   ['GET', '/api/panel/database/metrics'],
   ['GET', '/api/panel/version'],
@@ -42,6 +43,7 @@ const PANEL_ROUTE_SAMPLES = [
   ['GET', '/api/panel/vms'],
   ['GET', '/api/panel/vms/vm-01'],
   ['PATCH', '/api/panel/vms/vm-01'],
+  ['PATCH', '/api/panel/vms/vm-01/quota-thresholds'],
   ['DELETE', '/api/panel/vms/vm-01'],
   ['POST', '/api/panel/vms/vm-01/schedulable'],
   ['POST', '/api/panel/vms/vm-01/cooldown/clear'],
@@ -163,6 +165,7 @@ const PANEL_ROUTE_SAMPLES = [
   ['GET', '/api/panel/usage-logs/overview'],
   ['GET', '/api/panel/statistics'],
   ['GET', '/api/panel/statistics/leaderboard'],
+  ['GET', '/api/panel/statistics/vm-batches'],
 ]
 
 test('panel route samples all have server handlers', () => {

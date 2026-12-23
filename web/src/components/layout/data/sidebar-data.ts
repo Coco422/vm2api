@@ -117,7 +117,19 @@ export function visibleNavGroups(
     | undefined
 ): NavGroup[] {
   if (!me) return []
-  return navGroupsFor(normalizeMeViews(me.role, me.views))
+  const groups = navGroupsFor(normalizeMeViews(me.role, me.views))
+  if (me.role !== 'user') return groups
+  return groups.map((group) => ({
+    ...group,
+    items: group.items.flatMap((item) =>
+      item.url === '/statistics'
+        ? [
+            { ...item, title: '全局统计', url: '/global-statistics' as const },
+            { ...item, title: '个人统计' },
+          ]
+        : [item]
+    ),
+  }))
 }
 
 /** Landing page for a role: 总览, else 虚拟机, else its first sidebar page. */

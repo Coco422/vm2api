@@ -8,6 +8,13 @@
 
 上游 hop 始终 `stream:true`。客户端 SSE 透传；非流或 `x-kin-delivery: verified` 则缓冲到 `message_stop` 再聚合。
 
+## Codex 搜索历史与无工具请求
+
+上下文压缩等请求可能带有历史 `web_search_call`，但当前 `tools` 为空。实测这类请求可能在输出前收到 `response protection is unavailable`；补充 `web_search` 声明可越过该错误。
+
+仅在收到这条精确错误、状态为 400/500/502、尚未输出任何事件时，同账号补充 `tools: [{type: 'web_search'}]` 与 `tool_choice: 'none'` 重试一次。所有历史项、加密推理、模型和会话标识保持原样，禁止发起新工具调用。已有工具声明、强制工具选择、`previous_response_id` 续接、取消或已提交的请求均不走此恢复；同一 hop 不叠加传输或推理历史恢复重试。模型过载与其他上游错误不属于此恢复范围。
+
+## CRAG Native V4 部署与协议边界
 ## CRAG 原生部署与协议边界（v1.5 / CRAG 5.0.0）
 
 `dataplane: "crag"` 一律采用 native CRAG（v1.5 默认钉选 `5.0.0`，支持 V5.1 `native_shm` 与 **Native V4 Headless Bridge**，`transport: "headless_bridge"`，兼容接收 `"tui"` 别名）与官方 Claude；省略版本和已存的 `legacy` 也走 `crag-v2` 通道，已退役的 `cc-node` 与 `share/crag/kin-kernel` 不再用于标准安装流程。`KIN_CRAG_V2_ROOT` 指向解压后的签名加密发布目录，必须包含 `encrypted: true` native manifest、完整 SHA-256 成员、架构匹配的 `crag-v2` 启动器、签名 `crag-v2.payload.enc`、发布公钥与官方 Claude（或 Custom OS 只读共享仓中经 `CRAG-OFFICIAL-CLAUDE-V1` 验签的 `claude`）；不接受旧 Node、明文 native 核心或未验签的独立部署变体。

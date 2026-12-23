@@ -80,7 +80,11 @@ describe('GPT quota after login', () => {
 })
 
 vi.mock('@/features/vm/vm-perms', () => ({
-  useVmPerms: () => ({ credential: true }),
+  useVmPerms: () => ({
+    credential: true,
+    resetCredits: true,
+    usageQuery: true,
+  }),
 }))
 vi.mock('@/features/vm/vm-actions-context', () => ({
   useVmActions: () => ({ refreshToken: vi.fn() }),

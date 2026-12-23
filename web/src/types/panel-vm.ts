@@ -766,6 +766,7 @@ export type Vm = {
     usable: boolean
     text?: string
     reason?: string
+    until?: number | null
   }
   proxy_configured?: boolean
   can_import_credential?: boolean
@@ -1275,6 +1276,13 @@ export type VmWindowProjection = {
 export type VmDetailPayload = {
   desktop_supported?: boolean
   vm?: Vm
+  delivery_lifecycle?: {
+    batch: string
+    firstSuccessAt: string | null
+    shutdownAt: string | null
+    confirmedStoppedBy: string | null
+    survivalDays: number | null
+  }
   kernel?: VmKernelSnapshot | null
   proxy?: VmProxySnap | null
   account?: Record<string, unknown> | null
@@ -1444,6 +1452,8 @@ export type VmQuotaOverride = Omit<
 > & {
   /** null / 缺省 = 跟随全局分档；0 = 本槽覆盖不限；正整数 = 本槽每日上限。 */
   daily_session_limit?: number | null
+  tenant_exact_5h?: boolean
+  tenant_exact_7d?: boolean
 }
 
 /** 单槽工作时段（`vm.policy.active_hours`）。start 晚于 end = 跨夜班次。 */

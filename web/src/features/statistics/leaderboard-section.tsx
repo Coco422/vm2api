@@ -203,6 +203,7 @@ function RankCell({ rank }: { rank: number }) {
 export function LeaderboardSection({
   scopes,
   tz,
+  global = false,
   scope,
   onScopeChange,
   scopeLabels,
@@ -210,6 +211,7 @@ export function LeaderboardSection({
 }: {
   scopes: LeaderboardScope[]
   tz: string
+  global?: boolean
   scope: LeaderboardScope
   onScopeChange: (scope: LeaderboardScope) => void
   scopeLabels?: Partial<Record<LeaderboardScope, string>>
@@ -220,7 +222,9 @@ export function LeaderboardSection({
   const [sortKey, setSortKey] = useState<SortKey | null>(null)
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc')
   const sortSelectRef = useRef<HTMLSelectElement>(null)
-  const board = useQuery(leaderboardQueryOptions(period, scope, entryLimit, tz))
+  const board = useQuery(
+    leaderboardQueryOptions(period, scope, entryLimit, tz, global)
+  )
   const entries = board.data?.entries
 
   const prefetchBoard = (
@@ -229,7 +233,7 @@ export function LeaderboardSection({
   ) => {
     if (!queryClient || (nextPeriod === period && nextScope === scope)) return
     void queryClient.prefetchQuery(
-      leaderboardQueryOptions(nextPeriod, nextScope, entryLimit, tz)
+      leaderboardQueryOptions(nextPeriod, nextScope, entryLimit, tz, global)
     )
   }
 

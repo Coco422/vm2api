@@ -1,22 +1,15 @@
-import { useState } from 'react'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
-import { toast } from 'sonner'
-import { api } from '@/lib/api'
 import { fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { formatWindowSpend } from '@/lib/vm-usage'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/confirm-dialog'
-import { dashboardQueryOptions } from '@/features/overview/queries'
 import { Meter, ResetAt } from '@/features/vm/detail-section-primitives'
 import {
   describeCodexCredits,
-  formatOpenaiQuotaRefreshToast,
   type CodexCreditsStatusKey,
-  type OpenaiQuotaPayload,
 } from '@/features/vm/openai-credits'
-import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
+import { useOpenaiQuotaActions } from '@/features/vm/openai-quota-actions'
 import { useVmPerms } from '@/features/vm/vm-perms'
 import { vmWindows } from '@/features/vm/vm-rack-model'
 
@@ -44,55 +37,19 @@ export function OpenaiQuotaPanel({
   cost5?: number
   cost7?: number
 }) {
-  const qc = useQueryClient()
-  const [confirm, setConfirm] = useState(false)
-  const canUse = useVmPerms().credential
-  const resetCredits = vm.reset_credits
-  const available = Math.max(0, Number(resetCredits?.available_count) || 0)
-  const expiry = resetCredits?.credits?.[0]?.expires_at
+  const {
+    available,
+    busy,
+    confirm,
+    expiry,
+    queryQuota,
+    resetCredits,
+    resetQuota,
+    setConfirm,
+  } = useOpenaiQuotaActions(vm)
+  const canUse = useVmPerms().resetCredits
   const creditView = describeCodexCredits(vm, now)
 
-  const refreshAll = async () => {
-    await Promise.all([
-      qc.invalidateQueries({ queryKey: vmQueryOptions(vm.id).queryKey }),
-      qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
-      qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
-    ])
-  }
-
-  const queryQuota = useMutation({
-    mutationFn: () =>
-      api<OpenaiQuotaPayload>(
-        `/api/panel/vms/${encodeURIComponent(vm.id)}/openai-quota/refresh`,
-        { method: 'POST' }
-      ),
-    onSuccess: async (data) => {
-      await refreshAll()
-      toast.success(formatOpenaiQuotaRefreshToast(data))
-    },
-    onError: (error: Error) => toast.error(error.message),
-  })
-
-  const resetQuota = useMutation({
-    meta: { vmWrite: true },
-    mutationFn: () =>
-      api<OpenaiQuotaPayload>(
-        `/api/panel/vms/${encodeURIComponent(vm.id)}/openai-quota/reset`,
-        { method: 'POST', signal: AbortSignal.timeout(90_000) }
-      ),
-    onSuccess: async (data) => {
-      setConfirm(false)
-      await refreshAll()
-      if (data?.warning === 'reset_credit_cache_refresh_failed') {
-        toast.warning('重置券已消费，但回读额度失败，请再点刷新')
-        return
-      }
-      toast.success('已使用一张重置券')
-    },
-    onError: (error: Error) => toast.error(error.message),
-  })
-
-  const busy = queryQuota.isPending || resetQuota.isPending
   return (
     <div className='grid gap-3'>
       <p className='m-0 text-xs text-muted-foreground'>Codex 额度</p>

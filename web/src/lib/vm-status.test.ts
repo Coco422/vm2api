@@ -19,6 +19,7 @@ import {
   isRestrictedSchedule,
   localProxyOptsFromProxy,
   localProxyText,
+  overloadCooldown,
   mainPoolCounts,
   poolStatus,
   proxyHostLabel,
@@ -1132,6 +1133,29 @@ describe('vmFailedAt', () => {
   })
 })
 
+describe('overload cooldown', () => {
+  it('shows the active deadline and keeps an expired snapshot restricted until refreshed', () => {
+    const until = Date.UTC(2026, 10, 23, 9, 57)
+    const vm = liveVm({
+      schedule_state: 'restricted',
+      restriction_reason: 'overloaded',
+      availability: { key: 'cool', usable: true, reason: 'overloaded', until },
+    })
+
+    expect(overloadCooldown(vm, until - 1000)).toMatchObject({
+      until,
+      timing: expect.stringMatching(/^预计 .+ 恢复$/),
+    })
+    expect(overloadCooldown(vm, until)?.timing).toBe(
+      '已到预计恢复时间，请刷新状态'
+    )
+    expect(overloadCooldown({ ...vm, schedule_state: 'off' }, until)).toBeNull()
+    expect(
+      overloadCooldown({ ...vm, restriction_reason: 'quota_5h_header' }, until)
+    ).toBeNull()
+  })
+})
+
 describe('custom quota window restriction labels (#1744)', () => {
   it('formats quota_24h_header as 24h 限制', () => {
     const slot = {
@@ -1516,7 +1540,13 @@ describe('saturation-split multi-reason badge priority: slot-level causes win', 
 
 describe('vmSessionOccupancy & seatTitle for OpenAI / Claude / Gemini', () => {
   it('excludes Codex display history when split seat counts are present', () => {
-    const vm: Vm = { id: 'history', platform: 'openai', sessions: { active: 2, max: 1 }, online_sessions: 0, held_sessions: 0 }
+    const vm: Vm = {
+      id: 'history',
+      platform: 'openai',
+      sessions: { active: 2, max: 1 },
+      online_sessions: 0,
+      held_sessions: 0,
+    }
     expect(vmSessionOccupancy(vm)).toMatchObject({ used: 0, isFull: false })
     expect(sessionBreakdown(vm)).toBe('在线 0 · 保留中 0')
     const history: Vm = {
@@ -1537,10 +1567,19 @@ describe('vmSessionOccupancy & seatTitle for OpenAI / Claude / Gemini', () => {
     expect(seatTitle(history)).toContain('在线 0 · 保留中 0')
   })
   it('falls back to the legacy total when a live node omits the split', () => {
-    const vm: Vm = { id: 'old', platform: 'anthropic', seats_used: 1, seats_max: 3 }
+    const vm: Vm = {
+      id: 'old',
+      platform: 'anthropic',
+      seats_used: 1,
+      seats_max: 3,
+    }
     expect(sessionBreakdown(vm)).toBe('占用 1')
-    expect(sessionBreakdown({ ...vm, online_sessions: 0, held_sessions: 0 })).toBe('占用 1')
-    expect(sessionBreakdown({ ...vm, online_sessions: 0, held_sessions: 1 })).toBe('在线 0 · 保留中 1')
+    expect(
+      sessionBreakdown({ ...vm, online_sessions: 0, held_sessions: 0 })
+    ).toBe('占用 1')
+    expect(
+      sessionBreakdown({ ...vm, online_sessions: 0, held_sessions: 1 })
+    ).toBe('在线 0 · 保留中 1')
   })
 
   it('separates OpenAI session occupancy from live inflight request count (capped and uncapped)', () => {

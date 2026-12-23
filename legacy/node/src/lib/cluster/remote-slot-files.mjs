@@ -529,7 +529,7 @@ export async function reconcileSlotCredentials(vm, slotDir, session = null) {
 }
 
 /** Point the node official CLI at worker credentials.json without rewriting its bytes. */
-export async function ensureRemoteOfficialCredentialLink(vm, slotDir, session = null) {
+export async function ensureRemoteOfficialCredentialLink(vm, _slotDir, session = null) {
   const s = session || (await nodeSession(vmNodeId(vm)))
   const remoteCred = `${remoteSlotDir(s.host, vm.id)}/${remoteSlotPath(CREDENTIALS)}`
   const sftp = await openSftp(s.client)

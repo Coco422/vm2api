@@ -133,7 +133,7 @@ export function LogsPane({
         <div className='space-y-1 py-3'>
           <SettingRow
             label='保留天数'
-            desc='usage_logs 请求明细保留天数（1–90 天，后台每 10 分钟定时清理）。超期明细删除前会将累计费用与 token 归档到账号累计用量，不影响终身统计。'
+            desc='普通访问日志保留 1–90 天。计费摘要长期归档，清理请求明细后仍可查询。'
           >
             <BoundedLogIntInput
               ariaLabel='保留天数'

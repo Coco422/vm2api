@@ -1,9 +1,10 @@
 import { Fragment, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import type { Vm } from '@/types/panel-vm'
+import type { Vm, VmQuotaView } from '@/types/panel-vm'
 import { SlidersHorizontal } from 'lucide-react'
 import { toast } from 'sonner'
 import {
+  api,
   graduateVmWarmup,
   patchVm,
   startVmWarmup,
@@ -178,7 +179,8 @@ export function VmSchedulingBlock({
     : vm.quota_policy
   const quotaOverride = vm.quota_override || {}
   const level = Number(vm.schedule_level)
-  const canEdit = useVmPerms().admin
+  const perms = useVmPerms()
+  const canEdit = perms.admin
   const qc = useQueryClient()
 
   const warmupMutation = useMutation({
@@ -250,7 +252,11 @@ export function VmSchedulingBlock({
             </button>
           ) : null}
         </div>
-        {canEdit ? <VmSchedulingEditor vm={vm} /> : null}
+        {perms.admin ? (
+          <VmSchedulingEditor vm={vm} />
+        ) : perms.quotaThresholds && !codex && vm.quota_inherited ? (
+          <VmQuotaThresholdEditor vm={vm} inherited={vm.quota_inherited} />
+        ) : null}
       </div>
 
       {occ ? (
@@ -523,6 +529,197 @@ function KnobRow({
       </div>
       {own ? children : null}
     </div>
+  )
+}
+
+const QUOTA_THRESHOLDS = [
+  {
+    key: 'limit_5h',
+    block: 'block_on_5h',
+    exact: 'tenant_exact_5h',
+    window: '5h',
+    label: '5h 闸线',
+  },
+  {
+    key: 'limit_7d',
+    block: 'block_on_7d',
+    exact: 'tenant_exact_7d',
+    window: '7d',
+    label: '7d 闸线',
+  },
+] as const
+const RATIO_OPTIONS = RATIO_STEPS.map((p): [number, string] => [p, `${p}%`])
+type QuotaThreshold = (typeof QUOTA_THRESHOLDS)[number]['key']
+type QuotaBlock = (typeof QUOTA_THRESHOLDS)[number]['block']
+
+type ThresholdDraft = Pick<Draft['quota'], QuotaThreshold>
+type TenantQuotaPatch = Partial<
+  Record<QuotaThreshold, number | null> & Record<QuotaBlock, true>
+>
+
+function thresholdChanged(
+  before: ThresholdDraft[QuotaThreshold],
+  current: ThresholdDraft[QuotaThreshold]
+) {
+  return (
+    before.own !== current.own ||
+    (current.own && before.value !== current.value)
+  )
+}
+
+function VmQuotaThresholdEditor({
+  vm,
+  inherited,
+}: {
+  vm: Vm
+  inherited: VmQuotaView
+}) {
+  const qc = useQueryClient()
+  const [draft, setDraft] = useState<{
+    before: ThresholdDraft
+    current: ThresholdDraft
+    enable: Partial<Record<QuotaBlock, boolean>>
+  } | null>(null)
+  const save = useMutation({
+    mutationFn: (body: TenantQuotaPatch) =>
+      api(`/api/panel/vms/${encodeURIComponent(vm.id)}/quota-thresholds`, {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+      }),
+    onSuccess: async () => {
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: vmQueryOptions(vm.id).queryKey }),
+        qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
+      ])
+      setDraft(null)
+      toast.success('调用闸线已更新')
+    },
+    onError: (error: Error) => toast.error(error.message || '更新失败'),
+  })
+  const pending = save.isPending
+
+  const submit = () => {
+    if (!draft) return
+    const body: TenantQuotaPatch = {}
+    for (const { key, block } of QUOTA_THRESHOLDS) {
+      const before = draft.before[key]
+      const current = draft.current[key]
+      if (thresholdChanged(before, current)) {
+        body[key] = current.own ? Number(current.value) / 100 : null
+      }
+      if (draft.enable[block]) body[block] = true
+    }
+    if (Object.keys(body).length) save.mutate(body)
+    else setDraft(null)
+  }
+
+  return (
+    <>
+      <Button
+        size='sm'
+        className='h-7 shrink-0 gap-1 px-2.5 text-xs shadow-sm'
+        onClick={() => {
+          const quota = draftOf(vm).quota
+          setDraft({ before: quota, current: quota, enable: {} })
+        }}
+      >
+        <SlidersHorizontal className='size-3.5' aria-hidden />
+        调用闸线
+      </Button>
+      <Dialog
+        open={draft !== null}
+        onOpenChange={(open) => !open && !pending && setDraft(null)}
+      >
+        {draft ? (
+          <DialogContent className='max-h-[88vh] overflow-y-auto sm:max-w-2xl'>
+            <DialogHeader>
+              <DialogTitle>调用闸线 · {vm.name || vm.id}</DialogTitle>
+              <DialogDescription>
+                保存本槽闸线时会同时开启对应闸线。已启用的闸线达到设定值后暂停接收新请求。「跟随」使用默认百分比。
+              </DialogDescription>
+            </DialogHeader>
+            <div className='grid gap-2 sm:grid-cols-2'>
+              {QUOTA_THRESHOLDS.map(({ key, block, exact, window, label }) => {
+                const current = draft.current[key]
+                const customChanged =
+                  current.own && thresholdChanged(draft.before[key], current)
+                const exactEnabled = vm.quota_override?.[exact] === true
+                const update = (next: Partial<typeof current>) =>
+                  setDraft({
+                    ...draft,
+                    current: {
+                      ...draft.current,
+                      [key]: { ...current, ...next },
+                    },
+                  })
+                return (
+                  <div key={key} className='space-y-2'>
+                    <KnobRow
+                      label={label}
+                      inheritedText={fmtQuota(key, inherited[key])}
+                      own={current.own}
+                      onOwnChange={(own) => update({ own })}
+                      disabled={pending}
+                    >
+                      <ChipGroup
+                        label={label}
+                        value={Number(current.value)}
+                        options={withCurrent(
+                          RATIO_OPTIONS,
+                          Number(current.value)
+                        )}
+                        onChange={(value) => update({ value })}
+                        disabled={pending}
+                      />
+                    </KnobRow>
+                    {exactEnabled || customChanged ? (
+                      <p className='px-1 text-xs text-muted-foreground'>
+                        {exactEnabled
+                          ? `${window} 闸线已启用`
+                          : `保存后启用 ${window} 闸线`}
+                      </p>
+                    ) : (
+                      <Button
+                        type='button'
+                        size='sm'
+                        variant={draft.enable[block] ? 'secondary' : 'outline'}
+                        aria-pressed={draft.enable[block] === true}
+                        disabled={pending}
+                        onClick={() =>
+                          setDraft({
+                            ...draft,
+                            enable: {
+                              ...draft.enable,
+                              [block]: !draft.enable[block],
+                            },
+                          })
+                        }
+                      >
+                        {draft.enable[block]
+                          ? `保存后启用 ${window} 闸线`
+                          : `启用 ${window} 闸线`}
+                      </Button>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+            <DialogFooter>
+              <Button
+                variant='outline'
+                disabled={pending}
+                onClick={() => setDraft(null)}
+              >
+                取消
+              </Button>
+              <Button disabled={pending} onClick={submit}>
+                {pending ? '保存中…' : '保存'}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        ) : null}
+      </Dialog>
+    </>
   )
 }
 
@@ -1000,10 +1197,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                             label={label}
                             value={Number(k.value)}
                             options={withCurrent(
-                              RATIO_STEPS.map((p): [number, string] => [
-                                p,
-                                `${p}%`,
-                              ]),
+                              RATIO_OPTIONS,
                               Number(k.value)
                             )}
                             onChange={(value) => setQuota(key, { value })}

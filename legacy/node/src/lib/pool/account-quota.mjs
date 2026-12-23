@@ -1815,8 +1815,9 @@ export class AccountQuota {
     const warnRatio = Number(policy.warn_ratio ?? this.config.warn_ratio ?? 0.75)
     const quotaConfig = this.quotaConfigFor(acc)
     const inflight = this.inflight.get(accountId) || 0
-    const gate = quotaGateOf(quotaConfig)
-    const band = gate.band
+    const gate5 = quotaGateOf(quotaConfig, '5h')
+    const gate7 = quotaGateOf(quotaConfig, '7d')
+    const band = gate5.band
 
     const limit = this.limitFor(acc, policy)
     if (inflight >= limit) {
@@ -1860,8 +1861,8 @@ export class AccountQuota {
     const w7 = headerWindowOrEmpty(acc.unified, '7d', { now })
     const u5 = asUtilRatio(w5.utilization)
     const u7 = asUtilRatio(w7.utilization)
-    const z5 = quotaConfig.block_on_5h !== false ? gateZone(u5, ratio, gate) : GATE_OPEN
-    const z7 = quotaConfig.block_on_7d !== false ? gateZone(u7, weeklyRatio, gate) : GATE_OPEN
+    const z5 = quotaConfig.block_on_5h !== false ? gateZone(u5, ratio, gate5) : GATE_OPEN
+    const z7 = quotaConfig.block_on_7d !== false ? gateZone(u7, weeklyRatio, gate7) : GATE_OPEN
 
     if (z5 === GATE_GATED) {
       acc.last_blocked = { at: new Date().toISOString(), window: '5h', utilization: u5, status: w5.status }
@@ -1873,10 +1874,10 @@ export class AccountQuota {
           utilization: u5,
           safety_ratio: ratio,
           limit_5h: ratio,
-          gate_overshoot: gate.overshoot,
+          gate_overshoot: gate5.overshoot,
           inflight,
           reset: w5.reset,
-          message: `5h usage ${(u5 * 100).toFixed(1)}% ≥ safety ${(ratio * 100).toFixed(0)}% + ${(gate.overshoot * 100).toFixed(0)}% overshoot; request blocked to protect quota`,
+          message: `5h usage ${(u5 * 100).toFixed(1)}% ≥ safety ${(ratio * 100).toFixed(0)}% + ${(gate5.overshoot * 100).toFixed(0)}% overshoot; request blocked to protect quota`,
         },
       }
     }
@@ -1892,10 +1893,10 @@ export class AccountQuota {
           safety_ratio: weeklyRatio,
           weekly_safety_ratio: weeklyRatio,
           limit_7d: weeklyRatio,
-          gate_overshoot: gate.overshoot,
+          gate_overshoot: gate7.overshoot,
           inflight,
           reset: w7.reset,
-          message: `7d usage ${(u7 * 100).toFixed(1)}% ≥ weekly ${(weeklyRatio * 100).toFixed(0)}% + ${(gate.overshoot * 100).toFixed(0)}% overshoot; request blocked to protect weekly quota`,
+          message: `7d usage ${(u7 * 100).toFixed(1)}% ≥ weekly ${(weeklyRatio * 100).toFixed(0)}% + ${(gate7.overshoot * 100).toFixed(0)}% overshoot; request blocked to protect weekly quota`,
         },
       }
     }
@@ -1916,7 +1917,7 @@ export class AccountQuota {
           limit_5h: ratio,
           limit_7d: weeklyRatio,
           band,
-          gate_overshoot: gate.overshoot,
+          gate_overshoot: (in5 ? gate5 : gate7).overshoot,
           inflight,
         },
       }
@@ -1946,7 +1947,7 @@ export class AccountQuota {
             utilization_7d: u7,
             limit_5h: ratio,
             limit_7d: weeklyRatio,
-            gate_overshoot: gate.overshoot,
+            gate_overshoot: (in5 ? gate5 : gate7).overshoot,
             stale_settled: stale,
             inflight,
             estimated_prompt_tokens: risk?.estimatedPromptTokens ?? null,
@@ -2074,15 +2075,16 @@ export class AccountQuota {
     const acc = account === undefined ? this._ensureForHotPath({ account_id: accountId }) : account
     const policy = this.policyFor(acc, { tier })
     const quotaConfig = this.quotaConfigFor(acc)
-    const gate = quotaGateOf(quotaConfig)
+    const gate5 = quotaGateOf(quotaConfig, '5h')
+    const gate7 = quotaGateOf(quotaConfig, '7d')
     const ratio = Number(policy.limit_5h ?? policy.safety_ratio ?? this.config.safety_ratio ?? 0.85)
     const weeklyRatio = Number(
       policy.limit_7d ?? policy.weekly_safety_ratio ?? this.config.weekly_safety_ratio ?? ratio,
     )
     const u5 = asUtilRatio(headerWindowOrEmpty(acc.unified, '5h').utilization)
     const u7 = asUtilRatio(headerWindowOrEmpty(acc.unified, '7d').utilization)
-    const z5 = quotaConfig.block_on_5h !== false ? gateZone(u5, ratio, gate) : GATE_OPEN
-    const z7 = quotaConfig.block_on_7d !== false ? gateZone(u7, weeklyRatio, gate) : GATE_OPEN
+    const z5 = quotaConfig.block_on_5h !== false ? gateZone(u5, ratio, gate5) : GATE_OPEN
+    const z7 = quotaConfig.block_on_7d !== false ? gateZone(u7, weeklyRatio, gate7) : GATE_OPEN
     return worstGateZone(z5, z7)
   }
 

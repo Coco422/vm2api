@@ -83,7 +83,7 @@ export const NATIVE_MULTISESSION_TIER_SPECS = Object.freeze({
 })
 
 export const SLOT_CAPACITY_DEFAULTS = Object.freeze({
-  enabled: true,
+  enabled: false,
   // Measured on crag 3.0.7 / Claude Code 2.1.321: a real conversation peaks at
   // 230–260 MiB and 22–28 tasks per process; an idle kernel uses ~20 MiB / ~80 tasks.
   per_session_mib: 320,

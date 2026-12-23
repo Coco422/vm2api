@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   invalidateQueries: vi.fn().mockResolvedValue(undefined),
   states: [] as unknown[],
   stateIndex: 0,
+  admin: true,
 }))
 
 vi.mock('react', async (importOriginal) => {
@@ -66,7 +67,7 @@ vi.mock('@/lib/api', async (importOriginal) => ({
 }))
 
 vi.mock('@/features/vm/vm-perms', () => ({
-  useVmPerms: () => ({ usageQuery: true }),
+  useVmPerms: () => ({ usageQuery: true, admin: mocks.admin }),
 }))
 
 vi.mock('@/components/confirm-dialog', () => ({
@@ -213,6 +214,14 @@ describe('ActiveUsageAction & conflict feedback (#1776)', () => {
       settle_remaining_ms: 270_000,
     }
 
+    mocks.admin = false
+    rerender(vm)
+    await mocks.mutations[0].onSuccess?.(settleResponse, undefined)
+    expect(toast.warning).toHaveBeenCalledWith(expect.any(String))
+    expect(rerender(vm)).not.toContain('按官方校准')
+    vi.mocked(toast.warning).mockClear()
+    mocks.admin = true
+    rerender(vm)
     await mocks.mutations[0].onSuccess?.(settleResponse, undefined)
     expect(toast.success).not.toHaveBeenCalled()
     expect(toast.warning).toHaveBeenCalledWith(

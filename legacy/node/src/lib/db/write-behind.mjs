@@ -1,27 +1,9 @@
-import { withSavepoint } from './database.mjs'
-
-/**
- * Batched write-behind flusher for hot-path request logging & accounting.
- *
- * The request's finish listener returns immediately without blocking on DB I/O;
- * queued callbacks commit together in short transactions (`BEGIN IMMEDIATE` on
- * SQLite, `BEGIN` on PostgreSQL) on the next `setImmediate` turn.
- *
- * Hardened with a bounded queue (`maxQueueSize`, default 10000) that drains a
- * synchronous batch on overflow to prevent unbounded memory growth / OOM,
- * plus live observability metrics (`writeBehindStats()`).
+/** Single-connection, transactional write batches. Keep failed work in order until committed.
+ * Callbacks must contain replay-safe database writes; this is an in-memory queue,
+ * not protection against SIGKILL, power loss or a destroyed database.
  */
-const DEFAULT_BATCH = 32
-const DEFAULT_MAX_QUEUE_SIZE = 10_000
-
-let batchSize = DEFAULT_BATCH
-let maxQueueSize = DEFAULT_MAX_QUEUE_SIZE
-
-const queue = []
-let draining = false
-let drainHandle = null
-let db = null
-
+let batchSize = 32
+let maxQueueSize = 10000
 const metrics = {
   enqueued: 0,
   flushed: 0,
@@ -33,58 +15,18 @@ const metrics = {
   highWaterMark: 0,
   lastFlushMs: 0,
 }
-
-function clampPositiveInt(value, fallback) {
-  const n = Number(value)
-  if (!Number.isFinite(n) || n < 1) return fallback
-  return Math.trunc(n)
-}
-
-function cancelScheduledDrain() {
-  if (drainHandle !== null) {
-    clearImmediate(drainHandle)
-    drainHandle = null
-  }
-}
-
-function scheduleDrain() {
-  if (draining || !db || !queue.length) return
-  draining = true
-  drainHandle = setImmediate(drain)
-}
-
-export function configureWriteBehind({ maxQueueSize: nextMax, batchSize: nextBatch } = {}) {
-  if (nextMax !== undefined) {
-    maxQueueSize = clampPositiveInt(nextMax, DEFAULT_MAX_QUEUE_SIZE)
-  }
-  if (nextBatch !== undefined) {
-    batchSize = clampPositiveInt(nextBatch, DEFAULT_BATCH)
-  }
-}
-
-export function resetWriteBehindStats() {
-  metrics.enqueued = 0
-  metrics.flushed = 0
-  metrics.batches = 0
-  metrics.overflows = 0
-  metrics.overflowDrains = 0
-  metrics.errors = 0
-  metrics.dropped = 0
-  metrics.highWaterMark = queue.length
-  metrics.lastFlushMs = 0
-}
+const RETRY_MS = 1000
+const queue = []
+let scheduled = null
+let db = null
+let rollbackFailed = false
 
 export function armWriteBehind(database, opts) {
-  db = database || null
-  if (opts && typeof opts === 'object') {
-    configureWriteBehind(opts)
-  }
-  if (!db) {
-    cancelScheduledDrain()
-    draining = false
-  } else if (queue.length > 0 && !draining) {
-    scheduleDrain()
-  }
+  if (opts) configureWriteBehind(opts)
+  const next = database || null
+  if (next !== db && queue.length) throw pendingError()
+  db = next
+  if (!db) cancelScheduled()
 }
 
 export function writeBehindArmed() {
@@ -92,58 +34,41 @@ export function writeBehindArmed() {
 }
 
 export function enqueueWrite(fn) {
+  if (!db) throw new Error('write-behind database is not armed')
   if (typeof fn !== 'function') return false
-  metrics.enqueued += 1
-
-  // Bounded queue overflow protection: synchronously drain a batch before accepting more.
+  metrics.enqueued++
   if (queue.length >= maxQueueSize) {
-    metrics.overflows += 1
-    if (db) {
-      const progressed = drainBatch()
-      if (progressed) {
-        metrics.overflowDrains += 1
-      } else {
-        // DB transaction could not start; run inline best-effort to avoid OOM & silent loss.
-        try {
-          fn()
-          metrics.flushed += 1
-        } catch (err) {
-          metrics.errors += 1
-          metrics.dropped += 1
-          console.warn('[write-behind]', err?.message || err)
-        }
-        return true
-      }
-    } else {
-      // Unarmed overflow guard: bound memory strictly by evicting the oldest entry.
-      queue.shift()
-      metrics.dropped += 1
-    }
+    metrics.overflows++
+    if (!drainBatch()) metrics.overflowDrains++
+    // Never drop accepted billing. Failed batches remain ordered until recovery.
   }
-
   queue.push(fn)
-  if (queue.length > metrics.highWaterMark) {
-    metrics.highWaterMark = queue.length
-  }
-  scheduleDrain()
+  metrics.highWaterMark = Math.max(metrics.highWaterMark, queue.length)
+  schedule()
   return true
 }
 
-export function flushWrites() {
-  cancelScheduledDrain()
-  if (!db || !queue.length) {
-    draining = false
-    return
+function cancelScheduled() {
+  if (scheduled) {
+    clearImmediate(scheduled)
+    clearTimeout(scheduled)
+    scheduled = null
   }
-  draining = true
-  try {
-    while (queue.length && db) {
-      if (!drainBatch()) break
-    }
-  } finally {
-    draining = false
-    if (db && queue.length) {
-      scheduleDrain()
+}
+
+function pendingError(cause) {
+  const err = new Error(`write-behind has ${queue.length} uncommitted write(s)`, { cause })
+  err.code = 'WRITE_BEHIND_PENDING'
+  return err
+}
+
+export function flushWrites() {
+  cancelScheduled()
+  while (queue.length) {
+    const failure = drainBatch()
+    if (failure) {
+      schedule(true)
+      throw pendingError(failure)
     }
   }
 }
@@ -152,112 +77,62 @@ export function pendingWrites() {
   return queue.length
 }
 
-export function writeBehindStats() {
-  return {
-    armed: !!db,
-    queued: queue.length,
-    maxQueueSize,
-    batchSize,
-    draining,
-    enqueued: metrics.enqueued,
-    flushed: metrics.flushed,
-    batches: metrics.batches,
-    overflows: metrics.overflows,
-    overflowDrains: metrics.overflowDrains,
-    errors: metrics.errors,
-    dropped: metrics.dropped,
-    highWaterMark: metrics.highWaterMark,
-    lastFlushMs: metrics.lastFlushMs,
+function schedule(retry = false) {
+  if (scheduled || !queue.length || !db) return
+  const run = () => {
+    scheduled = null
+    const failure = drainBatch()
+    if (failure) console.warn('[write-behind] batch retained; retrying:', failure.message)
+    schedule(!!failure)
   }
-}
-
-function drain() {
-  drainHandle = null
-  if (!db || !queue.length) {
-    draining = false
-    return
-  }
-  const progressed = drainBatch()
-  if (queue.length && progressed && db) {
-    drainHandle = setImmediate(drain)
-  } else {
-    draining = false
-  }
-}
-
-function runBatchItems(batch) {
-  let succeeded = 0
-  for (let i = 0; i < batch.length; i += 1) {
-    const fn = batch[i]
-    try {
-      withSavepoint(db, `wb_${i}`, fn)
-      succeeded += 1
-    } catch (err) {
-      metrics.errors += 1
-      metrics.dropped += 1
-      console.warn('[write-behind]', err?.message || err)
-    }
-  }
-  return succeeded
+  scheduled = retry ? setTimeout(run, RETRY_MS) : setImmediate(run)
+  scheduled.unref?.()
 }
 
 function drainBatch() {
-  if (!db || !queue.length) return false
+  if (!queue.length) return null
+  if (!db) return new Error('database is not armed')
+  if (rollbackFailed) return new Error('rollback failed; database connection requires recovery')
+  // Do not remove work until COMMIT succeeds. Failed callbacks roll the entire batch back.
+  const batch = queue.slice(0, batchSize)
   const started = performance.now()
-  const batch = queue.splice(0, batchSize)
-
-  // If the sync DB adapter is already inside an outer caller transaction (e.g. PgSyncDb),
-  // issuing raw BEGIN/COMMIT/ROLLBACK would prematurely commit or abort the caller's outer tx.
-  if (db.isTransaction || db.inTransaction) {
-    let enteredBatch = false
-    let succeeded = 0
-    try {
-      withSavepoint(db, 'wb_outer_batch', () => {
-        enteredBatch = true
-        succeeded = runBatchItems(batch)
-      })
-      metrics.flushed += succeeded
-      metrics.batches += 1
-      metrics.lastFlushMs = Math.round(Math.max(0, performance.now() - started) * 1000) / 1000
-      return true
-    } catch (err) {
-      if (!enteredBatch) {
-        queue.unshift(...batch)
-        metrics.errors += 1
-        console.warn('[write-behind]', err?.message || err)
-        return false
+  const nested = db.isTransaction || db.inTransaction
+  let began = false
+  try {
+    db.exec(nested ? 'SAVEPOINT wb_outer_batch' : db.engine === 'postgres' ? 'BEGIN' : 'BEGIN IMMEDIATE')
+    began = true
+    for (const fn of batch) fn()
+    db.exec(nested ? 'RELEASE SAVEPOINT wb_outer_batch' : 'COMMIT')
+    queue.splice(0, batch.length)
+    metrics.flushed += batch.length
+    metrics.batches++
+    metrics.lastFlushMs = performance.now() - started
+    return null
+  } catch (err) {
+    metrics.errors++
+    if (began) {
+      try {
+        db.exec(nested ? 'ROLLBACK TO SAVEPOINT wb_outer_batch' : 'ROLLBACK')
+        if (nested) db.exec('RELEASE SAVEPOINT wb_outer_batch')
+      } catch {
+        // An uncertain transaction must never be replayed or declared flushed.
+        rollbackFailed = true
       }
-      metrics.errors += 1
-      metrics.dropped += succeeded
-      console.warn('[write-behind]', err?.message || err)
-      return true
     }
+    return err
   }
+}
 
-  const beginSql = db.engine === 'postgres' ? 'BEGIN' : 'BEGIN IMMEDIATE'
-  try {
-    db.exec(beginSql)
-  } catch (err) {
-    queue.unshift(...batch)
-    metrics.errors += 1
-    console.warn('[write-behind]', err?.message || err)
-    return false
-  }
-
-  let succeeded = 0
-  try {
-    succeeded = runBatchItems(batch)
-    db.exec('COMMIT')
-    metrics.flushed += succeeded
-    metrics.batches += 1
-    metrics.lastFlushMs = Math.round(Math.max(0, performance.now() - started) * 1000) / 1000
-  } catch (err) {
-    try {
-      db.exec('ROLLBACK')
-    } catch {}
-    metrics.errors += 1
-    metrics.dropped += succeeded
-    console.warn('[write-behind]', err?.message || err)
-  }
-  return true
+export function configureWriteBehind({ maxQueueSize: max, batchSize: batch } = {}) {
+  if (max !== undefined)
+    maxQueueSize = Number.isFinite(Number(max)) && Number(max) > 0 ? Math.trunc(Number(max)) : 10000
+  if (batch !== undefined)
+    batchSize = Number.isFinite(Number(batch)) && Number(batch) > 0 ? Math.trunc(Number(batch)) : 32
+}
+export function writeBehindStats() {
+  return { armed: !!db, queued: queue.length, maxQueueSize, batchSize, draining: !!scheduled, ...metrics }
+}
+export function resetWriteBehindStats() {
+  for (const k of Object.keys(metrics)) metrics[k] = 0
+  metrics.highWaterMark = queue.length
 }

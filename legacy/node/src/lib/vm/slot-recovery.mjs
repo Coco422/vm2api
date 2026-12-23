@@ -65,6 +65,7 @@ import {
   applyUnschedulable,
   deriveScheduleFields,
   migrateScheduleRecord,
+  isSlotUpdatePending,
 } from '../pool/schedule-state.mjs'
 import { isCredentialRefreshFailed } from '../pool/availability.mjs'
 
@@ -681,26 +682,36 @@ export async function powerOnSlot({
   ops = {},
   by = null,
   runtimeOptions = {},
+  keepProxy = false,
   afoBackendModeStore = new AfoBackendModeStore(),
 }) {
   let vm = getVm(projectRoot, id)
   if (!vm) return { ok: false, status: 404, code: 'vm_not_found', error: 'vm not found' }
+  if (isSlotUpdatePending(vm))
+    return { ok: false, status: 409, code: 'slot_update_pending', error: '槽位升级尚未验收，请先完成升级修复' }
   try {
     if (!isKvmRuntime(vm) && !usesHostCodexRuntime(vm)) slotDockerCpus(vm)
   } catch (error) {
     return { ok: false, status: 400, code: error.code, error: error.message }
   }
   // A slot with an owner draws from its owner's proxies, the same rule as slot create.
-  const bound = proxyPool.ensureBoundToVm(id, vm.proxy?.id || null, {
-    ownerUserId: vmOwnerId(vm),
-    allowPlatformFallback: afoBackendModeStore.getConfig().allow_platform_proxy_fallback,
-  })
-  if (!bound) {
+  const bound = keepProxy
+    ? proxyPool.getProxyForVm(id)
+    : proxyPool.ensureBoundToVm(id, vm.proxy?.id || null, {
+        ownerUserId: vmOwnerId(vm),
+        allowPlatformFallback: afoBackendModeStore.getConfig().allow_platform_proxy_fallback,
+      })
+  if (!bound || (keepProxy && bound.id !== vm.proxy?.id)) {
     return { ok: false, status: 409, code: 'proxy_required', error: 'No SOCKS5 is bound or free for this VM' }
   }
-  bindVmProxy(projectRoot, id, bound)
-  await (fillTimezone || ((vmId) => fillVmTimezoneFromExit(projectRoot, proxyPool, vmId)))(id)
-  vm = getVm(projectRoot, id) || vm
+  if (!keepProxy) {
+    bindVmProxy(projectRoot, id, bound)
+    await (fillTimezone || ((vmId) => fillVmTimezoneFromExit(projectRoot, proxyPool, vmId)))(id)
+  }
+  vm = getVm(projectRoot, id)
+  if (!vm) return { ok: false, status: 404, code: 'vm_not_found', error: 'vm not found' }
+  if (isSlotUpdatePending(vm))
+    return { ok: false, status: 409, code: 'slot_update_pending', error: '槽位升级尚未验收，请先完成升级修复' }
   const runtimeBeforeBoot = structuredClone(vm.runtime || {})
   const boot = await (ops.startSlotReady || startSlotReady)(vm, projectRoot, { ...runtimeOptions, routing })
   if (!boot.ok || boot.rust_ok === false || boot.rust?.ok === false || boot.kernel?.ok === false) {
@@ -797,6 +808,7 @@ export async function recoverSlot({
   verifyAfter = null,
   afoBackendModeStore = undefined,
   ops = {},
+  keepProxy = false,
   now = () => Date.now(),
 }) {
   const vm = getVm(projectRoot, id)
@@ -882,7 +894,7 @@ export async function recoverSlot({
           if (proceed) {
             proceed = await step('start', async () =>
               startStepResult(
-                await powerOn({ projectRoot, id, proxyPool, routing, fillTimezone, afoBackendModeStore }),
+                await powerOn({ projectRoot, id, proxyPool, routing, fillTimezone, keepProxy, afoBackendModeStore }),
               ),
             )
           }
@@ -952,27 +964,41 @@ export async function reviveDownSlots({
   inspect = inspectSlotContainer,
   linkReady = nodeLinkReady,
   watchdog = null,
+  readTarget = null,
+  withLock = async (_id, run) => run(),
   logger = console,
 }) {
   const revived = []
-  for (const vm of vms) {
-    if (vm?.status !== 'running') continue
-    if (usesHostCodexRuntime(vm)) continue
-    if (vm.migration_pending || ['running', 'needs_attention'].includes(vm.slot_migration?.status)) continue
-    if (watchdog?.isHeld?.(vm.id)) continue
-    const nodeId = vmNodeId(vm)
-    if (nodeId && !linkReady(nodeId)) continue
+  const allowed = (vm) => {
+    const current = readTarget ? readTarget(vm.id) : vm
+    return (
+      current?.status === 'running' &&
+      !isSlotUpdatePending(vm) &&
+      !isSlotUpdatePending(current) &&
+      !current.migration_pending &&
+      !['running', 'needs_attention'].includes(current.slot_migration?.status)
+    )
+  }
+  const reviveOne = async (vm) => {
+    if (vm?.status !== 'running' || usesHostCodexRuntime(vm) || !allowed(vm)) return
+    let current = readTarget ? readTarget(vm.id) : vm
+    const nodeId = vmNodeId(current)
+    if (nodeId && !linkReady(nodeId)) return
     let state
     try {
-      state = await inspect(vm)
+      state = await inspect(current)
     } catch (error) {
       logger.warn(`[slot-revive] ${vm.id} inspect failed: ${error?.message || error}`)
-      continue
+      return
     }
-    if (state.running) continue
+    if (state.running || !allowed(vm) || watchdog?.isHeld?.(vm.id)) return
     const holdOwner = `slot-revive:${randomUUID()}`
     await watchdog?.hold?.(vm.id, holdOwner)
     try {
+      if (!allowed(vm)) return
+      current = readTarget ? readTarget(vm.id) : vm
+      state = await inspect(current)
+      if (state.running || !allowed(vm)) return
       const result = await powerOn(vm.id)
       revived.push({ id: vm.id, ok: !!result?.ok, code: result?.code || null })
       if (result?.ok)
@@ -980,6 +1006,13 @@ export async function reviveDownSlots({
       else logger.warn(`[slot-revive] ${vm.id} boot failed: ${result?.code || ''} ${result?.error || ''}`)
     } finally {
       watchdog?.release?.(vm.id, holdOwner)
+    }
+  }
+  for (const vm of vms) {
+    try {
+      await withLock(vm.id, () => reviveOne(vm))
+    } catch {
+      logger.warn(`[slot-revive] ${vm.id} recovery deferred`)
     }
   }
   return revived
@@ -1017,17 +1050,19 @@ export function createSlotBridgeHealer({
     lastAttempt.set(key, at)
     return true
   }
-  return async function healBridges(vms) {
+  return async function healBridges(vms, mayHeal = () => true) {
+    const allowed = (vm) =>
+      mayHeal(vm) && !isSlotUpdatePending(vm) && !isSlotUpdatePending((ops.getVm || getVm)(projectRoot, vm.id))
     const seenProxies = new Set()
     for (const vm of vms) {
-      if (vm?.status !== 'running') continue
+      if (vm?.status !== 'running' || !allowed(vm)) continue
       const nodeId = vmNodeId(vm)
       if (nodeId) {
         const manager = getCluster()
         const status = manager?.slotBridgeStatus(nodeId, vm.id)
         if (status?.link?.state !== 'ready') continue
         const alive = status.bridge?.alive && status.relays?.kernel?.alive && status.relays?.worker?.alive
-        if (alive || !due(`relay:${vm.id}`)) continue
+        if (alive || !allowed(vm) || !due(`relay:${vm.id}`)) continue
         try {
           const healed = await manager.healSlotBridges(nodeId, vm.id)
           if (healed.length) logger.warn(`[bridge-heal] ${vm.id} rebuilt ${healed.join(', ')}`)
@@ -1053,7 +1088,8 @@ export function createSlotBridgeHealer({
       }
       if (seenProxies.has(proxy.id)) continue
       seenProxies.add(proxy.id)
-      if ((await egressAlive(proxy.id)) || !due(`egress:${proxy.id}`)) continue
+      if ((await egressAlive(proxy.id)) || !allowed(vm) || !due(`egress:${proxy.id}`)) continue
+      if (!isDeepStrictEqual((ops.getVm || getVm)(projectRoot, vm.id)?.proxy, proxy)) continue
       const result = await startEgress(proxy)
       if (result?.ok) logger.warn(`[bridge-heal] kin-egress ${proxy.id} was down; restarted`)
       else logger.warn(`[bridge-heal] kin-egress ${proxy.id} restart failed: ${result?.error || 'unknown'}`)

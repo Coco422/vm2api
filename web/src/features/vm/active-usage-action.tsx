@@ -18,7 +18,7 @@ import { useVmPerms } from './vm-perms'
 
 export function ActiveUsageAction({ vm }: { vm: Vm }) {
   const qc = useQueryClient()
-  const canUse = useVmPerms().usageQuery
+  const perms = useVmPerms()
   const [conflict, setConflict] = useState<{
     vmId: string
     result: ActiveUsageQueryResult
@@ -45,7 +45,10 @@ export function ActiveUsageAction({ vm }: { vm: Vm }) {
         qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
         qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
       ])
-      const outcome = describeActiveUsageOutcome(data, forced)
+      const outcome = describeActiveUsageOutcome(
+        data && !perms.admin ? { ...data, can_force_reconcile: false } : data,
+        forced
+      )
       if (outcome.kind === 'reconciled') {
         setConflict(null)
         setConfirmOpen(false)
@@ -53,7 +56,7 @@ export function ActiveUsageAction({ vm }: { vm: Vm }) {
         return
       }
       setConfirmOpen(false)
-      if (outcome.canForceReconcile && data) {
+      if (perms.admin && outcome.canForceReconcile && data) {
         setConflict({ vmId: vm.id, result: data })
         toast.warning(outcome.message, {
           action: {
@@ -69,7 +72,7 @@ export function ActiveUsageAction({ vm }: { vm: Vm }) {
     onError: (error: Error) => toast.error(error.message),
   })
 
-  if (!canUse) return null
+  if (!perms.usageQuery) return null
   const unsupported = ['official-setup-token', 'apikey'].includes(
     vm.credential_mode || ''
   )
@@ -78,6 +81,7 @@ export function ActiveUsageAction({ vm }: { vm: Vm }) {
       ? describeActiveUsageOutcome(conflict.result, false)
       : null
   const canForceReconcile = Boolean(
+    perms.admin &&
     activeOutcome?.canForceReconcile &&
     conflictStillDivergent(vm, activeOutcome.retainedWindows)
   )
@@ -102,7 +106,7 @@ export function ActiveUsageAction({ vm }: { vm: Vm }) {
         title={
           unsupported
             ? '当前凭证不支持官方额度查询，请导入完整 OAuth'
-            : '查询官方最新额度并更新用量'
+            : '查询官方最新额度并更新用量，不消耗重置卡'
         }
         onClick={() => query.mutate(undefined)}
       >

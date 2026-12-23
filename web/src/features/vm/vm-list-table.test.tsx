@@ -71,6 +71,7 @@ vi.mock('@/hooks/use-mobile', () => ({
 }))
 vi.mock('./vm-actions-context', () => ({
   useVmActions: () => ({
+    perms,
     openSupplierTag: vi.fn(),
     openSubscriptionExpiry: vi.fn(),
   }),
@@ -79,7 +80,7 @@ vi.mock('./vm-action-menu', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./vm-action-menu')>()),
   VmActionMenu: () => null,
 }))
-const perms = vi.hoisted(() => ({ admin: false }))
+const perms = vi.hoisted(() => ({ admin: false, proxy: true }))
 vi.mock('./vm-perms', () => ({ useVmPerms: () => perms }))
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children?: ReactNode }) => <a>{children}</a>,

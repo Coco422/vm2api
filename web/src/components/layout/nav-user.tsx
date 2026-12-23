@@ -6,6 +6,7 @@ import {
   ListChecks,
   LogOut,
   Settings,
+  UserRoundCog,
   Users,
 } from 'lucide-react'
 import { getDisplayNameInitials } from '@/lib/utils'
@@ -36,9 +37,10 @@ type NavUserProps = {
   }
   /** Role views from /api/panel/me; entries the role cannot open are hidden. */
   views?: readonly string[] | null
+  onAccountSettings?: () => void
 }
 
-export function NavUser({ user, views }: NavUserProps) {
+export function NavUser({ user, views, onAccountSettings }: NavUserProps) {
   const { isMobile } = useSidebar()
   const canSettings = hasPanelView(views, 'settings')
   const canUsers = hasPanelView(views, 'users')
@@ -86,6 +88,12 @@ export function NavUser({ user, views }: NavUserProps) {
               </DropdownMenuLabel>
               <DropdownMenuSeparator />
               <DropdownMenuGroup>
+                {onAccountSettings && (
+                  <DropdownMenuItem onSelect={onAccountSettings}>
+                    <UserRoundCog />
+                    账号设置
+                  </DropdownMenuItem>
+                )}
                 <DropdownMenuItem asChild>
                   <Link to='/welcome'>
                     <ListChecks />

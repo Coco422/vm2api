@@ -41,6 +41,13 @@ export async function checkRustInferenceAdmission(opts) {
   return null
 }
 
+export const NODE_KERNEL_HEALTH_TIMEOUT_MS = 8000
+
+/** Remote health traverses SSH; a local 800ms budget misclassifies transport jitter as downtime. */
+export function rustKernelHealthTimeoutMs(exec, localMs = 800) {
+  return exec?.vm?.node_id ? NODE_KERNEL_HEALTH_TIMEOUT_MS : localMs
+}
+
 export function rustKernelPaths(exec = {}) {
   const base = workerPaths(exec)
   const runDir = base.runDir

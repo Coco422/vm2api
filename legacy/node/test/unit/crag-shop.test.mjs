@@ -146,7 +146,7 @@ test('shop ACL is limited to the buyer slice and session binding does not become
   assert.equal(buyerOwner({ ...PERSON, apiKeyKind: 'managed' }), null)
   assert.equal(buyerOwner({ panelUser: 'alice', panelUserId: 'alice-id' }), null)
   for (const role of ['user', 'super', 'admin']) {
-    assert.equal(authorizePanelRoute('POST', `${BASE}/orders/123/claim`, role).ok, true)
+    assert.equal(authorizePanelRoute('POST', `${BASE}/orders/123/claim`, role).ok, role === 'admin')
   }
   assert.equal(authorizePanelRoute('POST', `${BASE}/refund`, 'user').ok, false)
   assert.equal(cragShopRoute('GET', `${BASE}/orders/123/claim`), null)

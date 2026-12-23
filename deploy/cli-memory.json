@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "cli_sha256": "33ce145af30eeb17c274aecd768306f76d6e94e55f3f3603696a83cb77b404d6",
+  "source_sha256": "f411c6e445c3c8b369c2b428ba3c8f23eda7a75ae239e2c06a3640da20e4ff44",
+  "patched_source_sha256": "0a316fcf2f4889265190a3aab48fc47b529f771edad81a22391856bb044b099e",
+  "bun_version": "1.4.0",
+  "bun": {
+    "url": "https://github.com/oven-sh/bun/releases/download/bun-v1.4.0/bun-linux-x64-baseline.zip",
+    "member": "bun-linux-x64-baseline/bun",
+    "sha256": "184fb4595f0d401a217cf7c78c1bc430ba83314dab7a8b94805babbf7fa7097f",
+    "binary_sha256": "33d56b070be6a9e3da0ab013038b43d1645d0534ca811ecdba4472599117eb4b"
+  },
+  "upx": {
+    "url": "https://github.com/upx/upx/releases/download/v5.2.1/upx-5.2.1-amd64_linux.tar.xz",
+    "member": "upx-5.2.1-amd64_linux/upx",
+    "sha256": "402162aad30af47e60dbd767fb2e64ca394ace9727ba1f40283641f1d1b91657"
+  },
+  "projector_sha256": "39e8f86f9645f7a6f0882890b74faa724316e00c935cbe41350533f2bb584393"
+}

@@ -546,7 +546,7 @@ test('create rejects an unknown locale before writing the slot', async () => {
   }
 })
 
-test('GET /vms/create-options is available to a tenant user', async () => {
+test('GET /vms/create-options remains administrator-only for company tenants', async () => {
   const response = {}
   const handlePanel = createPanelHandler({
     cfg: { paths: { project: os.tmpdir() } },
@@ -568,11 +568,9 @@ test('GET /vms/create-options is available to a tenant user', async () => {
   })
   const handled = await handlePanel({ method: 'GET' }, {}, new URL('http://localhost/api/panel/vms/create-options'))
   assert.equal(handled, true)
-  assert.equal(response.status, 200, response.body?.error?.message || JSON.stringify(response.body))
-  assert.equal(response.body?.ok, true)
-  assert.equal(response.body.data.vm.memory, '4g')
-  assert.equal(response.body.data.vm.default_runtime, 'kvm')
-  assert.deepEqual(response.body.data.kvm, { ok: true, accel: 'tcg', error: null })
+  assert.equal(response.status, 403)
+  assert.equal(response.body?.error?.code, 'forbidden')
+  assert.equal(response.body?.data, undefined)
 })
 
 test('create enables the browser desktop only for an admin docker slot', async () => {
@@ -591,10 +589,14 @@ test('create enables the browser desktop only for an admin docker slot', async (
         { role, panelUsers: { getById: () => ({ vm_create_quota: 5 }), getByUsername: () => null } },
       )
       await handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/create'))
-      assert.equal(response.status, 200, `${role}: ${JSON.stringify(response.body)}`)
+      assert.equal(response.status, expect ? 200 : 403, `${role}: ${JSON.stringify(response.body)}`)
+      if (!expect) {
+        assert.equal(response.body.error.code, 'forbidden')
+        continue
+      }
       const vm = response.body.data.vm
       const saved = JSON.parse(fs.readFileSync(path.join(root, 'vms', `${vm.id}.json`), 'utf8'))
-      assert.equal(saved.desktop?.enabled === true, expect, `${role} desktop`)
+      assert.equal(saved.desktop?.enabled, true)
     } finally {
       fs.rmSync(root, { recursive: true, force: true })
     }

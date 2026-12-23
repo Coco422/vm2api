@@ -250,7 +250,7 @@ describe('P2-1 extensions cannot claim core roles or core views', () => {
   it('drops views that reuse a core id or route, or are not one segment', () => {
     expect(extensionViews(hijack).map((v) => v.id)).toEqual(['audit-trail'])
     expect(viewForPath('/users', [hijack])).toBe('users')
-    expect(viewForPath('/lifecycles', [hijack])).toBe('lifecycles')
+    expect(viewForPath('/lifecycles', [hijack])).toBe('users')
     expect(viewForPath('/staff', [hijack])).toBeUndefined()
     expect(viewForPath('/audit-trail', [hijack])).toBe('audit-trail')
   })

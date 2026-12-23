@@ -19,6 +19,7 @@ import { isCodexVm } from '@/lib/vm-kind'
 import {
   accountStatus,
   accountUsable,
+  overloadCooldown,
   poolStatus,
   proxyNamedLabel,
   restrictionBadgeText,
@@ -34,6 +35,7 @@ import {
   wrapHealthLabel,
 } from '@/lib/wrap-health'
 import { StatusMark } from '@/components/status-mark'
+import { TenantProxyBadge } from '@/features/company/tenant-proxy-badge'
 import { ActiveUsageAction } from '@/features/vm/active-usage-action'
 import { ClaudeResetActions } from '@/features/vm/claude-reset-actions'
 import { CodexKernelHealthFields } from '@/features/vm/codex-kernel-health-card'
@@ -116,14 +118,18 @@ function slotVerdict(
   vm: Vm,
   kernel: VmKernelSnapshot | null | undefined,
   proxy: VmProxySnap,
-  now: number
+  now: number,
+  revealProxy = true
 ): Verdict {
   const acc = accountStatus(vm)
   const proxyH = proxyHealthOf(vm, proxy)
   const hop = kernel?.rust_health
   const notes: string[] = []
   const proxyFailClosed =
-    !!vm.has_token && proxyH.score === 0 && proxyH.tone.cls === 'bad'
+    revealProxy &&
+    !!vm.has_token &&
+    proxyH.score === 0 &&
+    proxyH.tone.cls === 'bad'
 
   if (acc.cls === 'none') {
     return {
@@ -197,6 +203,7 @@ function money(value: unknown): number {
 
 export function VmStatusBoard(props: Props) {
   const perms = useVmPerms()
+  const revealProxy = perms.dashboard
   const {
     vm,
     lifecycle,
@@ -211,7 +218,7 @@ export function VmStatusBoard(props: Props) {
     today,
     billing,
   } = props
-  const verdict = slotVerdict(vm, kernel, proxy, now)
+  const verdict = slotVerdict(vm, kernel, proxy, now, revealProxy)
   const proxyH = proxyHealthOf(vm, proxy)
   const fable = fableCardInfo(vm)
   const windows = vmWindows(vm, now)
@@ -237,6 +244,8 @@ export function VmStatusBoard(props: Props) {
       : live5
   const spend7 = formatWindowSpend(cost7, vm.estimate_7d)
   const spendFable = formatWindowSpend(fableCost, vm.estimate_fable)
+  const overload = overloadCooldown(vm, now)
+  const restrictionUntil = overload?.until || restrictionUntilOf(vm)
   const telemetry = kernel?.telemetry
   const topology = kernel?.process_topology
   const route = kernelRouteLabel(
@@ -255,19 +264,31 @@ export function VmStatusBoard(props: Props) {
           <div className='flex items-start justify-between gap-3'>
             <div className='min-w-0'>
               <h2 className='text-lg leading-none font-semibold'>现状</h2>
-              <p className='mt-1.5 text-xs text-muted-foreground'>
-                {verdict.notes.length
-                  ? verdict.notes.join(' · ')
-                  : '这槽现在可以接推理'}
-              </p>
+              {overload ? null : (
+                <p className='mt-1.5 text-xs text-muted-foreground'>
+                  {verdict.notes.length
+                    ? verdict.notes.join(' · ')
+                    : '这槽现在可以接推理'}
+                </p>
+              )}
             </div>
-            <StatusMark tone={verdict.tone} variant='pill' />
+            {overload ? null : (
+              <StatusMark tone={verdict.tone} variant='pill' />
+            )}
           </div>
           <div className='mt-4 flex flex-wrap items-center gap-1.5'>
             {isCodexVm(vm) ? <OpenaiPlanBadge vm={vm} size='sm' /> : null}
-            <StatusMark tone={accountStatus(vm)} variant='pill' />
-            <StatusMark tone={poolStatus(vm)} variant='pill' />
-            <StatusMark tone={proxyH.tone} variant='pill' />
+            {overload ? null : (
+              <>
+                <StatusMark tone={accountStatus(vm)} variant='pill' />
+                <StatusMark tone={poolStatus(vm)} variant='pill' />
+              </>
+            )}
+            {revealProxy ? (
+              <StatusMark tone={proxyH.tone} variant='pill' />
+            ) : (
+              <TenantProxyBadge />
+            )}
             <StatusMark
               tone={{
                 key: vmRunning(vm) ? 'ok' : 'off',
@@ -334,15 +355,17 @@ export function VmStatusBoard(props: Props) {
                 ) : null}
               </span>
             </Field>
-            <Field label='限制至' compact>
-              {restrictionUntilOf(vm) ? (
-                <ResetAt value={restrictionUntilOf(vm)} now={now} />
+            <Field label={overload ? '预计恢复' : '限制至'} compact>
+              {overload && (!overload.until || overload.until <= now) ? (
+                overload.timing
+              ) : restrictionUntil ? (
+                <ResetAt value={restrictionUntil} now={now} />
               ) : (
                 '—'
               )}
             </Field>
-            <Field label='冷却' compact>
-              {restrictionCopy(vm)}
+            <Field label={overload ? '冷却原因' : '冷却'} compact>
+              {overload?.reason || restrictionCopy(vm)}
             </Field>
             <CircuitField vm={vm} now={now} />
           </div>
@@ -490,9 +513,13 @@ export function VmStatusBoard(props: Props) {
           </div>
           <div className='mt-3 divide-y'>
             <Field label='代理' compact>
-              <span className='font-mono text-xs'>
-                {proxyNamedLabel(proxy)}
-              </span>
+              {revealProxy ? (
+                <span className='font-mono text-xs'>
+                  {proxyNamedLabel(proxy)}
+                </span>
+              ) : (
+                <TenantProxyBadge />
+              )}
             </Field>
             <div className='space-y-2 py-2'>
               <VmSchedulingBlock vm={vm} conc={conc} rpm={rpm} />

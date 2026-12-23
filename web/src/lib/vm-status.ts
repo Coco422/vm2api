@@ -811,6 +811,30 @@ export function restrictionUntilOf(vm: Vm | undefined): number | null {
   return cool > 0 ? cool : null
 }
 
+export function overloadCooldown(vm: Vm | undefined, now: number) {
+  const availability = vm?.availability
+  const reason = vm?.restriction_reason || availability?.reason
+  if (
+    !vm ||
+    (vm.schedule_state
+      ? vm.schedule_state !== 'restricted'
+      : availability?.key !== 'cool') ||
+    (reason !== 'overloaded' && reason !== 'provider_overloaded')
+  )
+    return null
+
+  const until = availability?.until || restrictionUntilOf(vm)
+  return {
+    reason: '近期请求触发过载保护，暂不接收新请求。',
+    until,
+    timing: !until
+      ? '恢复时间待确认'
+      : until <= now
+        ? '已到预计恢复时间，请刷新状态'
+        : `预计 ${new Date(until).toLocaleTimeString('zh-CN', { hour12: false })} 恢复`,
+  }
+}
+
 /** 详情冷却格与限制态共用同一套文案，不另起一套冷却系统。 */
 export function restrictionCopy(vm: Vm | undefined): string {
   if (!vm) return '无限制'

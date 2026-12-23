@@ -14,11 +14,13 @@ import { BackendModeBanner } from '@/features/afo/backend-mode-banner'
 type AuthenticatedLayoutProps = {
   children?: ReactNode
   headerActions?: ReactNode
+  onAccountSettings?: () => void
 }
 
 export function AuthenticatedLayout({
   children,
   headerActions,
+  onAccountSettings,
 }: AuthenticatedLayoutProps) {
   const defaultOpen = getCookie('sidebar_state') !== 'false'
   return (
@@ -26,7 +28,7 @@ export function AuthenticatedLayout({
       <LayoutProvider>
         <SidebarProvider defaultOpen={defaultOpen}>
           <SkipToMain />
-          <AppSidebar />
+          <AppSidebar onAccountSettings={onAccountSettings} />
           <SidebarInset
             className={cn(
               // Set content container, so we can use container queries

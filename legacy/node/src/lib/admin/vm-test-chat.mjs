@@ -1384,7 +1384,7 @@ export async function runVmTestChat(opts = {}) {
       extraHeaders: opts.extraHeaders || {},
       requireCodexTerminal: opts.requireCodexTerminal === true,
     })
-    if (codex && !result?.ok && looksLikeCodexUnauthorized(result)) {
+    if (opts.allowCredentialRefresh !== false && codex && !result?.ok && looksLikeCodexUnauthorized(result)) {
       const sharedSingleWriter = isSharedCodexSingleWriter({
         fetchImpl: opts.fetchImpl,
         codexKernelOps: opts.codexKernelOps,

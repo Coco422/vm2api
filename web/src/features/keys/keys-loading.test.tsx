@@ -196,7 +196,7 @@ describe('keys VM list enabled guard (§4.6 ⑤)', () => {
       ).toEqual(['api-keys', 'me'])
       const labels = keysLoadingState.buttonClicks.map((b) => b.label)
       expect(labels).toContain('创建密钥')
-      expect(labels.includes('创建生图密钥')).toBe(role === 'admin')
+      expect(labels).not.toContain('创建生图密钥')
       keysLoadingState.buttonClicks
         .find((b) => b.label === '创建密钥')
         ?.onClick?.()

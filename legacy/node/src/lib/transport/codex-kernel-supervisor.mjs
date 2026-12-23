@@ -1769,7 +1769,10 @@ async function ensurePerSlotCodexKernelOnce(
     const stopped = await stopping
     if (!stopped.ok) return stopped
   }
-  const bin = bundledCodexKernelPath()
+  // The controller image can carry a pinned host-only kernel outside the bin bind mount.
+  // Slot images keep using codexKernelBinPath() and their existing payload.
+  const pinned = process.env.KIN_CODEX_RUNTIME_BIN
+  const bin = pinned ? existingBin(pinned) : codexKernelBinPath()
   if (!bin) return { ok: false, reason: 'bin_missing' }
   const paths = codexKernelPaths(exec)
   if (!paths.configPath) return { ok: false, reason: 'config_missing' }

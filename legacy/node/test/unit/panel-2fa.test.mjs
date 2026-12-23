@@ -4,6 +4,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { openDatabase, closeDatabase, getDb } from '../../src/lib/db/database.mjs'
+import { PanelUserStore } from '../../src/lib/admin/panel-users.mjs'
+import { updateTenantAccount } from '../../src/company/tenant-account.mjs'
 import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import { generateCode } from '../../src/lib/core/totp.mjs'
 import {
@@ -356,4 +358,25 @@ test('the challenge signing key survives a reopen and differs per install', () =
   } finally {
     fs.rmSync(other, { recursive: true, force: true })
   }
+})
+
+test('tenant rename retains enrollment and deletion releases the username', () => {
+  const users = new PanelUserStore({ db: getDb() })
+  const password = 'synthetic-password'
+  const account = users.create({ username: 'tenant-a', password })
+  const { recoveryCodes } = enroll(account.username)
+  enroll('tenant-b')
+  assert.equal(
+    updateTenantAccount(users, { userId: account.id, username: account.username }, {
+      current_password: password,
+      username: 'tenant-b',
+    }),
+    'tenant-b',
+  )
+  assert.equal(isTwoFactorEnabled('tenant-a'), false)
+  assert.equal(isTwoFactorEnabled('tenant-b'), true)
+  verifyTwoFactorCode('tenant-b', recoveryCodes[0])
+  assert.equal(twoFactorStatus('tenant-b').recovery_remaining, 9)
+  assert.equal(users.remove(account.id), true)
+  assert.equal(isTwoFactorEnabled('tenant-b'), false)
 })

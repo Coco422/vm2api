@@ -1,9 +1,29 @@
+import { tenantVmRecoveryBlock } from '../../company/tenant-vm-recovery.mjs'
+import { tenantTestKey } from '../../company/tenant-test.mjs'
 /**
  * /admin and /api/panel routes. Login / logout / me and { ok, data }
  * envelopes are unchanged; slot start/reload go through startSlotReady.
  */
 import { setSlotDesktopEnabled, slotDesktopStatus } from '../vm/slot-desktop.mjs'
 import { formatNodeKey, validateCredentialHealthRoutingPatch } from '../scheduler/scheduler-runtime.mjs'
+import { companyPanelMutationError } from '../../company/panel-policy.mjs'
+import { updateTenantAccount } from '../../company/tenant-account.mjs'
+import {
+  globalStatisticsRequested,
+  tenantStatisticsDimensions,
+  tenantUserLeaderboard,
+} from '../../company/statistics-access.mjs'
+import {
+  prepareVmDelivery,
+  recordDeliveryShutdown,
+  vmDeliveryBatchStatistics,
+  vmDeliveryLifecycle,
+} from '../../company/vm-delivery-statistics.mjs'
+import { mergeTenantVmQuotaThresholds } from '../../company/tenant-vm-quota.mjs'
+import { tenantKeyCreateInput, tenantKeyInput } from '../../company/tenant-keys.mjs'
+import { tenantPanelPayload } from '../../company/tenant-panel-privacy.mjs'
+import { redeemCompanyOpenaiReset } from '../../company/quota-reset-receipt.mjs'
+
 import { validateGeminiRoutingPatch } from '../gemini/routing-config.mjs'
 import {
   previewAnthropicBrandSanitizer,
@@ -21,6 +41,7 @@ import {
   clearPanelSessionCookie,
   revokePanelSessionAsync,
   revokeUserSessionsAsync,
+  verifyPanelSessionAsync,
   getPanelAdmin,
 } from '../core/security.mjs'
 import {
@@ -161,6 +182,7 @@ import {
   runVmTestChat,
   syncCodexCatalog,
 } from './vm-test-chat.mjs'
+import { createEgressAuditService } from './vm-egress-audit.mjs'
 import { VmTestScheduleError } from './vm-test-schedule.mjs'
 import { readCatalogSync, syncClaudeCatalog, syncGptCatalog, syncGeminiCatalog } from './catalog-monitor.mjs'
 import { setPriceOverride, listPriceOverrides, syncModelsDev } from './price-catalog.mjs'
@@ -193,6 +215,7 @@ import {
   enrichApiKeyViewsWithPools,
   syncVmPoolToSchedulerPool,
   syncVmPoolToSchedulerPoolPgTx,
+  schedulerPoolHasForeignKeys,
 } from './scheduler-pools-routes.mjs'
 import { publicEndpointView, fetchUpstreamModels, API_ENDPOINT_PRESETS } from './api-endpoints.mjs'
 import { runAnthropicConsole, resolveConsoleProxyUrl, savedEndpointKey } from './anthropic-console.mjs'
@@ -247,6 +270,7 @@ import {
   setActiveVm,
   clearActiveVm,
   setScheduleOff,
+  setTenantScheduleOff,
   setScheduleHold,
   markUnschedulable,
   clearUnschedulable,
@@ -289,7 +313,7 @@ import { stampVmKind, isCodexVm } from '../vm/vm-kind.mjs'
 import { parseAllowedModelsPatch } from '../pool/slot-model-gate.mjs'
 import { parseScheduleLevelInput, manualScheduleLevelOf } from '../pool/credential-weight.mjs'
 import { parseActiveHoursInput } from '../pool/active-hours.mjs'
-import { parseVmQuotaOverride } from '../pool/vm-quota-override.mjs'
+import { keepTenantExactGates, parseVmQuotaOverride } from '../pool/vm-quota-override.mjs'
 import { validateOpenAIQuotaPatch, normalizeOpenAIQuotaPolicy } from '../pool/openai-quota-policy.mjs'
 import { validateQuotaRoutingPatch } from '../pool/pool-scheduler.mjs'
 import { codexUserAgentOverride, validateInferenceWebsocketPatch } from '../protocol/codex-route.mjs'
@@ -354,6 +378,7 @@ import {
   retainKernelInstallSafetyHold,
   validateKernelTargets,
 } from '../vm/kernel-install.mjs'
+import { updateSlotKernel } from '../vm/slot-kernel-update.mjs'
 import { withSlotMaintenance } from '../vm/slot-maintenance.mjs'
 import { clearActiveVmFromDb, removeVmFromDb } from '../vm/vm-db-sync.mjs'
 import { renameVmIdAsync } from '../vm/vm-rename.mjs'
@@ -534,12 +559,7 @@ import {
   vmStepFacts,
 } from './onboarding.mjs'
 import { applyUsageProfile } from './usage-profile.mjs'
-import {
-  StatisticsRepo,
-  USER_ROLE_DIMENSIONS,
-  normalizeDimension,
-  normalizeRange,
-} from '../db/repos/statistics-repo.mjs'
+import { StatisticsRepo, normalizeDimension, normalizeRange } from '../db/repos/statistics-repo.mjs'
 
 const MISSING_TENANT_SENTINEL = '__missing_tenant_id__'
 
@@ -657,10 +677,6 @@ function usageLogFilters(req, u) {
   }
 }
 
-/**
- * Validated statistics params. A tenant may group by key, model, or their own
- * VMs. Grouping by user would name other tenants.
- */
 function statsParams(req, u, dimensionKey) {
   const isUser = panelIdentity(req).role === 'user'
   const rawRange = u.searchParams.get('range')
@@ -669,8 +685,14 @@ function statsParams(req, u, dimensionKey) {
   if (!range) return { error: `invalid range: ${rawRange}` }
   const dimension = rawDim ? normalizeDimension(rawDim) : 'model'
   if (!dimension) return { error: `invalid ${dimensionKey}: ${rawDim}` }
-  if (isUser && !USER_ROLE_DIMENSIONS.includes(dimension)) return { error: `${dimensionKey} not allowed: ${dimension}` }
-  return { range, dimension, tz: u.searchParams.get('tz') || 'UTC', owner_user_id: logsOwner(req, u) }
+  if (isUser && !tenantStatisticsDimensions(u, dimensionKey).includes(dimension))
+    return { error: `${dimensionKey} not allowed: ${dimension}` }
+  return {
+    range,
+    dimension,
+    tz: u.searchParams.get('tz') || 'UTC',
+    owner_user_id: globalStatisticsRequested(u) ? null : logsOwner(req, u),
+  }
 }
 
 function codexComputerDir(projectRoot, vmId) {
@@ -1195,9 +1217,14 @@ function reserveVmId(vmsDir, id) {
 export function createPanelHandler(ctx) {
   const codexMaintenance = createCodexKernelMaintenance({ fetchImpl: ctx.fetchImpl })
   let slotInventoryRunner = null
-  const json = (res, status, ...args) => {
+  const responseRequests = new WeakMap()
+  const json = (res, status, payload, ...rest) => {
     if (res && typeof res === 'object') res[PANEL_STATUS_SYM] = status
-    return (res?._integrationJson || ctx.json)(res, status, ...args)
+    const req = responseRequests.get(res)
+    if (req?.panelRole === 'user' && req.apiKeyKind !== 'master') {
+      payload = tenantPanelPayload(payload, { projectRoot: ctx.cfg?.paths?.project, ownerUserId: req.panelUserId })
+    }
+    return (res?._integrationJson || ctx.json)(res, status, payload, ...rest)
   }
   const readBody = (req, ...args) => (req?._integrationReadBody || ctx.readBody)(req, ...args)
   const resolvePanelDb = () => {
@@ -1266,6 +1293,20 @@ export function createPanelHandler(ctx) {
   })
   // A checkout can change under a live Node process; report its boot version.
   const runningVersion = readLocalVersion(ctx.cfg?.paths?.project)
+  const tenantRecoveryUntil = new Map()
+  const recoveryBlock = (vm) => {
+    const until = tenantRecoveryUntil.get(vm.id) || 0
+    if (until > Date.now()) return { code: 'recovery_cooldown', message: '该 VM 刚尝试过恢复，请稍后再试', until }
+    return tenantVmRecoveryBlock(vm, {
+      projectRoot: ctx.cfg.paths.project,
+      proxy: ctx.proxyPool?.getProxyForVm?.(vm.id),
+      availability: panel.vmRecoveryAvailability(vm, {
+        projectRoot: ctx.cfg.paths.project,
+        accountQuota: ctx.accountQuota,
+        routingConfig: ctx.routingConfig,
+      }),
+    })
+  }
   const kernelInstallJobs = new Map()
   const pruneKernelInstallJobs = () => {
     const now = Date.now()
@@ -1320,6 +1361,9 @@ export function createPanelHandler(ctx) {
     json,
     readRawBody,
   })
+  let egressAudit = ctx.egressAudit
+  const auditService = () =>
+    (egressAudit ||= createEgressAuditService({ projectRoot: cfg.paths.project, dataDir: cfg.paths.data }))
   const handleArtifactDownload = createArtifactDownloadHandler({
     projectRoot: cfg?.paths?.project,
     subscriptions: { crag: ctx.cragSubscription, craggemini: ctx.geminiCragSubscription },
@@ -1687,6 +1731,17 @@ export function createPanelHandler(ctx) {
         },
       })
     }
+  }
+
+  function rejectForeignKeyOwner(req, res, body) {
+    const owner = req.apiKeyKind === 'master' ? null : normalizeOwnerId(req.panelUserId)
+    for (const field of ['owner_id']) {
+      if (Object.hasOwn(body || {}, field) && normalizeOwnerId(body[field]) !== owner) {
+        json(res, 403, { ok: false, error: { code: 'key_owner_mismatch', message: '只能管理本人的 API Key' } })
+        return true
+      }
+    }
+    return false
   }
 
   function normalizePanelApiKeyInput(body = {}, req) {
@@ -2767,6 +2822,7 @@ export function createPanelHandler(ctx) {
   }
 
   async function handlePanelInner(req, res, url, cleanups = []) {
+    responseRequests.set(res, req)
     const p = url.pathname
     if (!p.startsWith('/admin') && !p.startsWith('/api/panel')) return false
 
@@ -2999,8 +3055,14 @@ export function createPanelHandler(ctx) {
       } catch (e) {
         return twoFactorFailure(e)
       }
-      // Re-read the account: a role change or a disable since the password step wins.
+      // Both sign-in steps must belong to the same account, even when a name is reused.
       const fresh = panelUsers.getByUsername(name)
+      if (claims.source === 'db' ? !fresh || fresh.id !== claims.id : !!fresh) {
+        return json(res, 401, {
+          ok: false,
+          error: { message: '验证会话无效，请重新登录', code: 'totp_challenge_invalid', type: 'auth' },
+        })
+      }
       if (fresh && fresh.enabled === false) {
         return json(res, 403, { ok: false, error: { message: '账号已停用', code: 'user_disabled', type: 'auth' } })
       }
@@ -3090,8 +3152,10 @@ export function createPanelHandler(ctx) {
       // Before the RBAC gate on purpose: every role manages its own 2FA. A
       // master API key is not an account, so it has nothing to manage here.
       if (p === '/api/panel/2fa' || p.startsWith('/api/panel/2fa/')) {
+        const mutationError = companyPanelMutationError(req)
+        if (mutationError) return json(res, mutationError.status, { ok: false, error: mutationError })
         const self = String(req.panelUser || '')
-        if (!self) {
+        if (!self || req.apiKeyKind) {
           return json(res, 403, {
             ok: false,
             error: { code: 'panel_session_required', message: '请使用面板账号登录后再管理两步验证' },
@@ -3213,6 +3277,78 @@ export function createPanelHandler(ctx) {
         denyIfUserMissesProxy(req, res, { proxyPool, json, path: p })
       ) {
         return true
+      }
+      const mutationError = panelIdentity(req).role === 'user' ? companyPanelMutationError(req) : null
+      if (mutationError) return json(res, mutationError.status, { ok: false, error: mutationError })
+      if (req.method === 'PATCH' && p === '/api/panel/me') {
+        if (panelIdentity(req).role !== 'user' || !req.panelUserId) {
+          return json(res, 403, { ok: false, error: { code: 'forbidden', message: '当前权限无法执行此操作' } })
+        }
+        const body = await readBody(req, 4096).catch(() => null)
+        const session = await verifyPanelSessionAsync(extractPanelToken(req))
+        if (session?.user !== req.panelUser || session?.role !== 'user') {
+          return json(res, 401, { ok: false, error: { code: 'session_expired', message: '请重新登录' } })
+        }
+        try {
+          const username = updateTenantAccount(panelUsers, { userId: req.panelUserId, username: session.user }, body)
+          await revokeUserSessionsAsync(session.user)
+          if (username !== session.user) await revokeUserSessionsAsync(username)
+          res.setHeader('Set-Cookie', clearPanelSessionCookie({ secure: panelCookieSecure(req) }))
+          return json(res, 200, panel.ok({ user: username }))
+        } catch (error) {
+          if (!error.status && !['invalid_username', 'invalid_password'].includes(error.code)) throw error
+          return json(res, error.status || 400, { ok: false, error: { code: error.code, message: error.message } })
+        }
+      }
+      if ((req.method === 'GET' || req.method === 'POST') && /^\/api\/panel\/vms\/[^/]+\/egress-audit$/.test(p)) {
+        try {
+          const vmId = p.split('/')[4]
+          const service = auditService()
+          let body = {}
+          if (req.method === 'POST' && (req.headers['content-length'] || req.headers['transfer-encoding'])) {
+            try {
+              body = await readBody(req, 1024)
+            } catch {
+              return json(res, 400, {
+                ok: false,
+                error: { code: 'invalid_audit_request', message: '检测请求必须是 1 KiB 以内的 JSON 对象' },
+              })
+            }
+            if (!body || typeof body !== 'object' || Array.isArray(body))
+              return json(res, 400, {
+                ok: false,
+                error: { code: 'invalid_audit_request', message: '检测请求必须是 JSON 对象' },
+              })
+          }
+          const data = req.method === 'POST' ? service.start(vmId, { noSandbox: body?.no_sandbox }) : service.list(vmId)
+          return json(res, req.method === 'POST' ? 202 : 200, { ok: true, data })
+        } catch (error) {
+          return json(res, error.status || 500, {
+            ok: false,
+            error: { code: error.code || 'audit_failed', message: error.code ? error.message : '检测服务不可用' },
+          })
+        }
+      }
+      if (req.method === 'GET' && /^\/api\/panel\/vms\/[^/]+\/egress-audit\/[^/]+\/screenshots\/[^/]+$/.test(p)) {
+        try {
+          const parts = p.split('/')
+          const image = auditService().screenshot(parts[4], parts[6], parts[8])
+          res.writeHead(
+            200,
+            corsHeadersForRequest(req, {
+              'content-type': 'image/png',
+              'cache-control': 'private, no-store',
+              'x-content-type-options': 'nosniff',
+            }),
+          )
+          res.end(image)
+          return true
+        } catch (error) {
+          return json(res, error.status || 404, {
+            ok: false,
+            error: { code: error.code || 'audit_not_found', message: error.code ? error.message : '截图不存在' },
+          })
+        }
       }
       // Cold slot moves are administrator-only (not a tenant placement edit).
       const migrationRoute = /^\/api\/panel\/vms\/([^/]+)\/migration$/.exec(p)
@@ -3585,6 +3721,11 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'DELETE' && /^\/api\/panel\/vm-pools\/[^/]+$/.test(p)) {
         const id = decodeURIComponent(p.split('/').pop())
+        if (schedulerPoolHasForeignKeys(apiKeyStore.db, id, req))
+          return json(res, 403, {
+            ok: false,
+            error: { code: 'key_owner_mismatch', message: '账号池包含他人 Key，不能删除其绑定' },
+          })
         try {
           const poolRepoOpts = apiKeyStore?._pgPool ? { pgPool: apiKeyStore._pgPool } : undefined
           const result = await deleteVmPoolAsync(vmPoolsFor(apiKeyStore.db, poolRepoOpts), id, {
@@ -3701,7 +3842,12 @@ export function createPanelHandler(ctx) {
         const rec =
           typeof apiKeyStore.getByIdAsync === 'function' ? await apiKeyStore.getByIdAsync(id) : apiKeyStore.getById(id)
         if (!rec) return json(res, 404, { ok: false, error: { message: 'api key not found' } })
-        const usage_stats = requestLog?.keyUsageStats?.({ apiKeyId: id, days: 30 }) || null
+        const usage_stats =
+          requestLog?.keyUsageStats?.({
+            apiKeyId: id,
+            days: 30,
+            owner_user_id: panelIdentity(req).role === 'user' ? req.panelUserId : null,
+          }) || null
         const [item] = enrichApiKeyViewsWithPools(
           apiKeyStore.db,
           [publicKeyView(rec, { reveal: false })],
@@ -3710,13 +3856,27 @@ export function createPanelHandler(ctx) {
         return json(res, 200, { ok: true, item, usage_stats })
       }
       if (req.method === 'POST' && p === '/api/panel/api-keys') {
-        const body = await readBody(req, API_KEY_BODY_MAX).catch(() => ({}))
         const ident = panelIdentity(req)
-        if (ident.role !== 'admin' && normalizeGroupType(body?.group_type) === 'gemini') {
-          return json(res, 403, {
-            ok: false,
-            error: { code: 'gemini_key_forbidden', message: '只有管理员可以生成 Gemini 密钥' },
-          })
+        const body = await readBody(req, ident.role === 'user' ? 8192 : API_KEY_BODY_MAX).catch(() =>
+          ident.role === 'user' ? null : {},
+        )
+        if (ident.role === 'user') {
+          try {
+            const input = tenantKeyCreateInput({
+              body,
+              ownerId: req.panelUserId,
+              store: apiKeyStore,
+              vms: keyScopeVms(req),
+              defaultConcurrency: ctx.routingConfig?.concurrency?.default_key_concurrency ?? 12,
+            })
+            const rec = apiKeyStore.create(input)
+            return json(res, 201, { ok: true, item: publicKeyView(rec, { reveal: true }) })
+          } catch (e) {
+            return json(res, e.status || 400, {
+              ok: false,
+              error: { code: e.code || 'create_failed', message: String(e.message || e) },
+            })
+          }
         }
         const hasAdminPoolFields =
           (body?.vm_pool_id != null && String(body.vm_pool_id).trim() !== '') ||
@@ -3735,6 +3895,7 @@ export function createPanelHandler(ctx) {
             error: { code: 'key_category_forbidden', message: '只有管理员可以创建 API 直连密钥' },
           })
         }
+        if (rejectForeignKeyOwner(req, res, body)) return true
         const input = normalizePanelApiKeyInput(body, req)
         if (!input.user_id && req.apiKeyKind !== 'master') {
           return json(res, 403, {
@@ -3918,8 +4079,23 @@ export function createPanelHandler(ctx) {
       if (req.method === 'PATCH' && /^\/api\/panel\/api-keys\/[^/]+$/.test(p)) {
         const id = p.split('/').pop()
         if (await denyIfUserMissesKeyAsync(req, res, { apiKeyStore, json, keyId: id })) return true
-        const body = await readBody(req, API_KEY_BODY_MAX).catch(() => ({}))
         const ident = panelIdentity(req)
+        const body = await readBody(req, ident.role === 'user' ? 8192 : API_KEY_BODY_MAX).catch(() =>
+          ident.role === 'user' ? null : {},
+        )
+        // Ownership may be revoked while the request body is arriving.
+        if (await denyIfUserMissesKeyAsync(req, res, { apiKeyStore, json, keyId: id })) return true
+        if (ident.role === 'user') {
+          try {
+            const rec = await apiKeyStore.updateAsync(id, tenantKeyInput(body))
+            return json(res, 200, { ok: true, item: publicKeyView(rec, { reveal: false }) })
+          } catch (e) {
+            return json(res, e.status || 400, {
+              ok: false,
+              error: { code: e.code || 'update_failed', message: String(e.message || e) },
+            })
+          }
+        }
         const currentRec =
           typeof apiKeyStore.getByIdAsync === 'function' ? await apiKeyStore.getByIdAsync(id) : apiKeyStore.getById(id)
         if (
@@ -3931,6 +4107,7 @@ export function createPanelHandler(ctx) {
             error: { code: 'gemini_key_forbidden', message: '只有管理员可以修改 Gemini 密钥' },
           })
         }
+        if (rejectForeignKeyOwner(req, res, body)) return true
         const hasAdminPoolPatch =
           (body?.vm_pool_id != null && String(body.vm_pool_id).trim() !== '') ||
           (body?.default_pool_id != null && String(body.default_pool_id).trim() !== '') ||
@@ -4163,6 +4340,16 @@ export function createPanelHandler(ctx) {
       if (req.method === 'POST' && /^\/api\/panel\/api-keys\/[^/]+\/reset-quota$/.test(p)) {
         const id = p.split('/')[4]
         if (await denyIfUserMissesKeyAsync(req, res, { apiKeyStore, json, keyId: id })) return true
+        if (panelIdentity(req).role === 'user') {
+          const body = await readBody(req, 2048).catch(() => null)
+          if (!body || Array.isArray(body) || typeof body !== 'object' || Object.keys(body).length !== 0) {
+            return json(res, 403, {
+              ok: false,
+              error: { code: 'key_reset_input_forbidden', message: '仅允许重置密钥用量计数' },
+            })
+          }
+          if (await denyIfUserMissesKeyAsync(req, res, { apiKeyStore, json, keyId: id })) return true
+        }
         const rec =
           typeof apiKeyStore.updateAsync === 'function'
             ? await apiKeyStore.updateAsync(id, { reset_quota: true })
@@ -4174,7 +4361,9 @@ export function createPanelHandler(ctx) {
         const id = p.split('/').pop()
         if (await denyIfUserMissesKeyAsync(req, res, { apiKeyStore, json, keyId: id })) return true
         const ok =
-          typeof apiKeyStore.removeAsync === 'function' ? await apiKeyStore.removeAsync(id) : apiKeyStore.remove(id)
+          typeof apiKeyStore.removeAsync === 'function'
+            ? await apiKeyStore.removeAsync(id, { preserveHistory: panelIdentity(req).role === 'user' })
+            : apiKeyStore.remove(id, { preserveHistory: panelIdentity(req).role === 'user' })
         if (!ok) return json(res, 404, { ok: false, error: { message: 'api key not found' } })
         try {
           new SchedulerPoolsRepo(apiKeyStore.db).deleteBindingsForKey(id)
@@ -4855,7 +5044,7 @@ export function createPanelHandler(ctx) {
       if (req.method === 'GET' && p === '/api/panel/usage-logs/overview') {
         const u = new URL(req.url, 'http://x')
         const tz = u.searchParams.get('tz') || 'UTC'
-        const owner = tenantId()
+        const owner = globalStatisticsRequested(u) ? null : tenantId()
         const bypass = u.searchParams.get('refresh') === '1'
         const view = usageLogsView()
         const data =
@@ -4869,6 +5058,9 @@ export function createPanelHandler(ctx) {
       }
 
       // ---- Statistics page ----
+      if (req.method === 'GET' && p === '/api/panel/statistics/vm-batches') {
+        return json(res, 200, panel.ok(vmDeliveryBatchStatistics(getDb())))
+      }
       if (req.method === 'GET' && p === '/api/panel/statistics') {
         const u = new URL(req.url, 'http://x')
         const q = statsParams(req, u, 'dimension')
@@ -4929,20 +5121,14 @@ export function createPanelHandler(ctx) {
           owner_user_id: owner_user_id == null ? null : String(owner_user_id),
         }
         const load = async () => {
-          if (getDbEngine() === 'postgres' && getPgPool()) {
-            return panel.ok(
-              await new StatisticsRepo(getDb()).leaderboardAsync({
-                range,
-                scope,
-                limit: cacheLimit,
-                tz,
-                owner_user_id,
-              }),
-            )
-          }
+          const repo = new StatisticsRepo(getDb())
+          const opts = { range, scope, limit: cacheLimit, tz, owner_user_id }
+          const data =
+            getDbEngine() === 'postgres' && getPgPool()
+              ? await repo.leaderboardAsync(opts)
+              : ((await readUsage('stats', 'leaderboard', [opts])) ?? repo.leaderboard(opts))
           return panel.ok(
-            (await readUsage('stats', 'leaderboard', [{ range, scope, limit: cacheLimit, tz, owner_user_id }])) ??
-              new StatisticsRepo(getDb()).leaderboard({ range, scope, limit: cacheLimit, tz, owner_user_id }),
+            scope === 'user' && panelIdentity(req).role === 'user' ? tenantUserLeaderboard(getDb(), data) : data,
           )
         }
         const entry = owner_user_id
@@ -6091,7 +6277,37 @@ export function createPanelHandler(ctx) {
       }
 
       if (req.method === 'POST' && p === '/api/panel/wrap-cli/sync') {
-        const body = await readBody(req, 32 * 1024).catch(() => ({}))
+        const body = await readBody(req, 32 * 1024).catch(() => null)
+        if (!body || typeof body !== 'object' || Array.isArray(body))
+          return json(res, 400, { ok: false, error: { code: 'invalid_kernel_sync_request' } })
+        if (body.mode === 'keep' && body.restart === true && Object.hasOwn(body, 'ids')) {
+          if (
+            !Array.isArray(body.ids) ||
+            body.ids.length !== 1 ||
+            typeof body.ids[0] !== 'string' ||
+            !getVm(cfg.paths.project, body.ids[0])
+          ) {
+            return json(res, 400, { ok: false, error: { code: 'single_existing_slot_required' } })
+          }
+          const report = await syncInstalledKernels(
+            { project: cfg.paths.project, body },
+            async ({ project, body: exact }) => {
+              const vm = exact.ids.length === 1 && getVm(project, exact.ids[0])
+              const item = vm
+                ? await updateSlotKernel({
+                    project,
+                    vm,
+                    routing: ctx.routingConfig,
+                    watchdog: ctx.kernelWatchdog,
+                    poolScheduler: ctx.poolScheduler,
+                  })
+                : { ok: false, code: 'vm_not_found' }
+              const cluster = { items: [item], total: 1, ok_count: Number(item.ok), failed_count: Number(!item.ok) }
+              return { ...mergeKernelReports(null, cluster), mode: 'keep' }
+            },
+          )
+          return json(res, report.ok ? 200 : 400, panel.ok(report))
+        }
         const report = await syncInstalledKernels({
           project: cfg.paths.project,
           routingConfig: ctx.routingConfig,
@@ -6353,7 +6569,8 @@ export function createPanelHandler(ctx) {
         const rawOwner = Object.hasOwn(body || {}, 'user_id') ? body.user_id : body?.owner_user_id
         const nextOwner =
           rawOwner === null || rawOwner === '' || rawOwner === undefined ? null : normalizeOwnerId(rawOwner)
-        if (nextOwner && !afoBackendModeStore.getConfig().allow_external_owner_ids && !panelUsers.getById(nextOwner)) {
+        const assignee = nextOwner ? panelUsers.getById(nextOwner) : null
+        if (nextOwner && !afoBackendModeStore.getConfig().allow_external_owner_ids && !assignee) {
           return json(res, 404, { ok: false, error: { message: 'user not found' } })
         }
         const currentOrigin = vm.origin || VM_ORIGIN.platform
@@ -6364,7 +6581,17 @@ export function createPanelHandler(ctx) {
           })
         }
         const origin = assignOriginForOwner(nextOwner, { previousOrigin: currentOrigin, actorRole: 'admin' })
+        let delivery
+        if (body.delivery_batch !== undefined) {
+          if (assignee?.role !== 'user' || isCodexVm(vm) || vm.gemini) {
+            return json(res, 400, { ok: false, error: { message: '交付批次仅适用于分配给租户的 Claude VM' } })
+          }
+          delivery = prepareVmDelivery(vm, body.delivery_batch, getDb())
+          if (delivery.error) return json(res, delivery.status, { ok: false, error: { message: delivery.error } })
+        }
         const saved = persistVmOwner(cfg.paths.project, id, { ownerUserId: nextOwner, origin })
+        if (!saved) return json(res, 404, { ok: false, error: { message: 'vm not found' } })
+        delivery?.save()
         const vmView = attachSupplierFields(
           summarizeVm(saved, cfg.paths.project, ctx.routingConfig),
           supplierTagStore.get('vm', id),
@@ -6480,7 +6707,35 @@ export function createPanelHandler(ctx) {
           bypass,
         })
         if (result.status) return json(res, result.status, result.body)
+        const lifecycle = vmDeliveryLifecycle(getVm(cfg.paths.project, id), getDb)
+        if (lifecycle) result.data.delivery_lifecycle = lifecycle
         return json(res, 200, result)
+      }
+      if (req.method === 'PATCH' && /^\/api\/panel\/vms\/[^/]+\/quota-thresholds$/.test(p)) {
+        const id = p.split('/')[4]
+        if (!isValidVmId(id)) return json(res, 404, { ok: false, error: { message: 'vm not found' } })
+        const body = await readBody(req, 1024).catch(() => null)
+        return withVmLock(path.join(cfg.paths.project, 'vms', `${id}.json`), () => {
+          const vm = getVm(cfg.paths.project, id)
+          const isTenant = panelIdentity(req).role === 'user'
+          const owner = normalizeOwnerId(req.panelUserId)
+          if (!vm || (isTenant && (!owner || vmOwnerId(vm) !== owner))) {
+            return json(res, 404, { ok: false, error: { message: 'vm not found' } })
+          }
+          if (isCodexVm(vm)) {
+            return json(res, 400, {
+              ok: false,
+              error: { code: 'gpt_quota_override_forbidden', message: 'GPT 槽使用全局闸线' },
+            })
+          }
+          const parsed = mergeTenantVmQuotaThresholds(vm.policy?.quota, body)
+          if (!parsed.ok) {
+            return json(res, 400, { ok: false, error: { code: 'invalid_quota_thresholds', message: parsed.error } })
+          }
+          const saved = applyVmQuotaOverride(id, parsed.value)
+          if (!saved) return json(res, 404, { ok: false, error: { message: 'vm not found' } })
+          return json(res, 200, panel.ok({ vm_id: id }))
+        })
       }
       // PATCH /api/panel/vms/:id — hot concurrency / allowed models (no VM restart)
       if (req.method === 'PATCH' && /^\/api\/panel\/vms\/[^/]+$/.test(p)) {
@@ -6871,7 +7126,10 @@ export function createPanelHandler(ctx) {
             ctx.poolScheduler?.signalChange?.()
           }
           if (parsedQuotaOverride) {
-            const vm = applyVmQuotaOverride(id, parsedQuotaOverride.value)
+            const vm = applyVmQuotaOverride(
+              id,
+              keepTenantExactGates(currentVm.policy?.quota, parsedQuotaOverride.value),
+            )
             if (!vm) return json(res, 404, { ok: false, error: { message: 'vm not found' } })
             notifySchedulerTelemetry()
           }
@@ -7098,6 +7356,7 @@ export function createPanelHandler(ctx) {
       // Explicit quota refresh: no inference request or cached-success response.
       if (req.method === 'POST' && /^\/api\/panel\/vms\/[^/]+\/usage\/query$/.test(p)) {
         const id = p.split('/')[4]
+        const tenant = panelIdentity(req).role === 'user'
         let body = {}
         try {
           body = (await readBody(req, 4096)) || {}
@@ -7114,10 +7373,17 @@ export function createPanelHandler(ctx) {
           })
         }
         const forceReconcile = body.force_reconcile === true || body.reconcile_headers === true
+        if (tenant && forceReconcile)
+          return json(res, 403, {
+            ok: false,
+            error: { code: 'admin_required', message: '仅管理员可强制校准额度窗口' },
+          })
         const result = await queryActiveUsage({
           projectRoot: cfg.paths.project,
           vm: getVm(cfg.paths.project, id),
           accountQuota,
+          poolScheduler: ctx.poolScheduler,
+          tenantUserId: tenant ? (req.panelUserId ?? null) : undefined,
           forceReconcile,
         })
         return json(res, result.status, result.body)
@@ -7220,6 +7486,23 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'POST' && /^\/api\/panel\/vms\/[^/]+\/openai-quota\/reset$/.test(p)) {
         const id = p.split('/')[4]
+        if (panelIdentity(req).role === 'user') {
+          const operationId = String(req.headers['idempotency-key'] || '')
+          if (!/^[a-zA-Z0-9_-]{16,128}$/.test(operationId)) {
+            return json(res, 400, {
+              ok: false,
+              error: { code: 'operation_id_required', message: '请提供有效的操作标识' },
+            })
+          }
+          const receipt = await redeemCompanyOpenaiReset({
+            vmId: id,
+            operationId,
+            run: () => panel.buildOpenaiQuotaReset({ cfg, id, routingConfig: ctx.routingConfig }),
+          })
+          if (receipt.status)
+            return json(res, receipt.status, { ok: false, error: { code: 'reset_busy', message: '请稍后重试' } })
+          return json(res, 200, receipt)
+        }
         const result = await panel.buildOpenaiQuotaReset({ cfg, id, routingConfig: ctx.routingConfig })
         if (result.status) return json(res, result.status, result.body)
         return json(res, 200, result)
@@ -7246,6 +7529,7 @@ export function createPanelHandler(ctx) {
           cfg,
           accountQuota,
           id,
+          poolScheduler: ctx.poolScheduler,
           idempotencyKey: req.headers['idempotency-key'],
           card: body.card,
         })
@@ -7277,6 +7561,16 @@ export function createPanelHandler(ctx) {
       if (req.method === 'POST' && /^\/api\/panel\/vms\/[^/]+\/test-chat$/.test(p)) {
         const id = p.split('/')[4]
         const body = await readBody(req, 64 * 1024).catch(() => ({}))
+        const tenantTest = panelIdentity(req).role === 'user'
+        if (tenantTest && denyIfUserMissesVm(req, res, { projectRoot: cfg.paths.project, json, path: p })) return true
+        const testKey = tenantTest
+          ? tenantTestKey({ store: apiKeyStore, userId: req.panelUserId, vm: getVm(cfg.paths.project, id) })
+          : cfg.api_key
+        if (!testKey)
+          return json(res, 409, {
+            ok: false,
+            error: { code: 'test_key_required', message: '请先创建可调用此 VM 的有效 Key，并确认额度与并发可用' },
+          })
         const result = await runVmTestChat({
           projectRoot: cfg.paths.project,
           vmId: id,
@@ -7286,7 +7580,8 @@ export function createPanelHandler(ctx) {
           reasoning_effort: body.reasoning_effort || body.effort,
           timeoutMs: body.timeout_ms || body.timeoutMs,
           baseUrl: resolveSelfLoopbackBaseUrl(cfg),
-          apiKey: cfg.api_key,
+          apiKey: testKey,
+          allowCredentialRefresh: !tenantTest,
           catalogClientVersion: ctx.routingConfig.codex?.catalog_client_version,
           accountQuota,
           nodePenalty: ctx.poolScheduler?.nodePenalties?.()?.get(id) || null,
@@ -7454,27 +7749,43 @@ export function createPanelHandler(ctx) {
         if (typeof body?.schedulable !== 'boolean') {
           return json(res, 400, { ok: false, error: { message: 'schedulable required' } })
         }
-        const currentVm = getVm(cfg.paths.project, id)
-        const credentialFailure =
-          /oauth_revoked|oauth_invalid_grant|invalid_grant|refresh_token_missing|token has been revoked|token_revoked|invalidated oauth token/i.test(
-            `${currentVm?.claude?.refresh_error || ''} ${currentVm?.schedule_disabled_reason || ''}`,
-          )
-        if (body.schedulable && credentialFailure) {
-          return json(res, 409, {
-            ok: false,
-            error: { code: 'credential_unavailable', message: '凭证已失效或吊销，请重新导入凭证后再开启调度' },
+        let summary
+        if (panelIdentity(req).role === 'user') {
+          if (Object.keys(body).length !== 1) {
+            return json(res, 400, { ok: false, error: { message: '仅允许设置 schedulable' } })
+          }
+          try {
+            summary = setTenantScheduleOff(cfg.paths.project, id, req.panelUserId, !body.schedulable)
+          } catch (error) {
+            if (!['vm_not_found', 'schedule_operator_off'].includes(error.code)) throw error
+            return json(res, error.status, { ok: false, error: { code: error.code, message: error.message } })
+          }
+        } else {
+          const currentVm = getVm(cfg.paths.project, id)
+          const credentialFailure =
+            /oauth_revoked|oauth_invalid_grant|invalid_grant|refresh_token_missing|token has been revoked|token_revoked|invalidated oauth token/i.test(
+              `${currentVm?.claude?.refresh_error || ''} ${currentVm?.schedule_disabled_reason || ''}`,
+            )
+          if (body.schedulable && credentialFailure) {
+            return json(res, 409, {
+              ok: false,
+              error: { code: 'credential_unavailable', message: '凭证已失效或吊销，请重新导入凭证后再开启调度' },
+            })
+          }
+          const reason = body.schedulable ? null : body.reason || 'disabled'
+          summary = setScheduleOff(cfg.paths.project, id, !body.schedulable, {
+            reason,
+            preserveStatus: true,
+            lifecycleTracker,
+            actor: panelIdentity(req).user || panelIdentity(req).role || 'operator',
           })
         }
-        const reason = body.schedulable ? null : body.reason || 'disabled'
+        if (!summary) {
+          return json(res, 404, { ok: false, error: { code: ErrorCode.VM_NOT_FOUND, message: 'vm not found' } })
+        }
         const actor = panelIdentity(req).user || panelIdentity(req).role || 'operator'
-        const summary = setScheduleOff(cfg.paths.project, id, !body.schedulable, {
-          reason,
-          preserveStatus: true,
-          lifecycleTracker,
-          actor,
-        })
-        if (body.schedulable && summary?.schedulable !== false) {
-          const codex = isCodexVm(currentVm)
+        if (panelIdentity(req).role !== 'user' && body.schedulable && summary?.schedulable !== false) {
+          const codex = isCodexVm(getVm(cfg.paths.project, id))
           const rt = ctx.schedulerRuntime || ctx.poolScheduler?.schedulerRuntime
           if (typeof rt?.unrestNode === 'function') {
             await rt
@@ -7489,7 +7800,7 @@ export function createPanelHandler(ctx) {
           }
         }
         try {
-          const provider = isCodexVm(currentVm) ? 'openai' : 'anthropic'
+          const provider = isCodexVm(getVm(cfg.paths.project, id)) ? 'openai' : 'anthropic'
           const healthy = summary?.schedulable !== false
           lifecycleTracker?.onCredentialStateChange?.({
             slotId: id,
@@ -8379,13 +8690,14 @@ export function createPanelHandler(ctx) {
         const shape = range === '7d' ? { slots: 84, slotMin: 120 } : { slots: 48, slotMin: 30 }
         const now = Date.now()
         const start = new Date(now - shape.slots * shape.slotMin * 60_000).toISOString()
-        const buckets = requestLog.healthBuckets({ now, vmId: id, ...shape }).get(id) || null
+        const owner_user_id = panelIdentity(req).role === 'user' ? req.panelUserId : null
+        const buckets = requestLog.healthBuckets({ now, vmId: id, owner_user_id, ...shape }).get(id) || null
         return json(res, 200, {
           range,
           slot_min: shape.slotMin,
           start,
           buckets,
-          top_errors: requestLog.topErrors({ vmId: id, since: start }),
+          top_errors: requestLog.topErrors({ vmId: id, since: start, owner_user_id }),
         })
       }
 
@@ -9896,18 +10208,45 @@ export function createPanelHandler(ctx) {
       if (req.method === 'GET' && /^\/api\/panel\/vms\/[^/]+\/diagnose$/.test(p)) {
         const vm = getVm(cfg.paths.project, p.split('/')[4])
         if (!vm) return json(res, 404, { ok: false, error: { code: 'vm_not_found', message: 'vm not found' } })
-        const diagnosis = await diagnoseSlotServices(vm, {
+        const tenant = panelIdentity(req).role === 'user'
+        if (tenant && !req.panelUserId)
+          return json(res, 404, { ok: false, error: { code: 'vm_not_found', message: 'vm not found' } })
+        const diagnosis = await (ctx.kernelRecoveryOps?.diagnose || diagnoseSlotServices)(vm, {
           projectRoot: cfg.paths.project,
           routing: ctx.routingConfig,
           watchdog: ctx.kernelWatchdog,
           internal: panelIdentity(req).role === 'admin',
         })
+        if (tenant) {
+          if (userMissesVmId(req, cfg.paths.project, vm.id))
+            return json(res, 404, { ok: false, error: { code: 'vm_not_found', message: 'vm not found' } })
+          const current = getVm(cfg.paths.project, vm.id)
+          diagnosis.recovery_block = recoveryBlock(current)
+          diagnosis.checks = diagnosis.checks.map(({ detail, ...check }) => check)
+        }
         return json(res, 200, panel.ok(diagnosis))
       }
       // POST /api/panel/vms/:id/recover — power cycle (stop → start) plus a fresh diagnosis
       if (req.method === 'POST' && /^\/api\/panel\/vms\/[^/]+\/recover$/.test(p)) {
         const id = p.split('/')[4]
+        const tenant = panelIdentity(req).role === 'user'
         const recovered = await withVmLock(path.join(cfg.paths.project, 'vms', `${id}.json`), async () => {
+          if (tenant) {
+            if (!req.panelUserId || userMissesVmId(req, cfg.paths.project, id))
+              return { ok: false, status: 404, code: 'vm_not_found', error: 'vm not found' }
+            const block = recoveryBlock(getVm(cfg.paths.project, id))
+            if (block)
+              return {
+                ok: false,
+                status: block.code === 'recovery_cooldown' ? 429 : 409,
+                code: block.code,
+                error: block.message,
+              }
+            const now = Date.now()
+            for (const [vmId, until] of tenantRecoveryUntil) if (until <= now) tenantRecoveryUntil.delete(vmId)
+            tenantRecoveryUntil.set(id, now + 10 * 60_000)
+            console.info('[tenant-recovery] requested vm=%s user=%s', id, req.panelUserId)
+          }
           const result = await recoverSlot({
             projectRoot: cfg.paths.project,
             id,
@@ -9919,6 +10258,7 @@ export function createPanelHandler(ctx) {
             internal: panelIdentity(req).role === 'admin',
             afoBackendModeStore,
             ops: ctx.kernelRecoveryOps,
+            keepProxy: tenant,
           })
           // Recovery returns outer ok even when a boot/readiness/diagnosis step failed.
           if (result.ok && result.report?.ok === true) {
@@ -9938,7 +10278,20 @@ export function createPanelHandler(ctx) {
                 id,
               })
             }
-            releaseKernelInstallSafetyHold(cfg.paths.project, id, ctx.kernelWatchdog)
+            if (!tenant) releaseKernelInstallSafetyHold(cfg.paths.project, id, ctx.kernelWatchdog)
+          }
+          if (tenant) {
+            console.info(
+              '[tenant-recovery] completed vm=%s user=%s ok=%s',
+              id,
+              req.panelUserId,
+              result.report?.ok === true,
+            )
+          }
+          if (tenant && result.report?.diagnosis) {
+            const diagnosis = result.report.diagnosis
+            diagnosis.recovery_block = recoveryBlock(getVm(cfg.paths.project, id))
+            diagnosis.checks = diagnosis.checks.map(({ detail, ...check }) => check)
           }
           return result
         })
@@ -9975,6 +10328,11 @@ export function createPanelHandler(ctx) {
           migrateScheduleRecord(vm)
           applyScheduleOff(vm, true, { reason: 'stopped' })
           atomicWriteJson(vmPath, vm, { mode: 0o600 })
+          try {
+            recordDeliveryShutdown(vm, getDb)
+          } catch {
+            console.warn('[vm-delivery] failed to record shutdown for %s', vm.id)
+          }
           const stopActor = panelIdentity(req).user || panelIdentity(req).role || 'operator'
           const stopProvider = isCodexVm(vm) ? 'openai' : 'anthropic'
           if (prevPending?.state === 'pending') {
@@ -11001,6 +11359,7 @@ export function createPanelHandler(ctx) {
       }
       // GET /api/panel/usage
       if (req.method === 'GET' && p === '/api/panel/usage') {
+        const ident = panelIdentity(req)
         const bypass = url.searchParams.get('refresh') === '1'
         const entry = await getCacheRuntime().dashboard.getOrSetSWRWithMeta(
           'panel',
@@ -11008,6 +11367,8 @@ export function createPanelHandler(ctx) {
             ep: 'usage',
             scope: cacheScopeOf(requestLog?.repo?.db || resolvePanelDb()),
             project: cfg?.paths?.project || null,
+            role: ident.role,
+            owner_user_id: ident.role === 'user' ? req.panelUserId : null,
           },
           () => panel.buildUsageAsync({ accountQuota, cfg, requestLog, bypass }),
           { freshTtlMs: 5_000, ttlMs: 15_000, bypass },
@@ -12317,7 +12678,7 @@ export function createPanelHandler(ctx) {
         if (!result.ok) {
           const message =
             result.error === 'proxy_bind_limit'
-              ? `SOCKS5 最多绑定 ${result.max || 5} 台虚拟机`
+              ? `SOCKS5 最多绑定 ${result.max || 1} 台虚拟机`
               : result.error === 'local_proxy_node_mismatch'
                 ? LOCAL_PROXY_MISMATCH_MESSAGE
                 : result.error

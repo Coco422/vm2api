@@ -49,32 +49,13 @@ const BACKEND_VIEWS: ViewId[] = [
   'machines',
 ]
 // 前端独立出来、后端还没单独下发的视图：由 normalizeMeViews 跟随 `vm` 补上。
-const FRONTEND_VIEWS: ViewId[] = ['lifecycles']
+const FRONTEND_VIEWS: ViewId[] = []
 const PANEL_VIEWS: ViewId[] = [...BACKEND_VIEWS, ...FRONTEND_VIEWS]
 // `/me` 归一之后各角色的视图（后端视图 + 跟随 `vm` 的 lifecycles）。
 const ROLE_VIEWS: Record<'admin' | 'super' | 'user', ViewId[]> = {
   admin: PANEL_VIEWS,
-  super: [
-    'overview',
-    'cluster',
-    'logs',
-    'statistics',
-    'vm',
-    'lifecycles',
-    'specs',
-    'crag-subscription',
-  ],
-  user: [
-    'vm',
-    'lifecycles',
-    'specs',
-    'proxies',
-    'keys',
-    'billing',
-    'logs',
-    'statistics',
-    'crag-subscription',
-  ],
+  super: ['overview', 'cluster', 'logs', 'statistics', 'vm'],
+  user: ['vm', 'keys', 'logs', 'statistics'],
 }
 
 const concrete = (path: string) =>
@@ -159,16 +140,14 @@ describe('pages each role can open', () => {
     expect(openPages(ROLE_VIEWS.admin)).toEqual(PAGE_PATHS)
   })
 
-  it('super opens monitoring, subscriptions and the VM pages', () => {
+  it('super opens monitoring and VM pages without tenant administration', () => {
     expect(openPages(ROLE_VIEWS.super)).toEqual([
       '/',
       '/account',
       '/cluster',
-      '/crag-subscription',
-      '/lifecycles',
+      '/global-statistics',
       '/logs',
       '/overview',
-      '/specs',
       '/statistics',
       '/vm',
       '/vm/$id',
@@ -179,13 +158,9 @@ describe('pages each role can open', () => {
     expect(openPages(ROLE_VIEWS.user)).toEqual([
       '/',
       '/account',
-      '/billing',
-      '/crag-subscription',
+      '/global-statistics',
       '/keys',
-      '/lifecycles',
       '/logs',
-      '/proxies',
-      '/specs',
       '/statistics',
       '/vm',
       '/vm/$id',

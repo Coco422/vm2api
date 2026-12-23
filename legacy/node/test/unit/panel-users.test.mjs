@@ -3,7 +3,18 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { beforeEach, afterEach } from 'node:test'
 import { openTestDatabase } from '../lib/pg-test-db.mjs'
+let pgFixture
+beforeEach(async () => {
+  pgFixture = await openTestDatabase({ prefix: 'panel_users', global: true })
+})
+afterEach(async () => {
+  await pgFixture?.close()
+  pgFixture = null
+})
+const createDatabase = () => pgFixture.db
+
 import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import { twoFactorKey } from '../../src/lib/core/panel-2fa.mjs'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'

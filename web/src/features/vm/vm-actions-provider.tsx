@@ -364,8 +364,15 @@ export function VmActionsProvider({
     variables: ownerVars,
   } = useMutation({
     meta: { vmWrite: true },
-    mutationFn: ({ vm, user_id }: { vm: Vm; user_id: string | null }) =>
-      patchVmOwner(vm.id, user_id, Boolean(vm.gemini)),
+    mutationFn: ({
+      vm,
+      user_id,
+      deliveryBatch,
+    }: {
+      vm: Vm
+      user_id: string | null
+      deliveryBatch?: string
+    }) => patchVmOwner(vm.id, user_id, deliveryBatch, Boolean(vm.gemini)),
     onSuccess: async (_data, { vm, user_id }) => {
       toast.success(user_id ? '已分配给租户' : '已收回进平台池')
       setAssignId(null)

@@ -1138,19 +1138,15 @@ export async function loadOwnerKeyIdsAsync(db, ownerUserId, { cache = null, bypa
   return new Set(await queryOwnerKeyIdsAsync(db, owner, { pgPool }))
 }
 
-function entryBelongsToOwner(entry, ownerUserId, getOwnerKeyIds) {
+function entryBelongsToOwner(entry, ownerUserId) {
   if (!ownerUserId) return true
   const owner = String(ownerUserId).trim()
   if (!owner) return true
   if (!entry || typeof entry !== 'object') return false
-  if (entry.user_id != null && String(entry.user_id) === owner) return true
-  if (entry.owner_user_id != null && String(entry.owner_user_id) === owner) return true
-  if (entry.vm_owner_user_id != null && String(entry.vm_owner_user_id) === owner) return true
-  if (entry.api_key_id != null && entry.api_key_id !== '') {
-    const keyIds = typeof getOwnerKeyIds === 'function' ? getOwnerKeyIds() : null
-    if (keyIds && keyIds.has(String(entry.api_key_id))) return true
-  }
-  return false
+  const recorded = [entry.user_id, entry.owner_user_id, entry.vm_owner_user_id].find(
+    (value) => value != null && String(value).trim() !== '',
+  )
+  return recorded != null && String(recorded) === owner
 }
 
 function normalizeLiveRawEntry(entry, now) {
@@ -2527,35 +2523,20 @@ export class UsageLogsView {
     let limitPlaceholder
     if (ownerId) {
       if (pg) {
-        // 3-way index-friendly UNION (each branch pushes `created_at >= $1` into its composite index:
-        // idx_usage_logs_user_created, idx_usage_logs_vm_owner, idx_reqlog_key) — eliminates OR + subquery seq_scan.
+        // Index-friendly request-time caller and legacy owner branches; no current-key history grants.
         params.push(sinceIso, ownerId)
         const branches = [
           `SELECT ${cols} FROM usage_logs WHERE user_id = $2 AND created_at >= $1 AND outbound_session_id IS NOT NULL`,
-          `SELECT ${cols} FROM usage_logs WHERE vm_owner_user_id = $2 AND created_at >= $1 AND outbound_session_id IS NOT NULL`,
+          `SELECT ${cols} FROM usage_logs WHERE NULLIF(user_id, '') IS NULL AND vm_owner_user_id = $2 AND created_at >= $1 AND outbound_session_id IS NOT NULL`,
         ]
-        if (ownerKeyIds.length > 0) {
-          params.push(ownerKeyIds)
-          branches.push(
-            `SELECT ${cols} FROM usage_logs WHERE api_key_id = ANY($3::text[]) AND created_at >= $1 AND outbound_session_id IS NOT NULL`,
-          )
-          limitPlaceholder = '$4'
-        } else {
-          limitPlaceholder = '$3'
-        }
+        limitPlaceholder = '$3'
         scopedSql = branches.join('\n          UNION\n          ')
       } else {
         const branches = [
           `SELECT ${cols} FROM usage_logs WHERE user_id = ? AND created_at >= ? AND outbound_session_id IS NOT NULL`,
-          `SELECT ${cols} FROM usage_logs WHERE vm_owner_user_id = ? AND created_at >= ? AND outbound_session_id IS NOT NULL`,
+          `SELECT ${cols} FROM usage_logs WHERE NULLIF(user_id, '') IS NULL AND vm_owner_user_id = ? AND created_at >= ? AND outbound_session_id IS NOT NULL`,
         ]
         params.push(ownerId, sinceIso, ownerId, sinceIso)
-        if (ownerKeyIds.length > 0) {
-          branches.push(
-            `SELECT ${cols} FROM usage_logs WHERE api_key_id IN (${placeholders(ownerKeyIds)}) AND created_at >= ? AND outbound_session_id IS NOT NULL`,
-          )
-          params.push(...ownerKeyIds, sinceIso)
-        }
         scopedSql = branches.join('\n          UNION\n          ')
         limitPlaceholder = '?'
       }
@@ -2578,11 +2559,8 @@ export class UsageLogsView {
     // the same session key are not this one's history.
     const sincePh = pg ? '$1' : '?'
     const userPh = pg ? '$2' : '?'
-    const keysSql = pg ? '= ANY($3::text[])' : `IN (${placeholders(ownerKeyIds || [])})`
-    const ownerSql = ownerId
-      ? ` AND (p.user_id = ${userPh} OR p.vm_owner_user_id = ${userPh}${ownerKeyIds.length > 0 ? ` OR p.api_key_id ${keysSql}` : ''})`
-      : ''
-    const probeParams = [sinceIso, ...(ownerId ? [ownerId, ownerId, ...ownerKeyIds] : [])]
+    const ownerSql = ownerId ? ` AND COALESCE(NULLIF(p.user_id, ''), NULLIF(p.vm_owner_user_id, '')) = ${userPh}` : ''
+    const probeParams = [sinceIso, ...(ownerId ? [ownerId] : [])]
 
     // Single-pass CTE: computes exact totals, one-off counts, per-session aggregates,
     // and latest row metadata via ROW_NUMBER(). The only correlated lookups are the

@@ -32,6 +32,7 @@ import {
   keyAllowsVm,
   keyTierPolicyFromRecord,
   normalizeGroupType,
+  parseAllowedIds,
 } from '../admin/key-scope.mjs'
 import {
   PLATFORM_SCOPE,
@@ -3756,14 +3757,11 @@ export class SchedulerRuntime {
     }
     const allMembers = [...claudeMembers, ...codexMembers, ...geminiMembers, ...apiMembers]
     const virtualPools = [
-      makeVirtualPool(
-        VIRTUAL_POOL_IDS.claude,
-        'Virtual Legacy Claude',
-        'anthropic',
-        'inherit_global',
-        claudeMembers,
-        claudeIdleFirstOverride,
-      ),
+      makeVirtualPool(VIRTUAL_POOL_IDS.claude, 'Virtual Legacy Claude', 'anthropic', 'inherit_global', claudeMembers, {
+        ...claudeIdleFirstOverride,
+        // Legacy Claude calls use this virtual pool. Keep configured pools and other providers independent.
+        session_queue_timeout_ms: clampInt(poolRouting.session_queue_timeout_ms, 1000, 300_000, 120_000),
+      }),
       makeVirtualPool(VIRTUAL_POOL_IDS.codex, 'Virtual Legacy Codex', 'openai', 'passthrough', codexMembers, {
         intra_tier_strategy: codexVirtualStrategy,
         queue_wait_ms: codexVirtualQueueWaitMs,
@@ -4874,6 +4872,16 @@ export class SchedulerRuntime {
       : null
     const typeFilter = Array.isArray(nodeTypes) && nodeTypes.length > 0 ? new Set(nodeTypes) : null
     const legacyPolicy = !isMaster && apiKeyRecord ? this.#legacyKeyPolicy(apiKeyRecord, fallbackPoolIds) : null
+    // A pool selects candidates inside a key's grant, including on a fallback attempt.
+    // Read persisted VM pins even if an older row also carries a legacy vm_pool_id.
+    const vmPins = new Set(isMaster ? [] : parseAllowedIds(apiKeyRecord?.allowed_vms))
+    const resourceWithoutPool = legacyPolicy?.permission_tier === 'resource' && !poolAccess?.allowedPoolIds?.length
+    const restrictVms = vmPins.size > 0 || resourceWithoutPool
+    const restrictEndpoints = Boolean(
+      legacyPolicy?.api_endpoint_id || legacyPolicy?.allowed_endpoints?.length || resourceWithoutPool,
+    )
+    const restrictGemini = Boolean(legacyPolicy?.allowed_gemini_envs?.length || resourceWithoutPool)
+    const hasResourceLimits = restrictVms || restrictEndpoints || restrictGemini
     const allowUnprefixedGemini3p =
       Boolean(poolAccess?.allowUnprefixedGemini3p) ||
       Boolean(pinned && (!typeFilter || typeFilter.has('gemini_env'))) ||
@@ -4881,6 +4889,7 @@ export class SchedulerRuntime {
 
     // Fast path: if snapshot has no inventory indexed yet, preserve explicit list as-is.
     if (this.#nodesByKey.size === 0) {
+      if (hasResourceLimits) return ['__no_eligible_node__']
       return explicitSet ? [...explicitSet] : []
     }
 
@@ -4915,6 +4924,16 @@ export class SchedulerRuntime {
       if (typeFilter && !typeFilter.has(nodeCfg.node_type)) continue
 
       const inv = this.#inventoryByKey.get(nodeKey)
+      if (
+        (nodeCfg.node_type === 'claude_vm' || nodeCfg.node_type === 'codex_vm') &&
+        restrictVms &&
+        !vmPins.has(nodeCfg.node_id)
+      )
+        continue
+      if (nodeCfg.node_type === 'api_endpoint' && restrictEndpoints && !keyAllowsEndpoint(legacyPolicy, inv?.item))
+        continue
+      if (nodeCfg.node_type === 'gemini_env' && restrictGemini && !keyAllowsGeminiEnv(legacyPolicy, nodeCfg.node_id))
+        continue
 
       // Legacy key scope checks (group_type, allowed_vms, allowed_endpoints, allowed_gemini_envs, category)
       if (useLegacyNodePins) {
@@ -5013,7 +5032,7 @@ export class SchedulerRuntime {
       return ['__no_eligible_node__']
     }
     // If every node in the snapshot matched and no explicit list was passed, return [] to keep payload compact.
-    if (!explicitSet && matched.length === this.#nodesByKey.size) {
+    if (!explicitSet && !hasResourceLimits && matched.length === this.#nodesByKey.size) {
       return []
     }
     return matched
@@ -5237,6 +5256,14 @@ export class SchedulerRuntime {
       model: dispatchModel,
       ...(params.inputAudio === true || params.input_audio === true ? { input_audio: true } : {}),
       ...(params.isToolContinuation || params.is_tool_continuation ? { is_tool_continuation: true } : {}),
+      ...(modelFamily === 'claude' &&
+      Number.isSafeInteger(params.maxWaitMs) &&
+      (params.hasTrailingToolResults || originPoolId === VIRTUAL_POOL_IDS.claude)
+        ? {
+            ...(params.hasTrailingToolResults ? { has_trailing_tool_results: true } : {}),
+            max_wait_ms: Math.max(0, params.maxWaitMs),
+          }
+        : {}),
       ...(params.codexResponseNode ? { codex_response_node: params.codexResponseNode } : {}),
       ...(quotaGroup ? { quota_group: quotaGroup } : {}),
       model_family: modelFamily,

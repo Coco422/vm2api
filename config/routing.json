@@ -54,7 +54,7 @@
   },
   "logging": {
     "mode": "normal",
-    "retain_days": 7,
+    "retain_days": 30,
     "debug_retain_days": 3,
     "debug_body_chars": null,
     "max_mb": 2048

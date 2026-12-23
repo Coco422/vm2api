@@ -67,19 +67,21 @@ test('bookedByMachine: unknown plan books the reserve, or the limit when larger,
 })
 
 test('bookedMiB: a known plan books its target, not the reserve', () => {
+  const capacity = { slot_capacity: { enabled: true } }
   const policy = normalizeAutoPlacement({ slot_reserve_memory: '4g' })
   // Pro targets 2g, Max 5x 4g, Max 20x 8g; a recorded limit above the target still counts.
-  assert.equal(bookedMiB({ ...slot('2g'), ...tier('default_claude_ai') }, null, policy), 2048)
-  assert.equal(bookedMiB({ ...slot('512m'), ...tier('default_claude_max_5x') }, null, policy), 4096)
-  assert.equal(bookedMiB({ ...slot('4g'), ...tier('default_claude_max_20x') }, null, policy), 8192)
-  assert.equal(bookedMiB({ ...slot('8g'), ...tier('default_claude_ai') }, null, policy), 8192)
+  assert.equal(bookedMiB({ ...slot('2g'), ...tier('default_claude_ai') }, capacity, policy), 2048)
+  assert.equal(bookedMiB({ ...slot('512m'), ...tier('default_claude_max_5x') }, capacity, policy), 4096)
+  assert.equal(bookedMiB({ ...slot('4g'), ...tier('default_claude_max_20x') }, capacity, policy), 8192)
+  assert.equal(bookedMiB({ ...slot('8g'), ...tier('default_claude_ai') }, capacity, policy), 8192)
 })
 
 test('bookedMiB: unknown plan without a reserve books the largest plan target', () => {
+  const capacity = { slot_capacity: { enabled: true } }
   const policy = normalizeAutoPlacement({})
-  assert.equal(bookedMiB(slot('512m'), null, policy), 8192)
+  assert.equal(bookedMiB(slot('512m'), capacity, policy), 8192)
   // Plan ratios come from routing.slot_capacity: a smaller top plan books less.
-  const routing = { slot_capacity: { plans: { pro: 5, max_5x: 12, max_20x: 12, default: 5 } } }
+  const routing = { slot_capacity: { enabled: true, plans: { pro: 5, max_5x: 12, max_20x: 12, default: 5 } } }
   assert.equal(bookedMiB(slot('512m'), routing, policy), 4096)
 })
 

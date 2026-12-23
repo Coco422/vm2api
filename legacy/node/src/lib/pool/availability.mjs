@@ -239,9 +239,8 @@ function policyOf(input = {}) {
   return {
     limit_5h: Number(p.limit_5h ?? p.safety_ratio ?? fallback.limit_5h),
     limit_7d: Number(p.limit_7d ?? p.weekly_safety_ratio ?? fallback.limit_7d),
-    block_on_5h: p.block_on_5h !== false,
-    block_on_7d: p.block_on_7d !== false,
-    gate: quotaGateOf(p),
+    gate5: quotaGateOf(p, '5h'),
+    gate7: quotaGateOf(p, '7d'),
   }
 }
 
@@ -446,9 +445,9 @@ export function evaluateAccount({
     })
   }
 
-  const z5 = gateZone(u5, pol.limit_5h, pol.gate)
-  const z7 = gateZone(u7, pol.limit_7d, pol.gate)
-  if (pol.block_on_5h && z5 === GATE_GATED) {
+  const z5 = gateZone(u5, pol.limit_5h, pol.gate5)
+  const z7 = gateZone(u7, pol.limit_7d, pol.gate7)
+  if (z5 === GATE_GATED) {
     return finish(base, {
       key: 'quota',
       text: '5h 限制',

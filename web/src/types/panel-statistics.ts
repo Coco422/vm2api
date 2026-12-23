@@ -26,7 +26,7 @@ export type StatsSeries = {
   dataKey: string
 }
 
-/** 聚合维度。user 角色允许 `key` / `model` / `vm`（vm 只含本人可用槽）；`user` 回 400。 */
+/** 租户个人趋势支持 `key` 和 `model`，全局趋势仅支持 `model`。 */
 export type StatsDimension = 'user' | 'key' | 'model' | 'vm'
 
 /** 指标页签。三个指标一次性下发，切页签不重新请求。 */
@@ -72,7 +72,7 @@ export type StatisticsData = {
   }
 }
 
-/** 排行榜范围。user 角色允许 `key` / `model` / `vm`（vm 只含本人可用槽）。 */
+/** 租户个人排行榜支持 `key` 和 `model`，全局排行榜支持 `user` 和 `model`。 */
 export type LeaderboardScope = 'user' | 'key' | 'model' | 'vm'
 
 export type LeaderboardEntry = {

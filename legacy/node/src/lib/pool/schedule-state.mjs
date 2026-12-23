@@ -96,6 +96,7 @@ const RESTRICTED_NEW_SESSION = [
  * request waits, and local transport errors.
  */
 const STATELESS = [
+  /^crag_prompt_replace_empty_unsupported$/,
   /^(distill_blocked|policy_blocked|crag_policy_blocked|crag_opaque_429|refusal_guard|hard_regex.*|jev.*|decision_model.*)$/,
   /^(content_filter_refusal|content_policy_refusal|usage_policy_refusal|third_party_client|invalid_request|invalid_request_schema|thinking_incompatible|entitlement_required|http_\d+)$/,
   /_repairable$/,
@@ -140,6 +141,11 @@ export function stateOfReason(reason) {
 
 export function isUnschedulableReason(reason) {
   return stateOfReason(reason)?.state === 'unschedulable'
+}
+
+/** A partially changed runtime needs explicit forward acceptance, never automatic recovery. */
+export function isSlotUpdatePending(vm) {
+  return ['slot_update_in_progress', 'slot_update_incomplete'].includes(vm?.unschedulable?.detail?.code)
 }
 
 /** Statuses isVmScheduleReady refuses. `paused` is a soft mark and stays out. */
@@ -202,7 +208,11 @@ export function deriveScheduleFields(vm, { preserveStatus = true } = {}) {
 }
 
 /** 调度关 / 调度开 by the operator. Turning on also clears 不可调度 (decision 6). */
-export function applyScheduleOff(vm, off, { reason = null, now = Date.now(), preserveStatus = true } = {}) {
+export function applyScheduleOff(
+  vm,
+  off,
+  { reason = null, now = Date.now(), preserveStatus = true, clearUnschedulable = true } = {},
+) {
   if (off) {
     vm.schedule_off = true
     if (reason && reason !== 'disabled') vm.schedule_off_reason = String(reason).slice(0, 64)
@@ -210,7 +220,7 @@ export function applyScheduleOff(vm, off, { reason = null, now = Date.now(), pre
   } else {
     delete vm.schedule_off
     delete vm.schedule_off_reason
-    delete vm.unschedulable
+    if (clearUnschedulable) delete vm.unschedulable
     if (vm.auto_stop?.state === 'pending') delete vm.auto_stop
   }
   stamp(vm, now)
@@ -330,18 +340,6 @@ export function pickScheduleFields(vm = {}) {
 /** Account availability keys (evaluateAccount) that mean 受限. */
 const AVAILABILITY_RESTRICTED = new Set(['quota', 'cool', 'rest'])
 
-/**
- * The single verdict for one slot.
- *
- * @param {object} input
- * @param {object} input.vm            vm.json record (owned + legacy fields)
- * @param {object} [input.availability] evaluateAccount result
- * @param {string|null} [input.restrictionReason]
- * @param {number|null} [input.restrictionUntil]
- * @param {{ state?: string, open_until?: number|null }|null} [input.circuit]
- * @param {{ used?: number, max?: number }|null} [input.seats]     Claude seat book
- * @param {{ active?: number, max?: number }|null} [input.sessions] GPT conversation windows
- */
 /**
  * A proxy hold tagged for an exit this slot no longer uses.
  *

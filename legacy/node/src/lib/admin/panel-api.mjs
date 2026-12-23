@@ -69,6 +69,7 @@ import { resolveCragPrintPersona } from '../protocol/crag-print-prompt.mjs'
 import { probeAccount } from '../oauth/usage-probe.mjs'
 import { queryOpenaiQuota, resetOpenaiQuota } from '../oauth/openai-quota.mjs'
 import { queryClaudeResetCredits, redeemClaudeResetCredit } from '../oauth/claude-reset-credits.mjs'
+import { queryActiveUsage } from '../oauth/active-usage-query.mjs'
 import { canOfficialUsage, credentialModeOfVm, isSetupTokenMode } from '../oauth/credential-mode.mjs'
 import { attachUsageFetchMeta, getUsageCache, getUsageFetchMeta } from '../oauth/usage-cache.mjs'
 import { makeError, ErrorType, ErrorCode } from '../core/errors.mjs'
@@ -1256,6 +1257,13 @@ export async function buildVmList({
   })
 }
 
+export function vmRecoveryAvailability(vm, { projectRoot, accountQuota, routingConfig }) {
+  const summary = summarizeVm(vm, projectRoot, routingConfig)
+  // Check underlying quota even when a recoverable runtime fault masks admission.
+  const accountSnap = readAccountSnapshot(accountQuota)
+  return enrichVm({ ...summary, schedulable: true }, accountQuota, null, { routingConfig, accountSnap }).availability
+}
+
 export async function buildVmDetail({
   cfg,
   accountQuota,
@@ -1582,17 +1590,22 @@ export async function buildClaudeResetQuery({ cfg, id, transport, now } = {}) {
 
 export async function buildClaudeResetRedeem({
   cfg,
-  accountQuota = null,
-  usageCache = null,
   id,
   idempotencyKey,
   card,
+  accountQuota,
+  usageCache = null,
+  poolScheduler,
+  refreshUsage = queryActiveUsage,
   transport,
   now,
 } = {}) {
+  const projectRoot = cfg.paths.project
+  const vm = accountQuota ? getVm(projectRoot, id) : null
+  const startedAt = new Date(now?.() ?? Date.now()).toISOString()
   const clock = typeof now === 'function' ? now : () => Date.now()
   const result = await redeemClaudeResetCredit({
-    projectRoot: cfg.paths.project,
+    projectRoot,
     vmId: id,
     idempotencyKey,
     card,
@@ -1618,6 +1631,15 @@ export async function buildClaudeResetRedeem({
       : null,
   })
   if (!result.ok) return claudeResetFail(result)
+  if (result.outcome === 'reset' && vm) {
+    // The redemption receipt is already durable. A failed refresh cannot turn it into a failed claim.
+    const confirmedReset =
+      !result.replayed && result.cleared?.length ? { at: startedAt, cleared: result.cleared } : null
+    const refreshed = await refreshUsage({ projectRoot, vm, accountQuota, poolScheduler, confirmedReset }).catch(
+      () => null,
+    )
+    if (refreshed?.status !== 200) console.warn(`[claude-reset] ${id} usage refresh could not be verified`)
+  }
   return ok({
     vm_id: id,
     source: 'claude-reset-redeem',
@@ -3263,8 +3285,8 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     cache_creation_tokens: acc?.cache_creation_tokens || 0,
     near_limit: isCodex
       ? (u5 != null && u5 >= safety) || (u7 != null && u7 >= weeklySafety)
-      : (u5 != null && gateZone(u5, safety, quotaGate) !== GATE_OPEN) ||
-        (u7 != null && gateZone(u7, weeklySafety, quotaGate) !== GATE_OPEN),
+      : (u5 != null && gateZone(u5, safety, quotaGateOf(policy, '5h')) !== GATE_OPEN) ||
+        (u7 != null && gateZone(u7, weeklySafety, quotaGateOf(policy, '7d')) !== GATE_OPEN),
     fingerprint: v.fingerprint || null,
     physical_features: publicPhysicalFeatures(v),
     computer_profile: isCodex ? readSanitizedCodexComputerProfile(extras.projectRoot, v) : null,
@@ -3368,8 +3390,7 @@ export function findAccount(accountQuota, vm, snap = null) {
   const accounts = (snap || accountQuota.snapshot()).accounts || []
   const uuid = vm.account_uuid || vm.claude?.account_uuid || null
   if (uuid) {
-    const byUuid = accounts.find((a) => a.account_id === uuid)
-    if (byUuid && !isSeedAccountRow(byUuid)) return byUuid
+    return accounts.find((a) => a.account_id === uuid) || null
   }
   return (
     accounts.find(
@@ -3626,6 +3647,13 @@ export function indexBillingAccounts(billing) {
 
 export function lookupBilling(index, accOrVm) {
   if (!index || !accOrVm) return null
+  const accountId =
+    accOrVm.account_uuid ||
+    accOrVm.claude?.account_uuid ||
+    (accOrVm.account_id !== accOrVm.vm_id ? accOrVm.account_id : null)
+  // Slot fallback is only safe when there is no known credential identity.
+  // After rotation, an account with no calls starts at zero, not the old bill.
+  if (accountId) return index.get('id:' + accountId) || null
   const keys = [
     accOrVm.account_id && 'id:' + accOrVm.account_id,
     accOrVm.account_uuid && 'id:' + accOrVm.account_uuid,

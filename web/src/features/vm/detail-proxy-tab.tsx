@@ -38,6 +38,7 @@ import {
 } from '@/features/proxies/proxy-tone'
 import { useLocalProxyLabelOpts } from '@/features/proxies/use-vps-ip'
 import { Field } from '@/features/vm/detail-section-primitives'
+import { EgressAuditCard } from '@/features/vm/egress-audit-card'
 import { proxyHealthOf } from '@/features/vm/proxy-health'
 
 type VmProxyTabProps = {
@@ -357,6 +358,9 @@ export function VmProxyTab(props: VmProxyTabProps) {
           )
         }}
       />
+      {canManage ? (
+        <EgressAuditCard key={vm.id} vmId={vm.id} proxyConfigured={!!boundId} />
+      ) : null}
     </TabsContent>
   )
 }

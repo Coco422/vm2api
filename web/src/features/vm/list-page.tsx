@@ -521,9 +521,7 @@ export function VmListPage({
     return next
   }, [rawSlots, poolsByNode])
   const poolQueue = readOnly ? undefined : vmsQ.data?.pool_queue
-  const canCreate =
-    me.data?.role === 'admin' ||
-    (me.data?.role === 'user' && (me.data.vm_create_quota || 0) > 0)
+  const canCreate = isAdmin
   const perms = useMemo(() => vmPermsFor(me.data?.role), [me.data?.role])
   const batchPerms = useMemo(
     () => batchActionPermissions(me.data?.role),

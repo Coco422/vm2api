@@ -521,6 +521,24 @@ test('inspectEgressProcess reports missing pid as not_running', () => {
   fs.rmSync(root, { recursive: true, force: true })
 })
 
+test('async egress inspection agrees with the synchronous path and marks unknown Docker state as pending', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-egress-async-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  for (const reply of [
+    { ok: true, stdout: 'true|false|4242|cfgsha|binsha|' },
+    { ok: true, stdout: 'false|true|4242|cfgsha|binsha|' },
+    { ok: false, stderr: 'No such object: kin-cp-egress-px-a' },
+    { ok: false, stderr: 'Cannot connect to the Docker daemon' },
+  ]) {
+    const opts = { runtime: 'container', bin: path.join(root, 'missing-bin') }
+    const expected = inspectEgressProcess(root, 'px-a', { ...opts, runDocker: () => reply })
+    const actual = await inspectEgressProcessAsync(root, 'px-a', { ...opts, runDocker: async () => reply })
+    assert.deepEqual(actual, expected)
+  }
+  const options = { runtime: 'process' }
+  assert.deepEqual(await inspectEgressProcessAsync(root, 'px-a', options), inspectEgressProcess(root, 'px-a', options))
+})
+
 test('local egress is a bound exit even when the SOCKS url is empty', () => {
   assert.equal(hasBoundExit({ id: LOCAL_EGRESS_ID, host: 'local', port: 0, url: null }), true)
   assert.equal(hasBoundExit({ scheme: 'local', host: '10.0.0.8', port: 1080 }), true)
@@ -628,7 +646,7 @@ test('DNS upstream validation rejects unsafe or malformed URL boundaries', () =>
   }
 })
 
-test('egress config carries dns_upstream only when configured', async () => {
+test('egress config carries dns_upstream only when configured', { skip: process.platform !== 'linux' }, async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'egress-dns-'))
   const base = {
     projectRoot: root,
@@ -650,7 +668,7 @@ test('egress config carries dns_upstream only when configured', async () => {
   fs.rmSync(root, { recursive: true, force: true })
 })
 
-test('egress readiness requires the helper listener without opening a connection', async (t) => {
+test('egress readiness requires the helper listener without opening a connection', { skip: process.platform !== 'linux' }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'egress-listen-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   let accepted = 0

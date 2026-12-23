@@ -1,3 +1,4 @@
+import { NON_BILLING_USAGE_SQL } from '../../../company/billing-retention.mjs'
 /**
  * Repository for `usage_logs` and `request_log_debug`.
  * Normal summaries (always, unless mode=off) and full redacted debug records.
@@ -624,10 +625,15 @@ export class UsageLogsRepo {
     // OCTET_LENGTH counts encoded bytes and lets SQLite read TEXT size from metadata without loading each body.
     this._debugBytes = db.prepare('SELECT COALESCE(SUM(OCTET_LENGTH(record_json)), 0) AS n FROM request_log_debug')
     this._debugCount = db.prepare('SELECT COUNT(*) AS n FROM request_log_debug')
-    this._deleteOldUsage = db.prepare('DELETE FROM usage_logs WHERE created_at < ?')
+    // Usage summaries are the billing ledger: never expire calls associated
+    // with a VM/account/key, or any row carrying usage/cost. Bodies live in
+    // request_log_debug and can expire independently. Only unowned, unused
+    // ingress/access records belong to the ordinary log retention window.
+    const prunableUsageWhere = `created_at < ? AND ${NON_BILLING_USAGE_SQL}`
+    this._deleteOldUsage = db.prepare(`DELETE FROM usage_logs WHERE ${prunableUsageWhere}`)
     this._deleteOldDebug = db.prepare('DELETE FROM request_log_debug WHERE ts < ?')
     this._selectPruneBatch = db.prepare(
-      'SELECT id, created_at FROM usage_logs WHERE created_at < ? ORDER BY created_at ASC, id ASC LIMIT ?',
+      `SELECT id, created_at FROM usage_logs WHERE ${prunableUsageWhere} ORDER BY created_at ASC, id ASC LIMIT ?`,
     )
     this._trimDebugWindow = db.prepare(`
       DELETE FROM request_log_debug
@@ -1822,9 +1828,10 @@ export class UsageLogsRepo {
   }
 
   /** Same window as vmUsageStats, isolated to one managed key. Third rank is the VM. */
-  keyUsageStats({ apiKeyId, days = 30 } = {}) {
+  keyUsageStats({ apiKeyId, days = 30, owner_user_id = null } = {}) {
     return this._usageWindow({
       apiKeyId,
+      owner_user_id,
       days,
       rankExpr: "COALESCE(NULLIF(vm_id, ''), '—')",
       rankKey: 'vms',
@@ -1994,12 +2001,26 @@ export class UsageLogsRepo {
     return { items: page, has_more: hasMore, next: hasMore ? { created_at: last.created_at, id: last.id } : null }
   }
 
-  _usageWindow({ vmId = null, apiKeyId = null, days = 30, rankExpr, rankKey, rankLimit = 8 } = {}) {
+  _usageWindow({
+    vmId = null,
+    apiKeyId = null,
+    days = 30,
+    rankExpr,
+    rankKey,
+    rankLimit = 8,
+    owner_user_id = null,
+  } = {}) {
     const empty = { days: 0, since: null, history: [], models: [], [rankKey]: [] }
     if (!vmId && !apiKeyId) return empty
     const span = Math.max(1, Math.min(90, Math.floor(Number(days)) || 30))
     const since = new Date(Date.parse(shanghaiDayStartIso()) - (span - 1) * 86400_000).toISOString()
-    const { cond, params } = filterCond({ since, vmId, apiKeyId })
+    let { cond, params } = filterCond({ since, vmId, apiKeyId })
+    if (owner_user_id) {
+      // Current ownership of a reused key must not reveal a previous tenant's rows.
+      const own = ownerPred(owner_user_id)
+      cond += ` AND (${own.sql})`
+      params.push(...own.params)
+    }
     const history = this.db
       .prepare(`
       SELECT strftime('%Y-%m-%d', created_at, '+8 hours') AS day,
@@ -2225,7 +2246,7 @@ export class UsageLogsRepo {
 
   /** Official-standard totals: all-time + Shanghai calendar today + per account. */
   billingStats(opts = {}) {
-    const { accountWindows = null, now = Date.now() } = opts
+    const { accountWindows = null, now = Date.now(), readOnly = false } = opts
     const cacheable = !Object.hasOwn(opts, 'now')
     const cacheNow = Date.now()
     const key = billingStatsCacheKey(accountWindows)
@@ -2235,7 +2256,7 @@ export class UsageLogsRepo {
     // Historical cost repair is maintenance, not part of rendering a panel.
     // Limit it independently so several panel endpoints cannot repeat the same
     // synchronous scan in a single refresh.
-    if (cacheNow - this._billingBackfillAt >= BILLING_BACKFILL_INTERVAL_MS) {
+    if (!readOnly && cacheNow - this._billingBackfillAt >= BILLING_BACKFILL_INTERVAL_MS) {
       this._billingBackfillAt = cacheNow
       try {
         this.backfillMissingCosts()
@@ -3178,11 +3199,12 @@ export class UsageLogsRepo {
    * skipped. Keyed like billingStats accounts (`account_id\0vm_id`), or by
    * vm_id when `vmId` is given.
    */
-  _healthBucketsGroupedQuery({ now = Date.now(), slots = 48, slotMin = 30, vmId = null } = {}) {
+  _healthBucketsGroupedQuery({ now = Date.now(), slots = 48, slotMin = 30, vmId = null, owner_user_id = null } = {}) {
     const slotMs = slotMin * 60_000
     const start = now - slots * slotMs
     const sinceIso = new Date(start).toISOString()
     const nowIso = new Date(now).toISOString()
+    const own = ownerPred(owner_user_id)
     const isPg = this.db?.engine === 'postgres'
     const slotExpr = isPg
       ? 'LEAST(CAST(? AS INTEGER) - 1, GREATEST(0, FLOOR(((EXTRACT(EPOCH FROM created_at::timestamptz) * 1000.0) - CAST(? AS DOUBLE PRECISION)) / CAST(? AS DOUBLE PRECISION))::int))'
@@ -3197,14 +3219,14 @@ export class UsageLogsRepo {
         SUM(CASE WHEN ${SLA_ERROR_PRED} THEN 1 ELSE 0 END) AS errors
       FROM usage_logs
       WHERE created_at >= ? AND created_at <= ? AND ${VALID_ISO_TS_SQL}
-        AND ((${SLA_SUCCESS_PRED}) OR (${SLA_ERROR_PRED}))${vmCond ? ` AND ${vmCond.sql}` : ''}
+        AND ((${SLA_SUCCESS_PRED}) OR (${SLA_ERROR_PRED}))${vmCond ? ` AND ${vmCond.sql}` : ''}${own.sql ? ` AND (${own.sql})` : ''}
       GROUP BY 1, 2, 3
     `
-    const params = [slots, start, slotMs, sinceIso, nowIso, ...(vmCond ? vmCond.params : [])]
+    const params = [slots, start, slotMs, sinceIso, nowIso, ...(vmCond ? vmCond.params : []), ...own.params]
     return { sql, params, slotMs, start }
   }
 
-  _healthBucketsSql(hasVmId = false) {
+  _healthBucketsSql(hasVmId = false, ownerSql = '') {
     return `
       SELECT
         COALESCE(NULLIF(final_account_id, ''), NULLIF(account_id, ''), vm_id, '—') AS account_id,
@@ -3213,7 +3235,7 @@ export class UsageLogsRepo {
         CASE WHEN ${SLA_SUCCESS_PRED} THEN 1 ELSE 0 END AS success,
         CASE WHEN ${SLA_ERROR_PRED} THEN 1 ELSE 0 END AS errors
       FROM usage_logs
-      WHERE created_at >= ?${hasVmId ? ' AND vm_id = ?' : ''}
+      WHERE created_at >= ?${hasVmId ? ' AND vm_id = ?' : ''}${ownerSql ? ` AND (${ownerSql})` : ''}
     `
   }
 
@@ -3244,14 +3266,15 @@ export class UsageLogsRepo {
     return out
   }
 
-  healthBuckets({ now = Date.now(), slots = 48, slotMin = 30, vmId = null } = {}) {
-    const { sql, params, slotMs, start } = this._healthBucketsGroupedQuery({ now, slots, slotMin, vmId })
+  healthBuckets({ now = Date.now(), slots = 48, slotMin = 30, vmId = null, owner_user_id = null } = {}) {
+    const { sql, params, slotMs, start } = this._healthBucketsGroupedQuery({ now, slots, slotMin, vmId, owner_user_id })
     const rows = this.db.prepare(sql).all(...params)
     return this._formatHealthBuckets(rows, { now, slots, slotMs, start, vmId })
   }
 
   /** Failed requests for one slot since `since`, grouped by error code, most frequent first. */
-  topErrors({ vmId, since, limit = 5 }) {
+  topErrors({ vmId, since, limit = 5, owner_user_id = null }) {
+    const own = ownerPred(owner_user_id)
     const vmCond = vmIdMatchCond(vmId)
     return this.db
       .prepare(
@@ -3259,11 +3282,11 @@ export class UsageLogsRepo {
       SELECT COALESCE(NULLIF(error_code, ''), CAST(status AS TEXT), 'error') AS code,
         MAX(status) AS status, COUNT(*) AS count, MAX(created_at) AS last_at
       FROM usage_logs
-      WHERE ${vmCond.sql} AND created_at >= ? AND ${SLA_ERROR_PRED}
+      WHERE ${vmCond.sql} AND created_at >= ? AND ${SLA_ERROR_PRED}${own.sql ? ` AND (${own.sql})` : ''}
       GROUP BY 1 ORDER BY count DESC, last_at DESC LIMIT ?
     `,
       )
-      .all(...vmCond.params, since, Math.max(1, Math.min(20, Number(limit) || 5)))
+      .all(...vmCond.params, since, ...own.params, Math.max(1, Math.min(20, Number(limit) || 5)))
       .map((r) => ({
         code: r.code,
         status: r.status == null ? null : Number(r.status),
@@ -3669,7 +3692,8 @@ export class UsageLogsRepo {
   }
 
   /**
-   * Age out summaries/debug independently, then trim debug blobs to maxBytes.
+   * Age out non-billing access logs and debug independently, then trim bodies.
+   * Billing summaries keep their original account/owner identity indefinitely.
    * Number form `cleanup(7)` keeps the old retainDays-only call.
    */
   cleanup(opts = {}) {
@@ -3760,7 +3784,7 @@ export class UsageLogsRepo {
 
   _cleanupOpts(opts) {
     const raw = typeof opts === 'number' ? { retainDays: opts } : opts || {}
-    const retainDays = Math.max(1, Number(raw.retainDays) || 7)
+    const retainDays = Math.max(1, Number(raw.retainDays) || 30)
     let debugDays = Math.max(1, Number(raw.debugRetainDays) || 3)
     if (debugDays > retainDays) debugDays = retainDays
     return {

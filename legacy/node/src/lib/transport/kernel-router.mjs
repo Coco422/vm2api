@@ -26,6 +26,7 @@ import {
   callRustKernel,
   checkRustInferenceAdmission,
   rustKernelHealth,
+  rustKernelHealthTimeoutMs,
   rustKernelReachable,
   rustKernelBusy,
   gatewayPolicyReady,
@@ -380,7 +381,14 @@ async function prepareRust(exec, { ensure, routing, slotWaitMs, slotWaitDeadline
       )
   }
   clearRustHealthCache(cacheKey(exec))
-  return { ok: false, reason: 'kernel_unavailable', error: 'rust kernel is down; watchdog recovery pending' }
+  const status = Number(last?.status) || 0
+  let code = status === 200 ? 'not_ready' : 'unreachable'
+  if (typeof last?.code === 'string' && /^[a-zA-Z0-9_]{1,64}$/.test(last.code)) code = last.code
+  return {
+    ok: false,
+    reason: 'kernel_unavailable',
+    error: `rust kernel is down (${code}, status ${status}); watchdog recovery pending`,
+  }
 }
 
 const HEALTH_SNAPSHOT_KEYS = [

@@ -14,6 +14,7 @@ import {
 } from '@/components/page-skeletons'
 import { QueryGate } from '@/components/query-gate'
 import { meQueryOptions } from '@/features/auth/queries'
+import { VmBatchStatistics } from '@/features/company/vm-batch-statistics'
 import { BentoCard, BentoGrid } from './bento'
 import { LeaderboardCard } from './leaderboard-card'
 import { LeaderboardSection } from './leaderboard-section'
@@ -25,7 +26,7 @@ import { browserTimeZone, percentChange } from './stats-format'
 import { TenantUsage } from './tenant-usage'
 
 const ADMIN_DIMENSIONS: StatsDimension[] = ['user', 'key', 'model', 'vm']
-const USER_DIMENSIONS: StatsDimension[] = ['vm', 'key', 'model']
+const USER_DIMENSIONS: StatsDimension[] = ['key', 'model']
 
 const ADMIN_CARDS: { scope: LeaderboardScope; title: string }[] = [
   { scope: 'user', title: '用户排行' },
@@ -33,20 +34,31 @@ const ADMIN_CARDS: { scope: LeaderboardScope; title: string }[] = [
   { scope: 'model', title: '模型排行' },
 ]
 const USER_CARDS: { scope: LeaderboardScope; title: string }[] = [
-  { scope: 'vm', title: '可用 VM' },
   { scope: 'key', title: '密钥排行' },
   { scope: 'model', title: '模型排行' },
 ]
-const TENANT_SCOPE_LABELS = { vm: '可用 VM' } as const
+const GLOBAL_CARDS = ADMIN_CARDS.filter(
+  (card) => card.scope === 'user' || card.scope === 'model'
+)
 const CARD_ACCENTS = ['primary', 'purple', 'blue'] as const
 
-export function StatisticsPage() {
+export function StatisticsPage({ global = false }: { global?: boolean } = {}) {
   const me = useQuery(meQueryOptions())
   const meLoading = Boolean(me.isLoading) && !me.data
   return (
     <PageHeader
-      title={VIEW_TITLES.statistics}
-      description={VIEW_DESCRIPTIONS.statistics}
+      title={
+        global
+          ? '全局统计'
+          : me.data?.role === 'user'
+            ? '个人统计'
+            : VIEW_TITLES.statistics
+      }
+      description={
+        global
+          ? '全站请求、消费与耗时汇总，以及模型趋势、用户和模型排行'
+          : VIEW_DESCRIPTIONS.statistics
+      }
     >
       <QueryGate
         loading={false}
@@ -54,6 +66,8 @@ export function StatisticsPage() {
         onRetry={() => void me.refetch()}
       >
         <StatisticsDashboard
+          key={String(global)}
+          global={global}
           meLoading={meLoading}
           isUser={me.data?.role === 'user'}
         />
@@ -63,15 +77,21 @@ export function StatisticsPage() {
 }
 
 function StatisticsDashboard({
+  global,
   meLoading,
   isUser,
 }: {
+  global: boolean
   meLoading: boolean
   isUser: boolean
 }) {
   const [tz] = useState(browserTimeZone)
-  const dimensions = isUser ? USER_DIMENSIONS : ADMIN_DIMENSIONS
-  const cards = isUser ? USER_CARDS : ADMIN_CARDS
+  const dimensions: StatsDimension[] = global
+    ? ['model']
+    : isUser
+      ? USER_DIMENSIONS
+      : ADMIN_DIMENSIONS
+  const cards = global ? GLOBAL_CARDS : isUser ? USER_CARDS : ADMIN_CARDS
   const boardScopes = cards.map((card) => card.scope)
   const sectionLimit = isUser ? 100 : LEADERBOARD_DEFAULT_LIMIT
   const [boardScope, setBoardScope] = useState<LeaderboardScope>(boardScopes[0])
@@ -79,7 +99,7 @@ function StatisticsDashboard({
     ? boardScope
     : boardScopes[0]
   const boardRef = useRef<HTMLDivElement>(null)
-  const overviewQuery = useQuery(usageOverviewQueryOptions(tz))
+  const overviewQuery = useQuery(usageOverviewQueryOptions(tz, global))
   const overview = overviewQuery.data
   const overviewLoading = Boolean(overviewQuery.isLoading) && !overview
 
@@ -158,18 +178,15 @@ function StatisticsDashboard({
         </BentoGrid>
       )}
 
-      {!meLoading && isUser ? <TenantUsage tz={tz} /> : null}
+      {global && <VmBatchStatistics />}
+      {!global && !meLoading && isUser ? <TenantUsage tz={tz} /> : null}
 
       {meLoading ? (
         <BentoCard className='min-h-[300px] p-4' aria-busy='true'>
           <ChartSkeleton height={280} showTabs />
         </BentoCard>
       ) : (
-        <StatisticsChartCard
-          dimensions={dimensions}
-          dimensionLabels={isUser ? TENANT_SCOPE_LABELS : undefined}
-          tz={tz}
-        />
+        <StatisticsChartCard dimensions={dimensions} global={global} tz={tz} />
       )}
 
       <div className='grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-[1fr_1fr_1fr_280px]'>
@@ -192,12 +209,13 @@ function StatisticsDashboard({
                 title={card.title}
                 scope={card.scope}
                 tz={tz}
+                global={global}
                 queryLimit={index === 0 ? sectionLimit : undefined}
                 accentColor={CARD_ACCENTS[index]}
                 onViewAll={() => openBoard(card.scope)}
               />
             ))}
-        <LiveSessionsPanel className='min-h-[280px]' />
+        {!global && <LiveSessionsPanel className='min-h-[280px]' />}
       </div>
 
       <div ref={boardRef} className='scroll-mt-20'>
@@ -213,7 +231,7 @@ function StatisticsDashboard({
             tz={tz}
             scope={effectiveBoardScope}
             onScopeChange={setBoardScope}
-            scopeLabels={isUser ? TENANT_SCOPE_LABELS : undefined}
+            global={global}
             entryLimit={sectionLimit}
           />
         )}

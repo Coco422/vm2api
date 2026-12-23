@@ -46,13 +46,14 @@ export function claudeQuotaGate({ vm, account = null, routing = {}, now = Date.n
   const policy = applyVmQuotaPolicy(resolveTierPolicy(routing, tier), override)
   const unified = account?.unified || vm?.unified || {}
   const listed = listQuotaFromHeaders(unified, { now })
-  const gate = quotaGateOf(quota)
   for (const key of ['5h', '7d']) {
     if (quota[`block_on_${key}`] === false) continue
     if (headerHardBlocked(unified, key, now)) return `quota_${key}_cli`
     const raw = Number(listed[`utilization_${key}`])
     const utilization = raw > 1.5 ? raw / 100 : raw
-    if (gateZone(utilization, policy[`limit_${key}`], gate) === GATE_GATED) return `quota_${key}_safety`
+    if (gateZone(utilization, policy[`limit_${key}`], quotaGateOf(quota, key)) === GATE_GATED) {
+      return `quota_${key}_safety`
+    }
   }
   return null
 }

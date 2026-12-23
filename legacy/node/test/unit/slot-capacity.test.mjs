@@ -25,7 +25,7 @@ const pro = (machine = {}) => ({ id: 'cf-pro', machine, claude: { rate_limit_tie
 const max5 = (machine = {}) => ({ id: 'cf-max5', machine, claude: { rate_limit_tier: 'default_claude_max_5x' } })
 const max20 = (machine = {}) => ({ id: 'cf-max20', machine, claude: { rate_limit_tier: 'default_claude_max_20x' } })
 
-test.beforeEach(() => configureSlotCapacity())
+test.beforeEach(() => configureSlotCapacity({ enabled: true }))
 
 test('plan comes from the OAuth rate-limit tier, then the scheduling tier', () => {
   assert.equal(slotPlanOf(pro()), 'pro')
@@ -78,8 +78,8 @@ test('KVM slots are not clamped by the Docker pids limit, only by guest memory',
   assert.equal(effectiveSlotCount(max5({ memory: '4g', pids_limit: 896 }), routing), 5)
 })
 
-test('disabled capacity keeps the legacy fixed 20 slots and recorded limits', () => {
-  configureSlotCapacity({ enabled: false })
+test('capacity is opt-in and keeps the legacy fixed slots and recorded limits by default', () => {
+  configureSlotCapacity()
   assert.equal(effectiveSlotCount(pro({ memory: '512m' })), 20)
   assert.deepEqual(slotCreationLimits(pro({ memory: '512m' })), { memory: '512m', pids: 256 })
 })

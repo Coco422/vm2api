@@ -11,11 +11,13 @@ import {
 import { SlotIdentity } from '@/components/platform-chip'
 import { VmTestPanel } from '@/features/vm/detail-test-tab'
 import { useVmTestChat } from '@/features/vm/use-vm-test-chat'
+import { useVmPerms } from '@/features/vm/vm-perms'
 import { VmTestSchedule } from '@/features/vm/vm-test-schedule'
 import { useCloseGuard } from '@/features/vm/vm-write-guard'
 
 function TestBody({ vm }: { vm: Vm }) {
   const chat = useVmTestChat(vm)
+  const perms = useVmPerms()
   return (
     <VmTestPanel
       {...chat}
@@ -24,7 +26,11 @@ function TestBody({ vm }: { vm: Vm }) {
       isCodex={isCodexVm(vm)}
       dataplane={vm.resolved_dataplane}
       cragKernelVersion={vm.resolved_crag_kernel_version}
-      schedule={<VmTestSchedule key={vm.id} vm={vm} {...chat} />}
+      schedule={
+        perms.admin ? (
+          <VmTestSchedule key={vm.id} vm={vm} {...chat} />
+        ) : undefined
+      }
     />
   )
 }

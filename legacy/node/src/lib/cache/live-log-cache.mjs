@@ -714,6 +714,10 @@ export class LiveLogCache {
     return true
   }
 
+  getInflightUserId(requestId) {
+    return this._localInflight.get(String(requestId))?.user_id ?? null
+  }
+
   /**
    * Non-blocking phase/attempt/TTFT update coalesced into the 50ms micro-batch pipeline.
    * Automatically skips `live:req:*` Redis writes when `highConcurrencyMode` is active.

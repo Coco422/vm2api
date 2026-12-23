@@ -13,27 +13,34 @@ describe('vmPermsFor follows panel-acl roles', () => {
       admin: true,
       dashboard: true,
       power: true,
+      recovery: true,
       test: true,
       testModels: true,
       usageQuery: true,
       credential: true,
+      resetCredits: true,
+      quotaThresholds: true,
+      tenantSchedule: false,
       proxy: true,
       remove: true,
     })
   })
 
-  it('tenant can power and test a slot, but cannot reauth, manage proxies, or delete it', () => {
+  it('tenant can test owned VM, refresh official usage and use reset credits', () => {
     const p = vmPermsFor('user')
     expect(p.known).toBe(true)
     expect(p.admin).toBe(false)
     expect(p.dashboard).toBe(false)
-    expect(p.power).toBe(true)
+    expect(p.power).toBe(false)
+    expect(p.recovery).toBe(true)
     expect(p.test).toBe(true)
     // The backend only serves GET /api/panel/test-models to admins.
-    expect(p.testModels).toBe(false)
+    expect(p.testModels).toBe(true)
     expect(p.usageQuery).toBe(true)
     expect(p.credential).toBe(false)
-    expect(p.proxy).toBe(false)
+    expect(p.resetCredits).toBe(true)
+    expect(p.quotaThresholds).toBe(true)
+    expect(p.tenantSchedule).toBe(true)
     expect(p.remove).toBe(false)
   })
 
@@ -47,6 +54,7 @@ describe('vmPermsFor follows panel-acl roles', () => {
       test: false,
       usageQuery: false,
       credential: false,
+      quotaThresholds: false,
       proxy: true,
       remove: false,
     })
@@ -72,11 +80,7 @@ describe('vmDetailTabs', () => {
       'desktop',
       'seed',
     ])
-    expect(vmDetailTabs(vmPermsFor('user'))).toEqual([
-      'overview',
-      'account',
-      'test',
-    ])
+    expect(vmDetailTabs(vmPermsFor('user'))).toEqual(['overview', 'test'])
     expect(vmDetailTabs(vmPermsFor('super'))).toEqual([
       'overview',
       'account',

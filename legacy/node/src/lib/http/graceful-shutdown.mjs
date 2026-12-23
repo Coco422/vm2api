@@ -235,10 +235,17 @@ export function createGracefulShutdown({
 
       // 4. Run teardown (cluster relays, database close, watchers)
       if (typeof afterDrain === 'function') {
-        try {
-          await afterDrain(signal)
-        } catch (err) {
-          logger.warn('[shutdown] error in afterDrain:', err?.message || err)
+        for (;;) {
+          try {
+            await afterDrain(signal)
+            break
+          } catch (err) {
+            logger.warn('[shutdown] error in afterDrain:', err?.message || err)
+            if (err?.code !== 'WRITE_BEHIND_PENDING') break
+            // Keep the process and queued ledger alive; never report a clean exit
+            // or close SQLite while accounting writes remain uncommitted.
+            await new Promise((resolve) => setTimeout(resolve, 1000))
+          }
         }
       }
 

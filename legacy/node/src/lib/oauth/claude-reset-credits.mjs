@@ -320,6 +320,17 @@ function readState(file) {
   }
 }
 
+export function readConfirmedClaudeReset(projectRoot, vm) {
+  const org = canonicalUuid(vm?.claude?.org_uuid)
+  if (!org) return null
+  const state = readState(statePath(projectRoot))
+  const fence = state?.fences[claudeResetOrgId(org)]
+  const receipt = state?.operations[fence?.operation]
+  if (fence?.outcome !== 'reset' || receipt?.outcome !== 'reset') return null
+  const cleared = knownWindows(receipt.cleared)
+  return cleared.length && Number.isFinite(Date.parse(fence.at)) ? { at: fence.at, cleared } : null
+}
+
 function writeState(file, state) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
   atomicWriteJson(file, state, { mode: 0o600 })

@@ -386,7 +386,7 @@ describe('keys destructive confirmations', () => {
       resetDialog?.handleConfirm?.()
       expect(apiSpy).toHaveBeenCalledWith(
         '/api/panel/api-keys/key-1/reset-quota',
-        { method: 'POST' }
+        { method: 'POST', body: '{}' }
       )
 
       keysHarness.pendingPredicate = (opts) =>

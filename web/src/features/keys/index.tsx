@@ -55,9 +55,14 @@ import { PageHeader } from '@/components/page-header'
 import { TableSkeleton } from '@/components/page-skeletons'
 import { QueryGate } from '@/components/query-gate'
 import { StatusMark } from '@/components/status-mark'
+import { apiEndpointsQueryOptions } from '@/features/api-endpoints/queries'
 import { meQueryOptions } from '@/features/auth/queries'
+import { geminiInventoryOptions } from '@/features/import/gemini-environments'
 import { apiKeysQueryOptions } from '@/features/keys/queries'
-import { SCHEDULER_POOLS_KEY } from '@/features/pools/queries'
+import {
+  SCHEDULER_POOLS_KEY,
+  schedulerPoolsQueryOptions,
+} from '@/features/pools/queries'
 import { vmsListQueryOptions } from '@/features/vm/queries'
 import {
   keyExpiryText,
@@ -70,7 +75,7 @@ import {
   plaintextFromPayload,
 } from './key-format'
 import { ICON, KeyPlatformIcon, RowIcon } from './key-icons'
-import type { KeyDraft } from './key-payload'
+import type { KeyLimitsDraft as KeyDraft } from './key-payload'
 import { KeyRevealDialog, type RevealedKey } from './key-reveal-dialog'
 import { KEY_PLATFORM_LABELS, keyScopeView } from './key-scope'
 
@@ -115,10 +120,12 @@ async function payload(
   isAdmin: boolean
 ) {
   const session = sessionToken()
-  const { keyPayload } = await import('./key-payload')
+  const { keyLimitsPayload } = await import('./key-payload')
   if (session !== sessionToken())
     throw new Error('登录状态已改变，请重新打开密钥编辑器')
-  return JSON.stringify(keyPayload(draft, { isAdmin, initial }))
+  return JSON.stringify(
+    keyLimitsPayload(draft, initial ? 'edit' : 'create', { isAdmin })
+  )
 }
 
 export function KeysPage() {
@@ -171,7 +178,20 @@ export function KeysPage() {
   // 密钥列表本身不展示单台 VM 名称，仅在打开密钥统计弹窗时按需拉取 VM 列表（§4.6 ⑤）。
   const vms = useQuery({
     ...vmsListQueryOptions(),
-    enabled: !!statsId,
+    enabled: !!statsId || !!editor?.open,
+  })
+  const editingAdmin = isAdmin && !!editor?.open
+  const pools = useQuery({
+    ...schedulerPoolsQueryOptions(),
+    enabled: editingAdmin,
+  })
+  const channels = useQuery({
+    ...apiEndpointsQueryOptions(),
+    enabled: editingAdmin,
+  })
+  const gemini = useQuery({
+    ...geminiInventoryOptions(),
+    enabled: editingAdmin,
   })
   const vmItems = vms.data?.items || []
   const keys = q.data?.keys || []
@@ -222,9 +242,6 @@ export function KeysPage() {
     }) => {
       return api(`/api/panel/api-keys/${encodeURIComponent(item.id)}`, {
         method: 'PATCH',
-        headers: draft.imageVersion
-          ? { 'If-Match': `"${draft.imageVersion}"` }
-          : undefined,
         body: await payload(draft, item, isAdmin),
       })
     },
@@ -268,6 +285,7 @@ export function KeysPage() {
     mutationFn: (id: string) =>
       api(`/api/panel/api-keys/${encodeURIComponent(id)}/reset-quota`, {
         method: 'POST',
+        body: '{}',
       }),
     onSuccess: async () => {
       toast.success('额度已清零')
@@ -282,6 +300,7 @@ export function KeysPage() {
     mutationFn: (id: string) =>
       api<unknown>(`/api/panel/api-keys/${encodeURIComponent(id)}/reveal`, {
         method: 'POST',
+        body: '{}',
       }),
     onError: (error: Error) => toast.error(error.message),
   })
@@ -290,6 +309,7 @@ export function KeysPage() {
     mutationFn: (id: string) =>
       api<unknown>(`/api/panel/api-keys/${encodeURIComponent(id)}/rotate`, {
         method: 'POST',
+        body: '{}',
       }),
     onSuccess: async (data) => {
       const key = plaintextFromPayload(data)
@@ -374,15 +394,6 @@ export function KeysPage() {
       description='发给客户端的 sk-vm- 密钥。请求走这张密钥，不要把主控密钥写进环境变量。'
       extra={
         <>
-          {isAdmin ? (
-            <Button
-              variant='outline'
-              onClick={() => openEditor({ image: true })}
-            >
-              <RowIcon d={ICON.image} className='size-4' />
-              创建生图密钥
-            </Button>
-          ) : null}
           <Button onClick={() => openEditor()}>
             <Plus aria-hidden='true' />
             创建密钥
@@ -520,22 +531,21 @@ export function KeysPage() {
               if (!open) closeEditor()
             }}
             initial={editor.item}
-            startImage={editor.image}
-            startName={editor.name}
+            mode={editor.item ? 'edit' : 'create'}
             isAdmin={isAdmin}
-            defaultConcurrency={q.data?.default_key_concurrency}
+            vms={vmItems}
+            vmsReady={vms.isSuccess}
+            vmsError={vms.isError}
+            pools={isAdmin ? pools.data || [] : undefined}
+            channels={isAdmin ? channels.data?.items || [] : undefined}
+            channelsLoading={channels.isLoading}
+            channelsError={channels.isError}
+            geminiEnvs={isAdmin ? gemini.data?.environments || [] : undefined}
             pending={create.isPending || edit.isPending}
-            saveError={editor.item ? edit.error : create.error}
             onSubmit={(draft) =>
               editor.item
                 ? edit.mutate({ item: editor.item, draft })
                 : create.mutate(draft)
-            }
-            onReissue={(name) =>
-              openEditor({
-                image: editor.item?.key_mode !== 'image_only',
-                name,
-              })
             }
           />
         </Suspense>
@@ -897,10 +907,23 @@ const TAG =
 
 function ScopeTags({ item, isAdmin }: { item: ApiKeyItem; isAdmin: boolean }) {
   const view = keyScopeView(item, isAdmin)
-  if (view.kind === 'unknown')
+  if (view.kind === 'unknown') {
+    // The Node controller returns the stored VM/platform policy directly.
+    const count = item.allowed_vms?.length ?? 0
+    const scope =
+      item.default_pool_name ||
+      item.vm_pool_name ||
+      (count
+        ? `指定 ${count} 台 VM`
+        : item.group_type === 'all'
+          ? '按账号授权'
+          : item.group_type)
     return (
-      <span className='text-xs text-muted-foreground'>范围暂时读不出来</span>
+      <span className='text-xs text-muted-foreground'>
+        {scope || '范围暂时读不出来'}
+      </span>
     )
+  }
   if (view.kind === 'image')
     return (
       <div className='flex flex-wrap items-center gap-1.5 text-xs'>

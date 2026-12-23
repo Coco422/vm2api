@@ -23,6 +23,9 @@ import {
 } from '@/features/import/gemini-operations'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
+import { useVmPerms } from '@/features/vm/vm-perms'
+
+type TenantScheduleState = 'enabled' | 'paused' | 'operator-off'
 
 function formatRestrictionUntil(until: number | null | undefined): string {
   const ms = expiresAtToMs(until)
@@ -34,6 +37,15 @@ export function vmSchedulableProps(vm: Vm) {
   const restricted = isRestrictedSchedule(vm)
   const available = availabilityStateOf(vm) === 'available'
   const scheduleState: ScheduleState | undefined = vm.schedule_state
+  const off =
+    vm.schedule_off === true ||
+    scheduleState === 'off' ||
+    (vm.schedule_manual === true && vm.schedulable === false)
+  const tenantState: TenantScheduleState = !off
+    ? 'enabled'
+    : vm.schedule_disabled_reason === 'tenant_paused'
+      ? 'paused'
+      : 'operator-off'
   return {
     vmId: vm.id,
     isGemini: Boolean(vm.gemini),
@@ -45,6 +57,7 @@ export function vmSchedulableProps(vm: Vm) {
         ? scheduleState === 'on'
         : vm.schedulable !== false,
     scheduleState,
+    tenantState,
     restricted,
     restrictionLabel: restrictionBadgeText(vm),
     restrictionUntil: restrictionUntilOf(vm),
@@ -59,6 +72,7 @@ export function SchedulableSwitch({
   disabled = false,
   schedulable,
   scheduleState,
+  tenantState = 'operator-off',
   restricted: restrictedProp,
   restrictionLabel,
   restrictionUntil,
@@ -71,6 +85,7 @@ export function SchedulableSwitch({
   disabled?: boolean
   schedulable: boolean
   scheduleState?: ScheduleState
+  tenantState?: TenantScheduleState
   restricted?: boolean
   restrictionLabel?: string | null
   restrictionUntil?: number | null
@@ -83,9 +98,16 @@ export function SchedulableSwitch({
   const caps = usePanelCapabilities()
   const readOnly = readOnlyProp ?? caps.readOnly
   const qc = useQueryClient()
+  const perms = useVmPerms()
+  const canSchedule =
+    perms.admin ||
+    perms.dashboard ||
+    (perms.tenantSchedule && !isGemini && tenantState !== 'operator-off')
   const restricted = restrictedProp ?? scheduleState === 'restricted'
   const [optimistic, setOptimistic] = useState<boolean | null>(null)
-  const checked = optimistic ?? schedulable
+  const checked =
+    optimistic ??
+    (perms.tenantSchedule ? tenantState === 'enabled' : schedulable)
   const mutation = useMutation({
     meta: { vmWrite: true },
     mutationFn: (next: boolean) =>
@@ -100,7 +122,9 @@ export function SchedulableSwitch({
       ),
     onMutate: (next) => setOptimistic(next),
     onSuccess: async (_data, next) => {
-      toast.success(next ? '已开启调度' : '已关闭调度')
+      if (perms.tenantSchedule)
+        toast.success(next ? '已解除暂停' : '已暂停调度')
+      else toast.success(next ? '已开启调度' : '已关闭调度')
       await Promise.all(
         isGemini
           ? [
@@ -128,8 +152,8 @@ export function SchedulableSwitch({
   })
 
   const untilText = formatRestrictionUntil(restrictionUntil)
-  const tooltip = disabled
-    ? '环境已停用，请先在详情中重新授权'
+  const operatorTooltip = !canSchedule
+    ? '由管理员调整调度'
     : scheduleState === 'unschedulable' && !checked
       ? `不可调度：${unschedulableText || '错误'}。处理后点击重新开启调度`
       : restricted && checked
@@ -139,6 +163,15 @@ export function SchedulableSwitch({
         : checked
           ? '点击关闭调度'
           : '点击开启调度'
+  const tooltip = disabled
+    ? '环境已停用，请先在详情中重新授权'
+    : perms.tenantSchedule && !isGemini
+      ? tenantState === 'operator-off'
+        ? '管理员已关闭调度'
+        : checked
+          ? '暂停此 VM 的调度'
+          : '解除此 VM 的调度暂停'
+      : operatorTooltip
 
   if (readOnly) return null
   return (
@@ -151,7 +184,7 @@ export function SchedulableSwitch({
         >
           <Switch
             checked={checked}
-            disabled={disabled || mutation.isPending}
+            disabled={disabled || !canSchedule || mutation.isPending}
             onCheckedChange={(next) => mutation.mutate(next)}
             aria-label={tooltip}
           />

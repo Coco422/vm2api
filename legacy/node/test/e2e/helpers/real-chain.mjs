@@ -78,6 +78,7 @@ export async function startRealChain({
   routingBase = null,
   timezone = 'America/New_York',
   upstreamSse = null,
+  guidance = false,
 }) {
   const cleanups = []
   let closed = false
@@ -139,6 +140,7 @@ export async function startRealChain({
       // Same projection as writeKernelConfig: cli-node hot-reads this for UA and billing.
       cli_version: profileForPreset(presetNow).cliVersion,
       default_cache_ttl: ttlNow,
+      thinking_display: 'summarized',
       cc_entrypoint: ccEntrypointFromRouting(
         routingBase || { compatibility: { persona_preset: presetNow, cache_ttl: ttlNow } },
       ),
@@ -207,6 +209,7 @@ export async function startRealChain({
             persona_preset: presetNow,
             cache_ttl: ttlNow,
             min_max_tokens: 128,
+            persona_guidance_presets: { [presetNow]: guidance },
             detect_proxied_official_cc: true,
             thinking_display: 'omitted',
             overlay_preset: 'off',

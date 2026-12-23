@@ -33,13 +33,13 @@ export function totalTokens(row = {}) {
   )
 }
 
-/** Rows a panel `user` owns: own user_id, one of their live keys, or served by a slot they owned at the time. */
+/** Request-time caller takes precedence; legacy rows may use the recorded VM owner. Current key ownership never grants history. */
 export function ownerPred(ownerUserId) {
   const id = String(ownerUserId || '').trim()
   if (!id) return { sql: '', params: [] }
   return {
-    sql: `(user_id = ? OR api_key_id IN (SELECT id FROM api_keys WHERE user_id = ? AND deleted_at IS NULL) OR vm_owner_user_id = ?)`,
-    params: [id, id, id],
+    sql: `COALESCE(NULLIF(user_id, ''), NULLIF(vm_owner_user_id, '')) = ?`,
+    params: [id],
   }
 }
 
@@ -49,7 +49,7 @@ export function ownerPredPg(ownerUserId, startIndex = 1) {
   if (!id) return { sql: '', params: [] }
   const p = `$${startIndex}`
   return {
-    sql: `(user_id = ${p} OR api_key_id IN (SELECT id FROM api_keys WHERE user_id = ${p} AND deleted_at IS NULL) OR vm_owner_user_id = ${p})`,
+    sql: `COALESCE(NULLIF(user_id, ''), NULLIF(vm_owner_user_id, '')) = ${p}`,
     params: [id],
   }
 }

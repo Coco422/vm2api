@@ -28,6 +28,9 @@ import {
   startLoadWriter,
 } from './lib/pool/foreign-load.mjs'
 import http from 'node:http'
+import { acquireControllerDirectories } from './company/rolling/directory-lock.mjs'
+import { stdioChannel } from './company/rolling/stdio-channel.mjs'
+import { installRollingChild } from './lib/http/rolling-child.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 import { loadConfig, reloadActiveVm, resolveProjectConfigFile, routingConfigFile } from './lib/core/config.mjs'
@@ -72,6 +75,7 @@ import {
   attachPanelAuth,
   getPanelAdmin,
 } from './lib/core/security.mjs'
+import { createRequestAuth } from './lib/core/request-auth.mjs'
 import { loadModelPolicy } from './lib/protocol/model-policy.mjs'
 import { loadGeminiModelPolicy } from './lib/protocol/gemini-model-policy.mjs'
 import { gatewayModelCatalog } from './lib/protocol/models.mjs'
@@ -200,10 +204,12 @@ import { isTelemetryPath, telemetryInterceptResponse } from './lib/identity/tele
 import { openDatabaseAsync, closeDatabaseAsync, getDb, getDbEngine, getPgPool, isDbOpen } from './lib/db/database.mjs'
 import { startDashboardAggregator, stopDashboardAggregator } from './lib/db/pg/dashboard-aggregator.mjs'
 import { startPgLogWriter, stopPgLogWriter } from './lib/db/pg/pg-log-writer.mjs'
+import { flushAccounting, pendingAccountingWrites, retainFailedPgUsage } from './company/accounting-barrier.mjs'
 import { closeCacheRuntime, getCacheRuntime, snapshotCacheMetrics } from './lib/cache/index.mjs'
-import { armWriteBehind, flushWrites } from './lib/db/write-behind.mjs'
+import { armWriteBehind, flushWrites, pendingWrites } from './lib/db/write-behind.mjs'
 import { DISTILL_RULES_SETTING, loadDistillRulesFromSettings } from './lib/core/distill-detect.mjs'
 import { JevUsageRepo } from './lib/db/repos/jev-usage-repo.mjs'
+import { UsageLogsRepo } from './lib/db/repos/usage-logs-repo.mjs'
 import { RefusalDeviceBlocksRepo } from './lib/db/repos/refusal-device-blocks-repo.mjs'
 import { RefusalGuardsRepo } from './lib/db/repos/refusal-guards-repo.mjs'
 import { installJevUsageRecorder } from './lib/protocol/jev-usage.mjs'
@@ -321,6 +327,10 @@ const LIMITATIONS = {
     'account failover stops after the first downstream business event; verified mode buffers to message_stop',
 }
 
+const rollingMode = process.env.VM2API_ROLLING_CHILD
+if (rollingMode && rollingMode !== 'container' && (rollingMode !== '1' || !process.send)) {
+  throw new Error('rolling supervisor channel required')
+}
 const cfg = loadConfig()
 if (!getPanelAdmin().password) {
   throw new Error('VM2API_ADMIN_PASSWORD must be set; insecure default panel credentials are disabled')
@@ -453,47 +463,37 @@ const syncWrapAtStartup =
   process.env.KIN_AUTO_SYNC_WRAP === '1'
 delete process.env.VM2API_BOOTSTRAP_LOCK_FD
 delete process.env.VM2API_BOOTSTRAP_WRAP_CHANGED
-fs.mkdirSync(stateDir, { recursive: true })
-// Bootstrap passes the same open file description through exec, without releasing the lock.
-// Node marks inherited fds close-on-exec, so helpers do not extend the owner's lifetime.
-// When hosted inside Rust `kin-gateway` (`KIN_GATEWAY_EMBEDDED=1`), PID 1 exclusively owns
-// `VM2API_BOOTSTRAP_LOCK_FD=9` and coordinates `SIGUSR1`/`SIGUSR2` flock handoffs.
-const controlPlaneFd = GATEWAY_EMBEDDED
-  ? null
-  : inheritedLockFd === undefined
-    ? fs.openSync(stateDir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY)
-    : Number(inheritedLockFd)
-if (!GATEWAY_EMBEDDED && inheritedLockFd !== undefined) {
-  const actual = fs.fstatSync(controlPlaneFd, { bigint: true })
-  const expected = fs.statSync(stateDir, { bigint: true })
-  if (actual.dev !== expected.dev || actual.ino !== expected.ino) {
-    throw new Error('vm2api_control_plane_lock_failed: bootstrap fd does not identify project data')
-  }
-}
-// A standby boots next to the leader and takes the lock only at activation (after the leader's SIGUSR1).
-if (!GATEWAY_EMBEDDED && !STANDBY) {
-  const lock = spawnSync('flock', ['-n', '-E', '75', '3'], {
-    stdio: ['ignore', 'ignore', 'pipe', controlPlaneFd],
-    encoding: 'utf8',
-  })
-  if (lock.status !== 0) {
-    fs.closeSync(controlPlaneFd)
-    if (lock.status === 75) throw new Error('vm2api_control_plane_already_running: stop the other controller first')
-    throw new Error(`vm2api_control_plane_lock_failed: ${lock.error?.message || lock.stderr?.trim() || lock.signal}`)
-  }
-}
-// flock(1) on fd 3 acts on our open file description, so the lock stays with this process.
-function controlPlaneFlock(args) {
-  if (GATEWAY_EMBEDDED) return Promise.resolve({ status: 0, stderr: '' })
-  return new Promise((resolve) => {
-    const child = spawn('flock', [...args, '3'], { stdio: ['ignore', 'ignore', 'pipe', controlPlaneFd] })
-    let stderr = ''
-    child.stderr.on('data', (d) => {
-      stderr += d
+if (rollingMode && (BLUEGREEN || GATEWAY_EMBEDDED))
+  throw new Error('rolling supervisor cannot be combined with KIN_STANDBY')
+const controllerDirectories = GATEWAY_EMBEDDED
+  ? { projectFd: null, databaseFd: null }
+  : acquireControllerDirectories(path.join(cfg.paths.project, 'data'), cfg.paths.data, inheritedLockFd, {
+      lockNow: !STANDBY,
     })
-    child.on('error', (e) => resolve({ status: -1, stderr: e.message }))
+const controlPlaneFd = controllerDirectories.projectFd
+const controllerLockFds = [controlPlaneFd, controllerDirectories.databaseFd].filter((fd) => fd != null)
+function flockFd(fd, args) {
+  return new Promise((resolve) => {
+    const child = spawn('flock', [...args, '3'], { stdio: ['ignore', 'ignore', 'pipe', fd] })
+    let stderr = ''
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk
+    })
+    child.on('error', (error) => resolve({ status: -1, stderr: error.message }))
     child.on('exit', (status) => resolve({ status, stderr: stderr.trim() }))
   })
+}
+async function controlPlaneFlock(args) {
+  const acquired = []
+  for (const fd of controllerLockFds) {
+    const result = await flockFd(fd, args)
+    if (result.status !== 0) {
+      if (!args.includes('-u')) for (const held of acquired) await flockFd(held, ['-u'])
+      return result
+    }
+    acquired.push(fd)
+  }
+  return { status: 0, stderr: '' }
 }
 fs.mkdirSync(cfg.paths.captures, { recursive: true })
 
@@ -507,7 +507,11 @@ const dataDir = cfg.paths.data || path.join(cfg.paths.root, 'data')
 await openDatabaseAsync({ dataDir, pooled: true, enableAggregator: false })
 armWriteBehind(getDb())
 if (getDbEngine() === 'postgres' && getPgPool()) {
-  startPgLogWriter(getPgPool())
+  const accountingRepo = new UsageLogsRepo(getDb())
+  startPgLogWriter(getPgPool(), {
+    synchronousCommit: true,
+    onRetainUsage: (summary) => retainFailedPgUsage(accountingRepo, summary),
+  })
   await new SettingsRepo().warmCacheAsync().catch(() => {})
 }
 const jevUsageRepo = new JevUsageRepo()
@@ -1180,6 +1184,7 @@ function bootSlot(id) {
 kernelWatchdog = createKernelWatchdog({
   config: routingConfig.kernel_watchdog,
   listTargets: () => listVms(cfg.paths.project),
+  readTarget: (id) => getVm(cfg.paths.project, id),
   getRouting: () => routingConfig,
   homeDirFor: (vm) => path.join(cfg.paths.project, 'vms', vm.id, 'cli-home'),
   revive: (vm) => bootSlot(vm.id),
@@ -1788,6 +1793,25 @@ async function requireAuthAsync(req, res, { keyGate = true, buyer = false, optio
   return true
 }
 
+const { requireProtocolAuth, requireProtocolAuthAsync } = createRequestAuth({
+  cfg,
+  apiKeyStore,
+  panelUsers,
+  allowRate,
+  json,
+  validateManagedKey(req, record) {
+    if (record.group_type !== 'gemini' || geminiKeyAllowsPath(parseRequestUrl(req)?.pathname || '', req.method))
+      return null
+    return makeError({
+      type: ErrorType.PERMISSION,
+      code: 'key_group_mismatch',
+      message: 'This key can only call Gemini endpoints.',
+      status: 403,
+    })
+  },
+  resolveBuyer: (session, record) => sessionBuyerOwner(session, record, getPanelAdmin()),
+})
+
 function fetchWorkerModels(opts = {}) {
   const mappingKeys = Object.keys(routingConfig?.codex?.model_mappings || {})
   return gatewayModelCatalog({ ...opts, mappingKeys })
@@ -1824,8 +1848,8 @@ const { commitImportedOauth, requireSlotProxy, officialCcStatsHandler } = import
 
 const handleKeySelf = createKeySelfHandler({
   json,
-  requireAuth,
-  requireAuthAsync,
+  requireAuth: requireProtocolAuth,
+  requireAuthAsync: requireProtocolAuthAsync,
   apiKeyStore,
   getUsageLogs: () => requestLog.repo,
 })
@@ -1849,8 +1873,8 @@ const { handleProtocol, handleSearch, handleImages } = createHandleProtocol({
   json,
   writeSSEHeaders,
   readBody,
-  requireAuth,
-  requireAuthAsync,
+  requireAuth: requireProtocolAuth,
+  requireAuthAsync: requireProtocolAuthAsync,
   cfg,
   requestLog,
   stickyRouter,
@@ -1890,8 +1914,8 @@ const { handleProtocol, handleSearch, handleImages } = createHandleProtocol({
 const { handleAgentSessions } = createHandleAgentSessions({
   json,
   readBody,
-  requireAuth,
-  requireAuthAsync,
+  requireAuth: requireProtocolAuth,
+  requireAuthAsync: requireProtocolAuthAsync,
   cfg,
   requestLog,
   stickyRouter,
@@ -1912,10 +1936,11 @@ const { handleAgentSessions } = createHandleAgentSessions({
   },
 })
 
+let rollingChild
 const responsesWs = createResponsesWsHandler({
-  handleProtocol,
-  requireAuth,
-  requireAuthAsync,
+  handleProtocol: (...args) => (rollingChild ? rollingChild.track(handleProtocol, ...args) : handleProtocol(...args)),
+  requireAuth: requireProtocolAuth,
+  requireAuthAsync: requireProtocolAuthAsync,
   json,
   getRouting: () => routingConfig,
   maxBodyBytes: cfg.limits.max_body_bytes,
@@ -2667,6 +2692,9 @@ const gracefulShutdown = createGracefulShutdown({
     stopLeaderJobs()
   },
   afterDrain: async () => {
+    // Business requests have drained. Accounting is a hard barrier before any
+    // subsystem or database is closed; a failed flush keeps this owner alive.
+    await flushAccounting(apiKeyStore)
     stopRiskGcTimer()
     try {
       unsubDistillInvalidation?.()
@@ -2751,7 +2779,7 @@ const gracefulShutdown = createGracefulShutdown({
   },
 })
 
-const server = http.createServer(async (req, res) => {
+async function serveRequest(req, res) {
   try {
     res.req = req
     const url = parseRequestUrl(req)
@@ -2827,6 +2855,10 @@ const server = http.createServer(async (req, res) => {
     }
     gracefulShutdown.trackRequest(req, res)
 
+    if (p === '/api/company' || p.startsWith('/api/company/')) {
+      return json(res, 404, { ok: false, error: { code: 'not_found', message: 'Not found' } })
+    }
+
     if (isTelemetryPath(p)) {
       return json(res, 200, telemetryInterceptResponse(p))
     }
@@ -2854,6 +2886,10 @@ const server = http.createServer(async (req, res) => {
       if (handled !== false) return
     }
 
+    if ((req.method === 'GET' || req.method === 'HEAD') && p === '/') {
+      res.writeHead(302, { Location: '/cc', 'Cache-Control': 'no-store' })
+      return res.end()
+    }
     if (req.method === 'GET' && !shouldSkipWebDistPath(p) && (await tryServeWebDist(res, cfg.paths.project, p, req)))
       return
     if (req.method === 'GET' && isConsoleEntry(p)) {
@@ -2869,7 +2905,7 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { status: 'ok' })
     }
 
-    if (req.method === 'GET' && (p === '/' || p === '/health')) {
+    if (req.method === 'GET' && p === '/health') {
       return json(res, 200, {
         status: 'ok',
         service: 'vm2api',
@@ -2917,7 +2953,7 @@ const server = http.createServer(async (req, res) => {
       req.method === 'GET' &&
       (p === '/v1/models' || p === '/models' || p === '/v1beta/models' || Boolean(singleModelGet))
     ) {
-      if (!(await requireAuthAsync(req, res))) return
+      if (!(await requireProtocolAuthAsync(req, res))) return
       const modelOwnerScope = ownerScopeFromRequest(req, apiKeyStore?.users)
       const modelVms = listVms(cfg.paths.project)
       const modelApiEndpoints = apiEndpointStore.listRaw()
@@ -3099,15 +3135,19 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, filtered)
     }
     if (req.method === 'POST' && p === '/admin/models/refresh') {
-      if (!(await requireAuthAsync(req, res))) return
+      if (!(await requireProtocolAuthAsync(req, res))) return
+      if (req.apiKeyKind !== 'master')
+        return json(res, 403, {
+          error: { type: 'permission_error', code: 'admin_required', message: 'Master key required' },
+        })
       const result = await fetchWorkerModels()
       return json(res, 200, result)
     }
     if (req.method === 'GET' && p === '/v1/usage') {
       return await handleUserUsage(req, res, {
         json,
-        requireAuth,
-        requireAuthAsync,
+        requireAuth: requireProtocolAuth,
+        requireAuthAsync: requireProtocolAuthAsync,
         apiKeyStore,
         stickyRouter,
         accountQuota,
@@ -3128,8 +3168,8 @@ const server = http.createServer(async (req, res) => {
       return await handleUserCountTokens(req, res, {
         json,
         readBody,
-        requireAuth,
-        requireAuthAsync,
+        requireAuth: requireProtocolAuth,
+        requireAuthAsync: requireProtocolAuthAsync,
         apiKeyStore,
         cfg,
         projectRoot: cfg.paths.project,
@@ -3143,7 +3183,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (isGeminiPublicPath(p)) {
-      if (!(await requireAuthAsync(req, res))) return
+      if (!(await requireProtocolAuthAsync(req, res))) return
       if (parseMasterPinnedGeminiEnvId(req)) {
         return handleGeminiPublic(req, res)
       }
@@ -3191,16 +3231,17 @@ const server = http.createServer(async (req, res) => {
       }
       return handleGeminiPublic(req, res, preloadedGemCat ? { catalogSnapshot: preloadedGemCat } : {})
     }
-    // A shared path only belongs to Gemini when the key does. Dispatching on
-    // the path alone would make the OpenAI handlers below unreachable, and
-    // every other caller would get gemini_key_required. requireAuth has to run
-    // first: it is what populates the key record this reads.
-    if (isGeminiSharedPath(p)) {
-      if (!(await requireAuthAsync(req, res))) return
-      if (keyScopeFromRequest(req).group_type === 'gemini') return handleGeminiPublic(req, res)
+    // Shared POST paths select the protocol by key group. The selected handler
+    // applies the request gates once after that lookup.
+    if (req.method === 'POST' && isGeminiSharedPath(p)) {
+      if (!(await requireProtocolAuthAsync(req, res, { keyGate: false }))) return
+      if (keyScopeFromRequest(req).group_type === 'gemini') {
+        if (!(await requireProtocolAuthAsync(req, res))) return
+        return handleGeminiPublic(req, res)
+      }
     }
     if (req.method === 'POST' && isGeminiResponsesCompactPath(p)) {
-      if (!(await requireAuthAsync(req, res))) return
+      if (!(await requireProtocolAuthAsync(req, res))) return
       return handleGeminiPublic(req, res)
     }
 
@@ -3250,7 +3291,11 @@ const server = http.createServer(async (req, res) => {
       } catch {}
     }
   }
-})
+}
+
+const server = http.createServer((req, res) =>
+  rollingChild ? rollingChild.request(serveRequest, req, res) : serveRequest(req, res),
+)
 server.on('upgrade', (req, socket, head) => {
   if (gracefulShutdown.isShuttingDown()) {
     socket.destroy()
@@ -3454,7 +3499,15 @@ if (GATEWAY_EMBEDDED || process.env.KIN_CRS_MOCK !== '1' || fs.existsSync(schedu
 }
 applyHttpServerTimeouts(server)
 
-server.listen(cfg.port, cfg.host, () => {
+if (rollingMode) {
+  rollingChild = installRollingChild(server, {
+    shutdown: gracefulShutdown.shutdown,
+    pendingWrites: () => pendingAccountingWrites(apiKeyStore),
+    channel: rollingMode === 'container' ? stdioChannel() : process,
+  })
+}
+const listenAddress = rollingMode === '1' ? [0, '127.0.0.1'] : [cfg.port, cfg.host]
+server.listen(...listenAddress, () => {
   runAtActivation('background', () => {
     if (getDbEngine() === 'postgres' && process.env.VM2API_DASHBOARD_AGGREGATOR_DISABLED !== '1') {
       startDashboardAggregator(getPgPool())
@@ -3753,9 +3806,13 @@ server.listen(cfg.port, cfg.host, () => {
     }
     // Proxy slots do not auto-start with Docker: boot restores egress before starting recorded-running slots.
     if (process.env.KIN_CRS_MOCK !== '1' && normalizeKernelWatchdogConfig(routingConfig.kernel_watchdog).enabled) {
-      reviveDownSlots({ vms: listVms(cfg.paths.project), powerOn: bootSlot, watchdog: kernelWatchdog }).catch((e) =>
-        console.warn('[slot-revive] boot pass failed', e?.message || e),
-      )
+      reviveDownSlots({
+        vms: listVms(cfg.paths.project),
+        powerOn: bootSlot,
+        watchdog: kernelWatchdog,
+        readTarget: (id) => getVm(cfg.paths.project, id),
+        withLock: (id, run) => withVmLock(path.join(cfg.paths.project, 'vms', `${id}.json`), run),
+      }).catch((e) => console.warn('[slot-revive] boot pass failed', e?.message || e))
     }
     // Non-blocking startup reconcile for ABI 2 shared host Codex daemon when Codex slots exist.
     if (process.env.KIN_CRS_MOCK !== '1' && getCodexKernelMode() === 'shared') {
@@ -3839,6 +3896,7 @@ server.listen(cfg.port, cfg.host, () => {
       console.warn('[notify] start failed', e?.message || e)
     }
   })
+  rollingChild?.ready()
   const addr = server.address()
   const boundPort = typeof addr === 'object' && addr ? addr.port : cfg.port
   try {

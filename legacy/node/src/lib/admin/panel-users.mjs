@@ -6,7 +6,7 @@
  */
 
 import crypto from 'node:crypto'
-import { resolveStoreDb } from '../db/database.mjs'
+import { resolveStoreDb, withTransaction } from '../db/database.mjs'
 import { UsersRepo } from '../db/repos/users-repo.mjs'
 import { getCacheRuntime } from '../cache/index.mjs'
 import { notifyPrimaryTablesMutated } from '../db/pg/repo-helper.mjs'
@@ -86,7 +86,7 @@ export function verifyPassword(password, stored) {
   }
 }
 
-function assertUsername(username) {
+export function assertUsername(username) {
   const name = normalizeUsername(username)
   if (!USERNAME_RE.test(name)) {
     const err = new Error('用户名为 2–32 位，需字母开头，仅字母数字 . _ -')
@@ -96,7 +96,7 @@ function assertUsername(username) {
   return name
 }
 
-function assertPassword(password) {
+export function assertPassword(password) {
   const pass = String(password ?? '')
   if (pass.length < 8) {
     const err = new Error('密码至少 8 位')
@@ -395,9 +395,11 @@ export class PanelUserStore {
     }
     // Validate deletion first; a failed slot write must leave the user available for retry.
     if (this.projectRoot) reclaimAssignedVms(this.projectRoot, new Set([rec.id]))
-    const removed = this.repo.remove(id)
-    if (removed) disableTwoFactor(rec.username, { db: this.db })
-    return removed
+    return withTransaction(this.db, () => {
+      const removed = this.repo.remove(id)
+      if (removed) disableTwoFactor(rec.username, { db: this.db })
+      return removed
+    })
   }
 
   async removeAsync(id, { actorId = null } = {}) {

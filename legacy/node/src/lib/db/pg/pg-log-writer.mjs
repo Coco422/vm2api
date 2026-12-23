@@ -1,3 +1,4 @@
+import { NON_BILLING_USAGE_SQL } from '../../../company/billing-retention.mjs'
 /**
  * True async non-blocking PostgreSQL micro-batch log writer and retention cleaner.
  *
@@ -736,6 +737,7 @@ export class PgLogWriter {
     this.maxParamsPerQuery = clampPositiveInt(opts.maxParamsPerQuery, DEFAULT_MAX_PARAMS_PER_QUERY, 256, 65_535)
     this.maxRowsPerQuery = clampPositiveInt(opts.maxRowsPerQuery, Math.max(this.batchSize, 10_000), 1, 50_000)
     this.onFlushed = typeof opts.onFlushed === 'function' ? opts.onFlushed : null
+    this.onRetainUsage = typeof opts.onRetainUsage === 'function' ? opts.onRetainUsage : null
     this.onError =
       typeof opts.onError === 'function'
         ? opts.onError
@@ -1232,7 +1234,7 @@ export class PgLogWriter {
             await client.query(`ROLLBACK TO SAVEPOINT ${rowSp}`)
             await client.query(`RELEASE SAVEPOINT ${rowSp}`)
             this._stats.errors += 1
-            this._stats.dropped += entry.count
+            if (table !== 'usage_logs' || !this._retainUsageEntry(entry)) this._stats.dropped += entry.count
             this._reportError(rowErr, { table, phase: 'fallback_row', requestId: entry.requestId })
           }
         }
@@ -1451,11 +1453,17 @@ export class PgLogWriter {
         totalFlushed += entry.count
       } catch (rowErr) {
         this._stats.errors += 1
-        this._stats.dropped += entry.count
+        if (table !== 'usage_logs' || !this._retainUsageEntry(entry)) this._stats.dropped += entry.count
         this._reportError(rowErr, { table, phase: 'fallback_row', requestId: entry.requestId })
       }
     }
     return totalFlushed
+  }
+
+  _retainUsageEntry(entry) {
+    if (!this.onRetainUsage) return false
+    const summary = Object.fromEntries(USAGE_LOG_COLUMNS.map((column, i) => [column, entry.row[i]]))
+    return this.onRetainUsage(summary) === true
   }
 
   async _executeChunkedBatch(table, columns, columnTypes, entries, conflictClause) {
@@ -1585,7 +1593,7 @@ const CTID_ARCHIVE_AND_DELETE_USAGE_SQL = `
 WITH doomed AS (
   SELECT ctid
   FROM usage_logs
-  WHERE created_at < $1
+  WHERE created_at < $1 AND ${NON_BILLING_USAGE_SQL}
   LIMIT $2
 ),
 deleted AS (

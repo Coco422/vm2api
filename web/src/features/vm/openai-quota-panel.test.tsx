@@ -33,14 +33,14 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
   },
 }))
 vi.mock('sonner', () => ({
-  toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn() },
+  toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn(), info: vi.fn() },
 }))
 vi.mock('@/lib/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/api')>()),
   api: vi.fn().mockResolvedValue({}),
 }))
 vi.mock('@/features/vm/vm-perms', () => ({
-  useVmPerms: () => ({ credential: true }),
+  useVmPerms: () => ({ resetCredits: true }),
 }))
 vi.mock('@/components/confirm-dialog', () => ({
   ConfirmDialog: (props: { open: boolean; title: ReactNode }) =>
@@ -199,6 +199,34 @@ describe('OpenaiQuotaPanel and OpenaiQuotaActions', () => {
     )
     expect(actionsHtml).toContain('62,408.90 积分')
     expect(actionsHtml).toContain('余额待刷新（25 分钟前）')
+  })
+
+  it('uses a stable reset id and warns on uncertain outcomes in both views', async () => {
+    const vm = makeVm()
+    for (const view of [
+      <OpenaiQuotaPanel vm={vm} now={NOW} />,
+      <OpenaiQuotaActions vm={vm} now={NOW} />,
+    ]) {
+      mocks.mutations = []
+      vi.mocked(api).mockClear()
+      vi.mocked(toast.warning).mockClear()
+      renderToStaticMarkup(view)
+      const reset = mocks.mutations[1]
+      await reset.mutationFn()
+      await reset.mutationFn()
+      const first = vi.mocked(api).mock.calls[0]
+      const second = vi.mocked(api).mock.calls[1]
+      expect(first[0]).toBe('/api/panel/vms/codex-slot-01/openai-quota/reset')
+      const firstHeaders = new Headers(first[1]?.headers)
+      expect(firstHeaders.get('Idempotency-Key')).toMatch(/^[a-f0-9]{32}$/)
+      expect(new Headers(second[1]?.headers).get('Idempotency-Key')).toBe(
+        firstHeaders.get('Idempotency-Key')
+      )
+      await reset.onSuccess?.({ outcome: 'unknown' })
+      expect(toast.warning).toHaveBeenCalledWith(
+        '重置结果待管理员核实，请勿重复消费'
+      )
+    }
   })
 
   it('renders unlimited credits and toasts refreshed quota, credits, and reset vouchers together', async () => {

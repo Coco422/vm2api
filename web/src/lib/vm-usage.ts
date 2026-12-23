@@ -110,8 +110,9 @@ export function usageAccountForVm(
     return matched.length ? mergeUsageAccountRows(matched) : null
   }
   if (vm.account_uuid) {
-    const byUuid = accounts.find((a) => a.account_id === vm.account_uuid)
-    if (byUuid) return byUuid
+    // A newly bound account may not have made its first call yet. An old
+    // account on the same VM must never fill that empty billing row.
+    return accounts.find((a) => a.account_id === vm.account_uuid) || null
   }
   return (
     accounts.find(

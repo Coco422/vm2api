@@ -86,6 +86,7 @@ export function LeaderboardCard({
   title,
   scope,
   tz,
+  global = false,
   queryLimit = MAX_ITEMS,
   accentColor = 'primary',
   onViewAll,
@@ -94,6 +95,7 @@ export function LeaderboardCard({
   title: string
   scope: LeaderboardScope
   tz: string
+  global?: boolean
   /** 首张卡片传入与下方完整榜相同的 limit 以复用缓存并避免首屏重复请求。 */
   queryLimit?: number
   accentColor?: Accent
@@ -101,7 +103,7 @@ export function LeaderboardCard({
   className?: string
 }) {
   const board = useQuery({
-    ...leaderboardQueryOptions('today', scope, queryLimit, tz),
+    ...leaderboardQueryOptions('today', scope, queryLimit, tz, global),
     select: (data) =>
       data.entries.length > MAX_ITEMS
         ? { ...data, entries: data.entries.slice(0, MAX_ITEMS) }

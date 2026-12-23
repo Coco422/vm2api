@@ -13,6 +13,7 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { isIPv4 } from 'node:net'
 import { ensureGuestMachineIdFile } from '../identity/workstation-fingerprint.mjs'
 import {
   boundProxyUrl,
@@ -101,6 +102,7 @@ import {
   createContainerRaw,
   createNetwork,
   dockerJson,
+  execCapture,
   execDetached,
   imagePresent,
   inspectContainerOrNull,
@@ -126,6 +128,7 @@ import {
   vmNodeId,
 } from './placement.mjs'
 import { openSftp, readRemoteFileNoFollow, runRemote, shellQuote, writeRemoteFile } from './remote-fs.mjs'
+import { legacyWrapProfile, migrateWrapForward } from './forward-wrap-migration.mjs'
 import { stripSlotCredentialEmailBytes } from '../oauth/oauth-credentials.mjs'
 
 import {
@@ -2332,5 +2335,159 @@ export async function destroyRemoteSlot(vm) {
     return { ok: true, action: info ? 'removed' : 'absent', teardownConfirmed: true, runtime: vm.runtime || null }
   } catch (err) {
     return failure(err)
+  }
+}
+
+function dynamicWrapAddress(vm, slot, net, endpoint) {
+  if (endpoint?.IPAMConfig !== null || !slot?.State?.Running || slot.State.Paused !== false) return null
+  const names = slotEgressNames(vm.id)
+  const opts = net?.Options || {}
+  const member = net?.Containers?.[slot.Id]
+  const ip = endpoint.IPAddress
+  if (
+    !/^[a-f0-9]{64}$/.test(slot.Id) ||
+    !slot.State.StartedAt ||
+    slot.HostConfig.NetworkMode !== names.network ||
+    net?.Name !== names.network ||
+    net.Labels?.['kin.egress.vm'] !== vm.id ||
+    opts['com.docker.network.bridge.name'] !== names.bridge ||
+    opts['com.docker.network.bridge.enable_ip_masquerade'] !== 'false' ||
+    opts['com.docker.network.bridge.enable_icc'] !== 'false' ||
+    !net.Id ||
+    endpoint.NetworkID !== net.Id ||
+    !member ||
+    Object.keys(net.Containers).length !== 1 ||
+    !member.EndpointID ||
+    endpoint.EndpointID !== member.EndpointID ||
+    !isIPv4(ip) ||
+    member.IPv4Address?.split('/')[0] !== ip
+  )
+    return null
+  return ip
+}
+
+export async function restartDedicatedWrapSlot(
+  vm,
+  before,
+  { sessionFor = nodeSession, inspect = inspectContainerOrNull, action = containerAction } = {},
+) {
+  if (!before.dynamicBridge || !/^[a-f0-9]{64}$/.test(before.id)) throw new Error('slot_update_topology_changed')
+  const { docker } = await sessionFor(vmNodeId(vm))
+  const read = async () => {
+    const slot = await inspect(docker, before.id)
+    if (
+      slot?.Id !== before.id ||
+      slot.Config?.Labels?.['kin.vm.id'] !== vm.id ||
+      slot.State?.Status !== 'running' ||
+      slot.State.Paused !== false ||
+      !slot.State.StartedAt
+    )
+      throw new Error('slot_update_topology_changed')
+    return slot.State.StartedAt
+  }
+  const started = await read()
+  await action(docker, before.id, 'restart')
+  if (started === (await read())) throw new Error('kernel_restart_failed')
+}
+
+export async function migrateLegacyWrapSlot(vm, before, onReceipt) {
+  const session = await nodeSession(vmNodeId(vm))
+  return migrateWrapForward(session.docker, vm, before.legacyWrap, { onReceipt })
+}
+
+/** Accept fixed IPv4 bindings and active single-member VM-owned dynamic bridges with an independent egress helper. */
+export async function inspectWrapUpdateTopology(
+  vm,
+  routing,
+  {
+    sessionFor = nodeSession,
+    inspect = inspectContainerOrNull,
+    inspectNetwork = inspectNetworkOrNull,
+    readConfig = readRemoteFileNoFollow,
+    capture = execCapture,
+  } = {},
+) {
+  const unsupported = () => {
+    throw new Error('slot_update_topology_unsupported')
+  }
+  if (!clusterDockerClaude(vm) || resolveKernelDataplane(vm, routing) !== 'wrap') unsupported()
+  const session = await sessionFor(vmNodeId(vm))
+  const slot = await inspect(session.docker, vm.runtime?.container || containerName(vm.id))
+  const helper = await inspect(session.docker, slotEgressNames(vm.id).egress)
+  const network = slot?.HostConfig?.NetworkMode
+  const net = network && (await inspectNetwork(session.docker, network))
+  const endpoint = slot?.NetworkSettings?.Networks?.[network]
+  const dynamicIp = dynamicWrapAddress(vm, slot, net, endpoint)
+  const legacyWrap = dynamicIp && legacyWrapProfile(slot)
+  if (legacyWrap) {
+    const result = await capture(session.docker, slot.Id, [
+      'sh',
+      '-c',
+      'test ! -L /opt/kin/kin-kernel && test ! -L /opt/kin/kin-kernel.bin && sha256sum /opt/kin/kin-kernel /opt/kin/kin-kernel.bin',
+    ])
+    const lines = result.stdout.trim().split('\n')
+    if (
+      result.exitCode !== 0 ||
+      lines.length !== 2 ||
+      lines[0] !== 'b9accdf6411d78e161f539f0811bae1dae225800d9c01d4f075690ad8c2fb367  /opt/kin/kin-kernel' ||
+      ![
+        '25cd83e35466d914d109c627d10a6e6e88bb4e8df1e3f9288dc0dcc18ae108ca  /opt/kin/kin-kernel.bin',
+        'f57d4e71081bbca0b5bc2ba15886a7149c3e34c256a890ec51e084a9fcd14288  /opt/kin/kin-kernel.bin',
+      ].includes(lines[1])
+    )
+      unsupported()
+  }
+  const ip = endpoint?.IPAMConfig?.IPv4Address || dynamicIp
+  const dir = remoteSlotDir(session.host, vm.id) + '/slot-bin'
+  const tenantPaused = vm.status === 'paused' && vm.schedule_off === true && vm.schedule_off_reason === 'tenant_paused'
+  const expectsRunning = vm.status === 'running' || tenantPaused
+  if (
+    !slot?.Id ||
+    slot.Config?.Labels?.['kin.vm.id'] !== vm.id ||
+    (!clusterDockerCommandReady(vm, slot, routing) && !legacyWrap) ||
+    !slot.Mounts?.some((m) => m.Type === 'bind' && m.Destination === LIVE_BIN && m.Source === dir && m.RW === false) ||
+    net?.Driver !== 'bridge' ||
+    !ip ||
+    Object.keys(slot.NetworkSettings.Networks).length !== 1 ||
+    (slot.State.Running && endpoint.IPAddress !== ip) ||
+    !helper?.Id ||
+    helper.Config?.Labels?.['kin.egress.vm'] !== vm.id ||
+    helper.HostConfig?.NetworkMode !== 'host' ||
+    (slot.State.Running && !helper.State?.Running) ||
+    !['running', 'exited', 'created'].includes(slot.State.Status) ||
+    slot.State.Paused !== false ||
+    (!expectsRunning && vm.status !== 'stopped') ||
+    expectsRunning !== slot.State.Running ||
+    expectsRunning !== (slot.State.Status === 'running')
+  )
+    unsupported()
+  const configDir = remoteSlotDir(session.host, vm.id) + '/run'
+  if (!slot.Mounts.some((m) => m.Type === 'bind' && m.Destination === '/run/kin' && m.Source === configDir))
+    unsupported()
+  const raw = await readConfig(session.client, configDir + '/kernel.json')
+  const config = raw && JSON.parse(raw)
+  if (
+    config?.vm_id !== vm.id ||
+    config.claude_bin !== LIVE_BIN + '/cli-node' ||
+    config.dataplane !== 'wrap' ||
+    !Number.isInteger(config.slots_per_worker) ||
+    config.slots_per_worker < 1
+  )
+    unsupported()
+  return {
+    id: slot.Id,
+    ...(legacyWrap ? { legacyWrap } : {}),
+    ...(dynamicIp ? { dynamicBridge: true } : {}),
+    slots: config.slots_per_worker,
+    configSha: crypto.createHash('sha256').update(raw).digest('hex'),
+    running: slot.State.Running,
+    memory: slot.HostConfig.Memory,
+    swap: slot.HostConfig.MemorySwap,
+    nanoCpus: slot.HostConfig.NanoCpus,
+    network: net.Id,
+    ip,
+    helper: helper.Id,
+    helperStarted: helper.State.StartedAt,
+    helperRunning: helper.State.Running,
   }
 }

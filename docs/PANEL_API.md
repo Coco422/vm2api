@@ -1,5 +1,9 @@
 # 面板 API
 
+浏览器访问根路径 `/` 会以不缓存的 302 跳到 `/cc`，`/cc` 和旧 `/console` 入口及 `#` 路由继续兼容；状态检查使用 `/health` 或 `/healthz`。
+
+VM 内浏览器出口检测：管理员 `GET/POST /vms/:id/egress-audit`，截图 `GET /vms/:id/egress-audit/:job/screenshots/:site`。四项基准、运行环境和存储约束见 [VM 出口环境检测](VM_EGRESS_AUDIT.md)。
+
 基址 `/api/panel`。需要**面板登录会话**或 Master `VM2API_API_KEY`。协议密钥不能调面板。信封 `{ ok, data }` / `{ ok: false, error }`。调用方应从 `data` 取业务体。
 
 登录：`POST /api/panel/login` `{ username, password }` → token + Cookie `kin_panel_token`（7 天，HttpOnly）。账号开了两步验证时返回 401 `{ totp_required: true, challenge }`，需再调 `POST /api/panel/login/totp`（见「两步验证」）。`POST /api/panel/logout` 撤销。`GET /api/panel/me` → `{ user, role, views, capabilities, version }`。`GET/PUT /onboarding` 为首配进度（见「引导」）。
@@ -8,17 +12,23 @@
 
 `/admin/*` 仅 master / admin 角色。恢复备份期间协议口 503。
 
+定制员工入口使用独立 `/api/company/*` namespace，必须使用所属 `user` 的员工 Key，不接受本节面板会话或 Master Key。接口、字段范围和上游重置券语义见 [COMPANY_SUBSCRIPTIONS.md](COMPANY_SUBSCRIPTIONS.md)。
+
 ## RBAC
 
 | 角色 | 页面 | 能力 |
 |------|------|------|
-| `user` | 虚拟机 / 代理池 / 密钥 / 计费 / 日志 | 只管自己的 VM、代理、key；自建配额 `vm_create_quota` 0–100；不能调度平台池 |
+| `user` | 虚拟机 / 密钥 / 日志 / 统计 | 读取自己的 VM 用量和记录，查看和复制自己的调用 Key，查询和使用本人 VM 的上游重置券，编辑本人 Claude VM 的 5h/7d 调用闸线 |
 | `super` | 总览 / 集群 / 用量 / 日志 + 虚拟机 | 读 VM + 拨调度 / 清冷却；集群只读节点列表 |
 | `admin` | 全部 | `*`。可管理用户 VM，但 admin/master **未 pin** 的 `/v1` 只打未分配平台池 |
 
 环境变量 `VM2API_ADMIN_USER` / `VM2API_ADMIN_PASSWORD` 只在库里还没有同名用户时灌进第一个 admin；之后以 SQLite `users` 为准，面板「用户」页可增删改、改密码。密码 scrypt。不能删/停用最后一个 admin。
 
 `vms/*.json` 的 `owner_user_id` / `origin`（`platform` \| `admin_assigned` \| `user_created`）是属主 SSOT。`PATCH /vms/:id/owner` 仅 admin。自建 VM 不能收回进平台池。
+
+普通租户不能创建、启停、恢复、删除 VM，不能导入/导出凭证、VM 包或代理信息，不能切换接单、改调度等级、并发、RPM、Key 额度或清零计数。管理员创建 VM、分配所属用户和调用 Key，并统一调整限制；已有 `vm_create_quota` 字段保留但不授予创建权限。后端白名单拒绝这些管理操作，前端同步隐藏入口。Key 明文仅为租户调用 API 使用，与上游账号凭证不同。卡券目前指上游账号重置券，不是本站充值余额；使用前需主动确认。
+
+普通租户登录后默认进入 `/vm`（仅显示自己的 VM），首次登录也不自动进入管理员首配引导；已有欢迎页/页头的 `/overview` 入口会将租户转到 `/vm`。管理员和 `super` 的默认入口及引导行为不变，页面布局不变。
 
 ## 两步验证
 
@@ -61,9 +71,9 @@
 | id | admin | user | super | 完成条件 |
 |---|---|---|---|---|
 | `admin_password` | ✓ | | | 环境密码不是默认 `123456`，或 env 管理员已在 `users` 表 |
-| `egress` | ✓ | ✓ | | 可见代理 ≥ 1（`px-local` 计入） |
-| `slot_account` | ✓ | ✓ | | 可见槽 `has_token` ≥ 1 |
-| `schedulable` | ✓ | ✓ | ✓ | 可见槽 `has_token && schedulable` ≥ 1 |
+| `egress` | ✓ | | | 可见代理 ≥ 1（`px-local` 计入） |
+| `slot_account` | ✓ | | | 可见槽 `has_token` ≥ 1 |
+| `schedulable` | ✓ | | ✓ | 可见槽 `has_token && schedulable` ≥ 1 |
 | `api_key` | ✓ | ✓ | | 可见未删且 `status=active` 的协议密钥 ≥ 1 |
 | `first_request` | ✓ | ✓ | ✓ | 可见 usage_logs 中 ≥ 1 条 2xx |
 
@@ -72,12 +82,13 @@
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
+| PATCH | `/me` | 普通用户凭本人面板会话发送同源 JSON `{ current_password, username?, password? }`，修改自己的登录用户名或密码。成功返回 `{ user }`，撤销该账号的面板会话。重名返回 409，当前密码错误返回 403。 |
 | GET | `/users` | 列表（含 `vm_create_quota`、`concurrency`） |
 | POST | `/users` | `{ username, password, role, enabled, vm_create_quota?, concurrency? }` |
 | PATCH | `/users/:id` | 改角色/密码/启用/配额/并发；改密会撤销该用户其它会话 |
 | DELETE | `/users/:id` | 软删除用户、清除两步验证配置并撤销会话；将其 `admin_assigned` VM 收回平台池，保留调度开关与额度冷却；`user_created` VM 保持原归属，不自动转入平台池 |
-| PATCH | `/vms/:id/owner` | admin：`{ user_id }` 分配，`{ user_id: null }` 收回（仅 `admin_assigned`） |
-| GET | `/billing` | 用户计费汇总。`from`/`until`/`group_by=vm|key`。user 隐式只看自己；admin 可 `user_id=` |
+| PATCH | `/vms/:id/owner` | admin：`{ user_id }` 分配，`{ user_id: null }` 收回（仅 `admin_assigned`）。交付 Claude VM 给租户时可传 `delivery_batch`（1–40 字符）登记批次。 |
+| GET | `/billing` | 用户计费汇总。`from`/`until`/`group_by=vm|key`。仅管理员可查看；admin 可 `user_id=` |
 
 启动时会修复旧版本遗留的已删除用户 VM 归属：仅收回 `admin_assigned`（旧记录未写 `origin` 时按已有归属规则推断），不收回租户自建 VM、停用用户或无用户记录的 VM。修改经 `vms/*.json` 写入并同步到 SQLite，不重启槽位。
 
@@ -103,15 +114,19 @@
 | GET | `/vms/:id/crag-license` | 仅 admin/master，沿用 VM 属主校验。返回 `{license,machine_code}`。在线授权显式初始化/复用本槽设备机器码；离线 `CRAGU1` 通用码不需机器码、不绑本槽，`machine_code` 可为空。`license` 含签名期限、绝对 UTC 生效/到期、公开状态及 `kind: 'online' \| 'offline'`，不回注册码/私钥/解密 key。需要已安装签名加密 native V2 包及 Linux 私有 run 映射 |
 | POST | `/vms/:id/crag-license` | `{registration_code}`。管理员同源提交 `CRAGR1`，Authority 区分设备码和宿主订阅码。设备码仅用于本机 Docker；宿主订阅码先兑换统一额度，再按目标槽的载荷绑定，绑定失败不撤销已到账额度。`v1.4.104` 镜像的槽接口只兑换设备码；宿主码须先调用 `/crag-subscription/redeem`。已签发的设备许可和兼容离线码按原规则验签。成功不返回原码，不安装、启动或切换内核。 |
 | POST | `/vms/pool-policy` | 批量槽策略。`{ ids: [...] }` 或 `{ all: true }`，可带 `weight`(1–100) / `schedule_level`(1–10 或 `"auto"`) / `max_concurrency`(1–256) / `max_rpm`(0–1000000) / `max_sessions`(0–256)；`null`（或 `""`）取消钉住：weight 回默认 1、schedule_level 回 auto、上限回 tier / 全局默认，语义与逐槽 PATCH 一致。只写 `vms/*.json`、不重建槽详情，100+ 槽一次调用即可（逐个 `PATCH /vms/:id` 每槽约 4s，并发下发会压住控制面）。返回 `{ updated, missing, failed, items: [{ id, weight, schedule_level, max_concurrency, concurrency_override, max_rpm, max_sessions }] }` |
+| PATCH | `/vms/:id/quota-thresholds` | 本人 Claude VM 的调用闸线。JSON 接受 `limit_5h`、`limit_7d`、`block_on_5h`、`block_on_7d` 中至少一项。阈值为 0.3–1，保存数值时开启对应闸线，`null` 只让阈值跟随默认。开关仅接受 `true`，开启后以设定值为新请求上限。普通租户请求须同源。 |
 | POST | `/vms/:id/probe` | 槽 SOCKS5 探官方 `/usage` + Fable（Pro 跳过 Fable） |
 | POST | `/vms/:id/exit-probe` | 测这个槽真实出口的 IP 与地理（仅 admin）：SOCKS5 槽经代理查；本地代理槽查它所在 VPS 那条本地代理并刷新该行地理。未绑定 502 `proxy_required` |
 | POST | `/vms/schedule/hold` | kernel 升级排空：`{ reason? }` 默认 `kernel_update`。给当前 **可调度** 槽加维护暂停（`schedule_hold={reason:'maintenance', detail:{tag:reason}}`，受限，不改容器状态）；等待这些槽在途请求归零（最长约 120s）。成功 `{ paused, inflight: 0, drained: true }`。超时 409 `slots_busy`，**自动恢复** 本次 hold 的槽。调度关与不可调度的槽不受影响 |
 | POST | `/vms/schedule/resume` | 与 hold 配对：`{ reason? }` 默认 `kernel_update`。恢复 `schedule_disabled_reason` 等于该 reason 的槽为可调度；返回 `{ restored }`。`deploy/install.sh upgrade` 在 kernel 同步后调用 |
-| POST | `/vms/:id/schedulable` | 操作员开关 `{ schedulable }`，不改容器。`false` = 调度关；`true` = 调度开，同时清除不可调度。凭证已失效或吊销时开启返回 409 `credential_unavailable`（先重新导入凭证） |
+| POST | `/vms/:id/schedulable` | `{ schedulable }` 控制是否参与调度，容器继续运行。管理员和 `super` 沿用操作员开关，开启可清除不可调度，凭证已失效时返回 409 `credential_unavailable`。普通租户只能对本人 VM 暂停或解除租户暂停，已有故障和维护状态继续生效。管理员关闭时租户开启返回 409 `schedule_operator_off`，外部 VM 返回 404。 |
 | POST | `/vms/:id/cooldown/clear` | 清账号/模型冷却、粘性钉和 `/usage` 429 旗标；GPT 槽同时清除可恢复的 `codex.extra.codex_limited_until`，再重算调度，重新入池 |
 | POST | `/vms/:id/test-chat` | loopback `POST /v1/messages`，master 可钉槽；官方 CC 入站 + 4 块 system。默认 prompt `hello` |
-| GET/PUT/DELETE | `/vms/:id/test-schedule` | 每 VM 一条真实对话定时计划，回 `{ schedule }`。PUT 保存结构化调度 `{ enabled?, mode?, auto_renew?, frequency, minute?, time?, weekdays?, timezone, model, prompt, max_tokens?, reasoning_effort? }`（`frequency`=`hourly`/`daily`/`weekly`；`mode`=`test`/`preheat`，`auto_renew` 仅 `preheat` 可为 `true`；服务端内部编译五字段 cron，响应不回 `cron` 字符串）。`enabled` 缺省 `false`；Claude 用 `max_tokens`，Codex 用 `reasoning_effort`。GET/PUT 含最近结果、下次运行时间与运行状态；到点 `runVmTestChat` 并计用量；重启恢复计划但不补跑停机错过；删 VM 时清计划。租户可读写自己槽的计划 |
+| POST | `/vms/:id/usage/query` | 读 Claude 官方额度并同步本地快照，不触发推理或兑换。候选开放给本人 VM 的普通租户，使用同源 JSON 请求。非本人或不存在时返回 404。 |
+| GET/PUT/DELETE | `/vms/:id/test-schedule` | 每 VM 一条真实对话定时计划，回 `{ schedule }`。PUT 保存结构化调度 `{ enabled?, mode?, auto_renew?, frequency, minute?, time?, weekdays?, timezone, model, prompt, max_tokens?, reasoning_effort? }`（`frequency`=`hourly`/`daily`/`weekly`；`mode`=`test`/`preheat`，`auto_renew` 仅 `preheat` 可为 `true`；服务端内部编译五字段 cron，响应不回 `cron` 字符串）。`enabled` 缺省 `false`；Claude 用 `max_tokens`，Codex 用 `reasoning_effort`。GET/PUT 含最近结果、下次运行时间与运行状态；到点 `runVmTestChat` 并计用量；重启恢复计划但不补跑停机错过；删 VM 时清计划。仅管理员可读写计划 |
 | GET/PUT | `/test-schedule/default` | 全局默认调度模板（时间结构 + 可选 `mode`/`auto_renew`）。GET 所有已登录角色可读；**PUT 仅 admin/master**（body `{ schedule: { frequency, …, mode?, auto_renew? } }`，非法组合与单槽 PUT 一样 400；`schedule: null` 清除） |
+| POST | `/test-schedule/sync` | 覆盖写调度：`{ scope: "all" \| "ids", vm_ids?, schedule, test? }`。**`scope=ids`**：同步 `schedule` 中的时间结构与显式提供的 `mode`/`auto_renew`（未提供则保留槽内原值），**不同步** prompt、模型、token·effort、`enabled`。**`scope=all`** 且带 `test`：另同步 `enabled`、模型/Prompt/token·effort（同类槽）及显式 `test.mode`/`test.auto_renew`；异类槽（Claude↔Codex）仍保留本槽模型与 Prompt，但同步开关、时间与 `mode`/`auto_renew`。无计划槽创建且 `enabled=false`（模型/Prompt 取该槽已有计划或 test-chat 默认）。仅管理员可执行同步 |
+| POST | `/vms/:id/count-tokens` | Setup Token / Console API Key 经槽 Go worker SOCKS 打官方 `POST /v1/messages/count_tokens`。body `{ model, messages, system?, tools? }`。完整 OAuth 400 `count_tokens_unsupported`。成功 `{ input_tokens, model, credential_mode, vm_id }`。受 `routing.compatibility.count_tokens` 控制，**默认关时返回 404 `not_found`**（与公开入口同一个开关） |
 | POST | `/test-schedule/sync` | 覆盖写调度：`{ scope: "all" \| "ids", vm_ids?, schedule, test? }`。**`scope=ids`**：同步 `schedule` 中的时间结构与显式提供的 `mode`/`auto_renew`（未提供则保留槽内原值），**不同步** prompt、模型、token·effort、`enabled`。**`scope=all`** 且带 `test`：另同步 `enabled`、模型/Prompt/token·effort（同类槽）及显式 `test.mode`/`test.auto_renew`；异类槽（Claude↔Codex）仍保留本槽模型与 Prompt，但同步开关、时间与 `mode`/`auto_renew`。无计划槽创建且 `enabled=false`（模型/Prompt 取该槽已有计划或 test-chat 默认）。租户 `scope=all` 仅自己的槽；逐槽权限同 test-schedule |
 | POST | `/vms/:id/count-tokens` | Setup Token / Console API Key 经回环 `/v1/messages/count_tokens` 执行本地计数（固定 `local` 本地估算，不发起真实上游请求、不选号、不绑定 sticky、不计费；`count_tokens_mode` 历史值兼容并在保存时归一化为 `local`）。body `{ model, messages, system?, tools? }`。完整 OAuth 仍返回 400 `count_tokens_unsupported`。成功 `{ input_tokens, model, credential_mode, vm_id }`。受 `routing.compatibility.count_tokens` 控制，**默认开**（仅显式设为 `false` 时返回 404 `not_found`，与公开入口同一个开关） |
 | POST | `/vms/:id/oauth/refresh` | 只转发 worker `Ensure`，不回 token |

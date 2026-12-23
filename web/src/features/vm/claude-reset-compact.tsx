@@ -43,15 +43,29 @@ export function useResetMutations(vm: Vm) {
 }
 
 /** 列表 / 卡片 / 统计弹窗：只显示总张数，点「限额重置」去详情页选卡。 */
-export function CompactResetActions({ vm }: { vm: Vm }) {
-  return useVmPerms().credential ? <CompactResetButtons vm={vm} /> : null
+export function CompactResetActions({
+  vm,
+  now = Date.now(),
+}: {
+  vm: Vm
+  now?: number
+}) {
+  return useVmPerms().resetCredits ? (
+    <CompactResetButtons vm={vm} now={now} />
+  ) : null
 }
 
-function CompactResetButtons({ vm }: { vm: Vm }) {
+function CompactResetButtons({
+  vm,
+  now = Date.now(),
+}: {
+  vm: Vm
+  now?: number
+}) {
   const navigate = useNavigate()
   const { queryCredits } = useResetMutations(vm)
   const credits = vm.claude_reset_credits
-  const count = claudeResetCount(credits)
+  const count = claudeResetCount(credits, now)
   return (
     <div
       className='flex flex-wrap items-center gap-1'

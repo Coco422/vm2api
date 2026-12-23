@@ -202,12 +202,14 @@ function SeriesName({
 
 export function StatisticsChartCard({
   dimensions,
+  global = false,
   tz,
   className,
   dimensionLabels,
 }: {
   /** 当前角色可用的维度，第一个为默认值。 */
   dimensions: StatsDimension[]
+  global?: boolean
   tz: string
   className?: string
   dimensionLabels?: Partial<Record<StatsDimension, string>>
@@ -224,7 +226,9 @@ export function StatisticsChartCard({
     ? dimension
     : dimensions[0]
 
-  const stats = useQuery(statisticsQueryOptions(range, activeDimension, tz))
+  const stats = useQuery(
+    statisticsQueryOptions(range, activeDimension, tz, global)
+  )
   const prefetchStats = (
     nextRange: StatsRange,
     nextDimension: StatsDimension
@@ -235,7 +239,7 @@ export function StatisticsChartCard({
     )
       return
     void queryClient.prefetchQuery(
-      statisticsQueryOptions(nextRange, nextDimension, tz)
+      statisticsQueryOptions(nextRange, nextDimension, tz, global)
     )
   }
   const data = stats.isPlaceholderData ? undefined : stats.data

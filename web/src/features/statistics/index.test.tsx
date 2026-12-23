@@ -251,13 +251,12 @@ describe('statistics query polling and cache unification', () => {
         q.queryKey[2] === 'leaderboard'
     )
     expect(userBoards.map((q) => [q.queryKey[4], q.queryKey[5]])).toEqual([
-      ['vm', 100],
-      ['key', 3],
+      ['key', 100],
       ['model', 3],
-      ['vm', 100],
+      ['key', 100],
     ])
     expect(
       new Set(userBoards.map((q) => JSON.stringify(q.queryKey))).size
-    ).toBe(3)
+    ).toBe(2)
   })
 })

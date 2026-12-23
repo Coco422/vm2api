@@ -3,7 +3,13 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { buildUsage, buildVmList, indexBillingAccounts, lookupBilling } from '../../src/lib/admin/panel-api.mjs'
+import {
+  buildUsage,
+  buildVmList,
+  findAccount,
+  indexBillingAccounts,
+  lookupBilling,
+} from '../../src/lib/admin/panel-api.mjs'
 import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
 import { resolveRetentionUsageCutoff, runRetentionCleanupAsync } from '../../src/lib/db/pg/pg-log-writer.mjs'
@@ -15,6 +21,17 @@ import {
   applyHttpServerTimeouts,
   handleHttpClientError,
 } from '../../src/lib/http/respond.mjs'
+
+test('account rotation cannot fall back to the previous account bill or quota', () => {
+  const old = { account_id: 'old-uuid', vm_id: 'vm-02', total_cost: 193, requests: 100 }
+  const vm = { id: 'vm-02', account_uuid: 'new-uuid' }
+  assert.equal(lookupBilling(indexBillingAccounts({ accounts: [old] }), vm), null)
+  assert.equal(findAccount({ snapshot: () => ({ accounts: [old] }) }, vm), null)
+  const current = { account_id: 'new-uuid', vm_id: 'vm-02', total_cost: 1, requests: 1 }
+  const index = indexBillingAccounts({ accounts: [old, current] })
+  assert.equal(lookupBilling(index, vm), current)
+  assert.equal(lookupBilling(index, { account_id: 'old-uuid', vm_id: 'vm-02' }), old)
+})
 
 test('billing index keeps UUID row when leftover vm-id account is empty', () => {
   const leftover = {
@@ -85,11 +102,12 @@ test('VM list separates current-account lifetime usage from older slot usage', a
       billingStats: () => ({
         lifetime_accounts: [
           { account_id: 'vm-07', total_cost: 800, total_tokens: 5000000 },
-          { account_id: 'current-account', total_cost: 2, total_tokens: 9000 },
+          { account_id: 'current-account', total_cost: 20, total_tokens: 100000 },
         ],
         accounts: [
+          { account_id: 'old-account', vm_id: 'vm-07', total_cost: 800 },
           {
-            account_id: 'vm-07',
+            account_id: 'current-account',
             vm_id: 'vm-07',
             total_cost: 12.5,
             input_tokens: 1200,
@@ -106,7 +124,7 @@ test('VM list separates current-account lifetime usage from older slot usage', a
   const byId = Object.fromEntries(listed.data.items.map((vm) => [vm.id, vm]))
   assert.equal(byId['vm-07'].total_cost, 12.5)
   assert.equal(byId['vm-07'].total_tokens, 91500)
-  assert.deepEqual(byId['vm-07'].lifetime_usage, { cost: 2, tokens: 9000 })
+  assert.deepEqual(byId['vm-07'].lifetime_usage, { cost: 20, tokens: 100000 })
   assert.equal(byId['vm-07'].window_5h_tokens, 40)
   assert.equal(byId['vm-07'].window_7d_tokens, 900)
   // Claude input excludes cache; 今日 must count the cache buckets too (input + output alone was 500).

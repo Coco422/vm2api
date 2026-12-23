@@ -1,7 +1,7 @@
 /**
  * SOCKS5 Proxy Pool (SQLite-backed)
  * - Bulk import
- * - 1 proxy ↔ up to N VMs (`config.bind_limit`, default 5)
+ * - 1 proxy ↔ up to N VMs (`config.bind_limit`, default 1)
  * - Auto-assign a proxy with remaining capacity on VM create
  * - Health probe every 5/10/30/60 min
  * - On failure: disable proxy + disable bound VM scheduling
@@ -33,7 +33,7 @@ import { proxyBlockedReason } from './proxy-policy.mjs'
 import { ANTHROPIC_PROBE_TARGET, probeAnthropicDirect, probeAnthropicThroughProxy } from './proxy-anthropic-probe.mjs'
 import { canRevealClusterNodes, annotatePublicLocalProxy } from './local-proxy-nodes.mjs'
 
-export const MAX_VMS_PER_PROXY = 5
+export const MAX_VMS_PER_PROXY = 1
 export const BIND_LIMIT_MIN = 1
 export const BIND_LIMIT_MAX = 32
 /** Gemini environments per proxy row (`config.bind_limit_gemini`); same range as `bind_limit`. */

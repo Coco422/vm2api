@@ -162,7 +162,7 @@ export function LogsPage() {
   const me = useQuery(meQueryOptions())
   const role = me.data?.role
   const isAdmin = role === 'admin' || role === 'super'
-  const { canExport } = usePanelCapabilities()
+  const canExport = usePanelCapabilities().canExport && isAdmin
   // 提交时读最新能力：弹窗打开后能力被撤销，已经拿到的提交函数也会被拦下。
   const canExportRef = useRef(canExport)
   canExportRef.current = canExport

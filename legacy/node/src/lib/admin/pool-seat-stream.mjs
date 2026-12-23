@@ -6,6 +6,8 @@
  * cannot send the panel Bearer token.
  */
 
+import { tenantProxyView } from '../../company/tenant-panel-privacy.mjs'
+
 export const SEAT_STREAM_THROTTLE_MS = 250
 export const SEAT_STREAM_POLL_MS = 1_000
 export const SEAT_STREAM_PING_MS = 15_000
@@ -239,7 +241,12 @@ export function createPoolSeatStreamHub({
         }
         writeToSubscriber(sub, adminPayload)
       } else {
-        const frame = { proxies: scopeByVisible(raw, visible), ts: now }
+        const frame = {
+          proxies: Object.fromEntries(
+            Object.entries(scopeByVisible(raw, visible)).map(([id, proxy]) => [id, tenantProxyView(proxy)]),
+          ),
+          ts: now,
+        }
         writeToSubscriber(sub, `event: proxy\ndata: ${JSON.stringify(frame)}\n\n`)
       }
     }

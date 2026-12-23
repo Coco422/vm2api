@@ -465,10 +465,10 @@ export async function runFetchPayload(argv = process.argv.slice(2), { fetchImpl 
   const arch = opts['crag-arch'] || (process.platform === 'linux' && process.arch === 'arm64' ? 'arm64' : 'amd64')
   const coreFiles = cragFiles(manifest.files || [], onlyCragDebian13 || opts.pin ? 'all' : arch, opts['if-pinned']).map((file) => ({
     ...file,
-    release:
-      file.path.startsWith('share/crag/') || /^dist\/crag-v2-licensed-(amd64|arm64)\.tar\.gz$/.test(file.path)
+    release: file.release ||
+      (file.path.startsWith('share/crag/') || /^dist\/crag-v2-licensed-(amd64|arm64)\.tar\.gz$/.test(file.path)
         ? manifest.crag_release || manifest.release
-        : manifest.release,
+        : manifest.release),
     mode: 0o755,
   }))
   const targetFiles = onlyCragDebian13 ? osFiles : [...coreFiles, ...osFiles]
@@ -542,7 +542,10 @@ export async function runFetchPayload(argv = process.argv.slice(2), { fetchImpl 
           continue
         }
         changed.add(file.path)
-        const url = `${base}/${file.release}/${file.asset}`
+        const assetBase = file.repo && !process.env.VM2API_PAYLOAD_BASE_URL
+          ? `https://github.com/${file.repo}/releases/download`
+          : base
+        const url = `${assetBase}/${file.release}/${file.asset}`
         if (!downloads.has(url)) {
           let res
           for (let attempt = 1; attempt <= 4; attempt++) {
