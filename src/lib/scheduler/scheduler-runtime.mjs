@@ -3224,7 +3224,11 @@ export class SchedulerRuntime {
         'anthropic',
         'inherit_global',
         claudeMembers,
-        claudeIdleFirstOverride,
+        {
+          ...claudeIdleFirstOverride,
+          // Same-session requests still serialize. Match the default retry window on the legacy Claude pool.
+          session_queue_timeout_ms: clampInt(poolRouting.session_queue_timeout_ms, 1000, 300_000, 120_000),
+        },
       ),
       makeVirtualPool(VIRTUAL_POOL_IDS.codex, 'Virtual Legacy Codex', 'openai', 'passthrough', codexMembers, {
         intra_tier_strategy: codexVirtualStrategy,
