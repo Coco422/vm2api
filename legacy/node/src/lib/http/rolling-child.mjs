@@ -1,6 +1,6 @@
 // The supervisor owns the public listening socket. Only its inherited IPC channel
 // can transfer clients or ask this process to retire. Keep application state local.
-export function installRollingChild(server, { shutdown, pendingWrites, channel = process }) {
+export function installRollingChild(server, { shutdown, pendingWrites, channel = process, hybrid }) {
   const sockets = new Set()
   const panelStreams = new Set()
   let handlers = 0
@@ -28,10 +28,19 @@ export function installRollingChild(server, { shutdown, pendingWrites, channel =
       handlers--
     }
   }
-  function check() {
+  let checking = false
+  async function check() {
     closePanelStreams()
     server.closeIdleConnections()
-    if (idle() && !reported) {
+    if (checking || reported || !idle()) return
+    const id = drain
+    if (hybrid) {
+      checking = true
+      const clean = await hybrid.idle()
+      checking = false
+      if (!clean || id !== drain || !idle()) return
+    }
+    if (drain && !reported) {
       reported = true
       channel.send({ type: 'drained', id: drain })
     }
@@ -61,7 +70,7 @@ export function installRollingChild(server, { shutdown, pendingWrites, channel =
         clearInterval(timer)
         drain = null
       } else if (msg.type === 'retire') {
-        if (!idle()) {
+        if (!idle() || (hybrid && !reported)) {
           channel.send({ type: 'busy', id: drain })
           return
         }
@@ -86,7 +95,8 @@ export function installRollingChild(server, { shutdown, pendingWrites, channel =
     },
     track,
     ready() {
-      channel.send({ type: 'ready', protocol: 1, port: server.address().port, address: server.address().address })
+      const { port, address } = hybrid?.listener || server.address()
+      channel.send({ type: 'ready', protocol: 1, port, address })
     },
   }
 }

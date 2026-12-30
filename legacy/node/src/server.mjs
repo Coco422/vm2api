@@ -1,3 +1,4 @@
+import { hybrid } from './company/hybrid-gateway.mjs'
 import { createGeminiInferenceEvidence } from './lib/gemini/inference-evidence.mjs'
 /**
  * vm2api — Node control plane.
@@ -339,7 +340,8 @@ if (!getPanelAdmin().password) {
 const stateDir = path.join(cfg.paths.project, 'data')
 const embeddedControlPlanePolicy = resolveEmbeddedControlPlanePolicy(process.env)
 const GATEWAY_EMBEDDED = embeddedControlPlanePolicy.embedded
-const inheritedLockFd = GATEWAY_EMBEDDED ? undefined : process.env.VM2API_BOOTSTRAP_LOCK_FD
+const hostedByRust = GATEWAY_EMBEDDED && !hybrid
+const inheritedLockFd = hostedByRust ? undefined : process.env.VM2API_BOOTSTRAP_LOCK_FD
 // Blue/green deploys: KIN_STANDBY=1 boots the HTTP server, DB and api-kernel but defers every
 // background job that mutates shared state (credential refresh, watchdogs, cluster links,
 // restart-policy sync ...) until SIGUSR2. Two live controllers would otherwise race on token
@@ -463,9 +465,9 @@ const syncWrapAtStartup =
   process.env.KIN_AUTO_SYNC_WRAP === '1'
 delete process.env.VM2API_BOOTSTRAP_LOCK_FD
 delete process.env.VM2API_BOOTSTRAP_WRAP_CHANGED
-if (rollingMode && (BLUEGREEN || GATEWAY_EMBEDDED))
+if (rollingMode && (BLUEGREEN || hostedByRust))
   throw new Error('rolling supervisor cannot be combined with KIN_STANDBY')
-const controllerDirectories = GATEWAY_EMBEDDED
+const controllerDirectories = hostedByRust
   ? { projectFd: null, databaseFd: null }
   : acquireControllerDirectories(path.join(cfg.paths.project, 'data'), cfg.paths.data, inheritedLockFd, {
       lockNow: !STANDBY,
@@ -2673,9 +2675,9 @@ const gracefulShutdown = createGracefulShutdown({
   // A backup worker stuck in VACUUM INTO keeps process.exit() waiting on its thread; the database is
   // closed by now and the snapshot is a scratch copy, so after a short grace exit hard.
   exit: (code) => {
-    const deadline = Date.now() + (GATEWAY_EMBEDDED ? 500 : 5_000)
+    const deadline = Date.now() + (hostedByRust ? 500 : 5_000)
     const tick = () => {
-      if (!backupService.busy) return process.exit(code)
+      if (!backupService.busy) return process.exit(hybrid?.failed ? 74 : code)
       if (Date.now() > deadline) {
         console.warn('[shutdown] backup worker still busy; forcing exit')
         return process.kill(process.pid, 'SIGKILL')
@@ -2694,6 +2696,7 @@ const gracefulShutdown = createGracefulShutdown({
   afterDrain: async () => {
     // Business requests have drained. Accounting is a hard barrier before any
     // subsystem or database is closed; a failed flush keeps this owner alive.
+    await hybrid?.seal()
     await flushAccounting(apiKeyStore)
     stopRiskGcTimer()
     try {
@@ -2716,8 +2719,8 @@ const gracefulShutdown = createGracefulShutdown({
       installJevUsageRecorder(null)
     } catch {}
 
-    const phase1TimeoutMs = GATEWAY_EMBEDDED ? 2_000 : 3_000
-    const phase2TimeoutMs = GATEWAY_EMBEDDED ? 1_000 : 3_000
+    const phase1TimeoutMs = hostedByRust ? 2_000 : 3_000
+    const phase2TimeoutMs = hostedByRust ? 1_000 : 3_000
 
     // Phase 1: concurrently flush/stop all independent subsystems under bounded per-task timeouts.
     const phase1Tasks = [
@@ -2766,6 +2769,7 @@ const gracefulShutdown = createGracefulShutdown({
       },
     ]
     await runBoundedShutdownPhase(phase1Tasks, { timeoutMs: phase1TimeoutMs, phase: 'shutdown' })
+    await hybrid?.stop()
 
     // Phase 2: sequentially close cache runtime and database pool after all business flushes settle.
     await runBoundedShutdownPhase([{ name: 'cache-runtime', fn: () => closeCacheRuntime() }], {
@@ -3490,10 +3494,28 @@ if (embeddedControlPlanePolicy.skipApiKernelBoot) {
 } else {
   await bootApiKernel(cfg)
 }
+function failHybridStartup(error) {
+  hybrid.fail()
+  console.error('[hybrid] controller startup failed', error?.code || error?.message)
+  return gracefulShutdown.shutdown('hybrid-startup')
+}
+if (hybrid) {
+  server.once('error', failHybridStartup)
+  await hybrid.start(cfg.paths.project, () => gracefulShutdown.shutdown('gateway-exit')).catch(failHybridStartup)
+}
 if (GATEWAY_EMBEDDED || process.env.KIN_CRS_MOCK !== '1' || fs.existsSync(schedulerRuntime.client.paths.binPath)) {
   try {
     await schedulerRuntime.start({ waitMs: 5_000, startLoops: true })
+    if (hybrid) {
+      // Rust can report ready with a temporary PG snapshot (version zero).
+      // Install the tenant grants and virtual pool policy before admitting requests.
+      const health = await schedulerRuntime.client.health()
+      if (health.config_version === 0) await schedulerRuntime.promoteToLeader({ startDrain: false })
+      const active = await schedulerRuntime.client.health()
+      if (!active.bootstrapped || !(active.config_version > 0)) throw new Error('Hybrid scheduler bootstrap incomplete')
+    }
   } catch (e) {
+    if (hybrid) await failHybridStartup(e)
     console.error('[scheduler-runtime] startup failed (Fail-Closed 503 until recovered):', e?.message || e)
   }
 }
@@ -3503,11 +3525,12 @@ if (rollingMode) {
   rollingChild = installRollingChild(server, {
     shutdown: gracefulShutdown.shutdown,
     pendingWrites: () => pendingAccountingWrites(apiKeyStore),
+    hybrid,
     channel: rollingMode === 'container' ? stdioChannel() : process,
   })
 }
 const listenAddress = rollingMode === '1' ? [0, '127.0.0.1'] : [cfg.port, cfg.host]
-server.listen(...listenAddress, () => {
+server.listen(...listenAddress, async () => {
   runAtActivation('background', () => {
     if (getDbEngine() === 'postgres' && process.env.VM2API_DASHBOARD_AGGREGATOR_DISABLED !== '1') {
       startDashboardAggregator(getPgPool())
@@ -3896,6 +3919,14 @@ server.listen(...listenAddress, () => {
       console.warn('[notify] start failed', e?.message || e)
     }
   })
+  if (hybrid) {
+    server.off('error', failHybridStartup)
+    try {
+      await hybrid.open()
+    } catch (error) {
+      return failHybridStartup(error)
+    }
+  }
   rollingChild?.ready()
   const addr = server.address()
   const boundPort = typeof addr === 'object' && addr ? addr.port : cfg.port

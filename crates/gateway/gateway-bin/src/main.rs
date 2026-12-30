@@ -1,4 +1,7 @@
 #[cfg(unix)]
+mod company_hybrid;
+
+#[cfg(unix)]
 use gateway_bin::start_embedded_scheduler_uds_with_all_services;
 use gateway_bin::{
     ControlPlaneRuntime, DataplaneMode, GatewayConfig, GatewayHttpState, GatewayRateLimiter,
@@ -362,6 +365,25 @@ async fn run_gateway(
         });
     }
 
+    #[cfg(unix)]
+    let company_pipe = if std::env::var("VM2API_COMPANY_PIPE").as_deref() == Ok("1") {
+        if cfg.manage_node
+            || cfg.bluegreen_enabled
+            || control_plane.is_some()
+            || cfg.dataplane_platforms.owned_node_types().len() != 1
+            || !cfg.dataplane_platforms.codex
+            || cfg.topology_owner != gateway_bin::TopologyOwner::Node
+        {
+            return Err("invalid company hybrid ownership".into());
+        }
+        Some(company_hybrid::start(
+            Arc::clone(&handover),
+            billing_auth.clone().ok_or("missing hybrid billing store")?,
+            log_sink.clone().ok_or("missing hybrid log sink")?,
+        ))
+    } else {
+        None
+    };
     let (http_shutdown_tx, http_shutdown_rx) = oneshot::channel::<()>();
     let server_handle = tokio::spawn(async move {
         if let Err(e) = axum::serve(
@@ -384,6 +406,14 @@ async fn run_gateway(
         let mut sighup = signal(SignalKind::hangup())?;
         let mut sigterm = signal(SignalKind::terminate())?;
         let mut sigint = signal(SignalKind::interrupt())?;
+        let parent_gone = async move {
+            if let Some(pipe) = company_pipe {
+                let _ = pipe.await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::pin!(parent_gone);
 
         loop {
             tokio::select! {
@@ -512,7 +542,12 @@ async fn run_gateway(
                         )
                         .await;
                 }
-                _ = sigterm.recv() => {
+                _ = async {
+                    tokio::select! {
+                        _ = sigterm.recv() => (),
+                        _ = &mut parent_gone => (),
+                    }
+                } => {
                     let _ = http_shutdown_tx.send(());
                     handover.set_shutting_down(true);
                     let drained = handover

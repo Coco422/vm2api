@@ -1,5 +1,35 @@
 # 公司订阅管理扩展
 
+## GPT 混合网关（本地候选）
+
+现有公司 Node 入口增加可选开关 `VM2API_HYBRID_CODEX=1`。默认关闭。保留公司原有 `KIN_LEGACY_NODE=1` 和 `KIN_GATEWAY_ENABLED=0`，开关开启时由 Node 启动同一版本的 `kin-gateway`。只支持单主控或 `VM2API_ROLLING_CHILD=container`，不与上游 standby 或远程调度器混用。
+
+- Rust 监听原来的 HOST 和 PORT，处理 Codex 及 Responses HTTP / WebSocket。Claude Messages、面板、管理员接口和用户用量查询转给回环地址上的 Node（`KIN_NODE_INTERNAL_PORT` 默认 8788）。面板登录令牌不能用作 GPT 推理 Key。
+- Node 持有数据目录锁，管理租户授权、VM、调度配置和主控交接。两条路径共用 Rust 网关内的一个调度器。PostgreSQL 启动快照的配置版本为 0，Node 必须先下发正式配置并确认版本大于 0，才能开放入口。
+- Codex 父子线程共享根会话时，Rust 根据线程标识和父子关系分队。HTTP 使用 `thread-id` 和 `x-codex-parent-thread-id` 等请求头，WebSocket 可从 `client_metadata` 获取。缺少可识别子线程信息的同会话请求仍可能排队。默认 Codex 池上限 120 秒，实际等待还受请求剩余预算和客户端取消影响。
+- 交接期间等 Node 与 Rust 请求结束、账单和日志写完才回报排空。取消交接可恢复原主控。Rust 异常退出时不自动改走 Node 推理。回退需保留原公司入口配置，去掉混合开关，按既有流程排空并交接。
+
+本地使用 Node 22、支持文件描述符锁的 `flock` 和独立的回环 PostgreSQL 18（设置 `VM2API_TEST_PG_URL`）。在仓库根目录执行以下命令，测试只使用合成账户、模拟内核与临时 schema。
+
+```sh
+export CARGO_TARGET_DIR="$PWD/.local/company-tests/artifacts/quota-scheduler-target"
+node scripts/company-local.mjs record hybrid-build '构建混合入口与独立调度器'
+cargo build --locked -p gateway-bin --bin kin-gateway
+cargo build --locked -p scheduler-daemon
+node scripts/company-local.mjs test company-hybrid company-hybrid-native company-session-queue-native
+node scripts/company-local.mjs console-e2e
+```
+
+本地用例覆盖面板登录、Claude、越权拦截、GPT 父子并行、同线程超过 60 秒接续、消费归属与单主控排空。发布前仍需隔离验证 Linux 镜像、Redis 跨进程失效、真实 VM 与出口、双主控交接及回滚。
+
+## Codex 同会话排队（本地候选）
+
+默认 Codex 虚拟池的同会话等待上限从 60 秒调至 120 秒。队列长度仍为 16，VM 并发、显式池、资源等待时间和 Claude 的配置保持原值。客户端提前取消仍会结束等待。是否上线以[生产记录](PRODUCTION_STATUS.md)为准。
+
+同一 Key 下，进入同一 Codex 池且调度会话相同的请求按到达顺序串行。Node 入口优先取 `session-id`，再取 `thread-id`。子代理共用前者时，仅改变后者不会分队。独立调度会话可在授权容量内并行。延长等待只减少排队超时。
+
+独立调度器回归用例为 `company-session-queue-native`。Codex 和 Claude 各等待约 61 秒，合计约两分钟。Codex 用例覆盖独立会话并行和同会话超过 60 秒后接续。
+
 ## v2.0.253 整版发布（2026-12-23）
 
 本地以正式标签 `v2.0.253`（`5be196a40831`）为底，移植生产源码 `ffcf82c4` 相对 `f59df2e7` 的公司功能。生产部署状态仍以 [生产记录](PRODUCTION_STATUS.md) 为准。
@@ -7,7 +37,7 @@
 - 公司入口使用 `legacy/node/src/server.mjs` 和同版本独立 Rust 调度器 `kin-scheduler`。生产容器配置保留 `KIN_GATEWAY_ENABLED=0` 并显式选择 `KIN_LEGACY_NODE=1`。上游默认纯 Rust 网关尚未移植本分支的租户权限和账单保护，不能作为等价入口。
 - 租户继续使用原生面板、本人 Key 和已授权 VM。面板沿用定制的 Key 编辑协议、个人统计、受限全局统计、重置券、5h/7d 闸线和租户暂停。管理员控制资源配置。账单按请求时归属保留，换号后当前账号不继承旧账号的金额或额度。
 - 同一 Key 的同一 Claude 会话仍串行。默认 Claude 虚拟池等待上限 120 秒，使用 `routing.pool.session_queue_timeout_ms` 可设为 1000 到 300000 毫秒。普通交互还受请求剩余重试预算限制，切换或重试不重新计时。当前用户轮次含带有效 `tool_use_id` 的 `tool_result` 时才标记为工具续接，按剩余预算处理。独立子代理使用独立会话，仍受 VM 容量和租户授权限制。此前的 2.0.31 回移版仅改默认池单次等待上限。
-- 使用 Node 22、隔离的本地 PostgreSQL 18 和本工作树构建的调度器。将 `CARGO_TARGET_DIR` 指向 `.local/company-tests/artifacts/quota-scheduler-target`，执行 `cargo build --locked -p scheduler-daemon` 后通过 `node scripts/company-local.mjs test company-session-queue-native agent-summary-routing` 复测。单 VM 用例调用真实调度器，模拟上游回复，等待约 62 秒。控制台入口用 `node scripts/company-local.mjs console-e2e` 检查，需要支持文件描述符加锁的 `flock`。
+- 使用 Node 22、隔离的本地 PostgreSQL 18 和本工作树构建的调度器。将 `CARGO_TARGET_DIR` 指向 `.local/company-tests/artifacts/quota-scheduler-target`，执行 `cargo build --locked -p scheduler-daemon` 后通过 `node scripts/company-local.mjs test company-session-queue-native agent-summary-routing` 复测。两个单 VM 用例都使用真实调度器，不调用上游。控制台入口用 `node scripts/company-local.mjs console-e2e` 检查，需要支持文件描述符加锁的 `flock`。
 - 本地回归不覆盖真实供应商、Linux 镜像与 VM 出口、生产数据库迁移或双主控交接。发布前仍须按 [发布门禁](PG18_UPGRADE.md#生产迁移与恢复验收顺序) 单独验收。
 
 

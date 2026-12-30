@@ -24,7 +24,8 @@ export function resolveDrainTimeoutMs(env = process.env) {
     const parsed = Number(raw)
     if (Number.isFinite(parsed) && parsed > 0) return parsed
   }
-  return env?.KIN_GATEWAY_EMBEDDED === '1' ? EMBEDDED_DRAIN_TIMEOUT_MS : DEFAULT_DRAIN_TIMEOUT_MS
+  const hostedByRust = env?.KIN_GATEWAY_EMBEDDED === '1' && env?.VM2API_HYBRID_CODEX !== '1'
+  return hostedByRust ? EMBEDDED_DRAIN_TIMEOUT_MS : DEFAULT_DRAIN_TIMEOUT_MS
 }
 
 function parseRustDataplanePlatforms(env = process.env) {

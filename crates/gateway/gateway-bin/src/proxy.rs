@@ -412,6 +412,36 @@ async fn handle_gateway_request(
     // Track in-flight request via RAII guard for graceful SIGTERM drain.
     // Moved into streaming response bodies / WS tunnels so drain waits until EOF/close.
     let inflight = state.handover.track_request();
+    if std::env::var("VM2API_COMPANY_PIPE").as_deref() == Ok("1") {
+        // The Node controller owns panel authentication, tenant views and Claude.
+        // Keep these paths out of the native read-only and Google panel handlers.
+        if state.handover.is_shutting_down() {
+            return reject_overloaded(
+                is_admin_or_control,
+                "server_shutting_down",
+                "Controller draining",
+            );
+        }
+        if path.starts_with("/api/")
+            || path.starts_with("/admin")
+            || matches!(
+                path.as_str(),
+                "/v1/messages"
+                    | "/messages"
+                    | "/v1/messages/count_tokens"
+                    | "/v1/usage"
+                    | "/v1/me/usage"
+                    | "/v1/me/quota"
+                    | "/v1/models"
+                    | "/models"
+            )
+        {
+            if is_websocket_upgrade(req.headers()) {
+                return proxy_websocket_upgrade(&state, req, inflight).await;
+            }
+            return proxy_http_streaming(&state, req, inflight).await;
+        }
+    }
 
     // 3. Telemetry short-circuit (exact 1:1 parity with `isTelemetryPath` / `telemetryInterceptResponse`)
     if is_telemetry_path(&path) {

@@ -741,6 +741,10 @@ impl AuthStore for GatewayAuthStore {
         //    legacy `data/panel-sessions.json`, validated fail-closed against `users` / env-admin)
         //    and Master env API key (`VM2API_API_KEY` / `KIN_API_KEY`) bypass `api_keys` cache.
         if raw_key.starts_with(PANEL_TOKEN_PREFIX) {
+            // The company panel is owned by Node. Its login never authorizes inference.
+            if std::env::var("VM2API_COMPANY_PIPE").as_deref() == Ok("1") {
+                return Ok(None);
+            }
             if let Some(panel_rec) = self.verify_panel_session(raw_key, now_ms).await {
                 return Ok(Some(panel_rec));
             }

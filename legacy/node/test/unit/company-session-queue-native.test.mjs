@@ -7,25 +7,15 @@ import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { agentSessionId, resolveInboundIdentity } from '../../src/lib/identity/identity-rewrite.mjs'
 import { FailoverRunner } from '../../src/lib/pool/failover-runner.mjs'
-import { createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
+import { createSchedulerRuntime, VIRTUAL_POOL_IDS } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 
-test('single Claude VM: separate agents run concurrently, ordinary turns and tool replies share bounded FIFO waits', {
-  timeout: 90000,
-}, async (t) => {
+async function startSingleVm(t, vm, accountQuota) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fifo-'))
-  const vm = {
-    id: 'vm-a',
-    owner_user_id: 'tenant-a',
-    status: 'running',
-    schedulable: true,
-    policy: { maxConcurrency: 12 },
-    claude: { account_uuid: 'acct-a', account_tier: 'max' },
-  }
   const runtime = createSchedulerRuntime({
     getDb: () => null,
     getVms: () => [vm],
     getRoutingConfig: () => ({}),
-    accountQuota: { snapshot: () => ({ accounts: [{ account_id: 'acct-a', vm_id: vm.id, status: 'active' }] }) },
+    accountQuota,
     telemetryIntervalMs: 0,
     clientOptions: {
       binPath: process.env.KIN_SCHEDULER_BIN,
@@ -41,6 +31,90 @@ test('single Claude VM: separate agents run concurrently, ordinary turns and too
   })
   await runtime.start({ waitMs: 5000, startLoops: false })
   await runtime.pushTelemetryNow()
+  return runtime
+}
+
+test('Codex: only the default Codex pool gets a separate 120s FIFO wait', async (t) => {
+  const runtime = createSchedulerRuntime({
+    getDb: () => null,
+    getRoutingConfig: () => ({
+      pool: { session_queue_timeout_ms: 42000 },
+      codex: { pool: { queue_timeout_ms: 8000 } },
+    }),
+    getVms: () => [],
+  })
+  t.after(() => runtime.shutdown({ drain: false }))
+  const { pools } = runtime.buildConfigSnapshot()
+  const pool = (key) => pools.find((p) => p.id === VIRTUAL_POOL_IDS[key])
+  assert.equal(pool('codex').session_queue_timeout_ms, 120_000)
+  assert.equal(pool('codex').queue_wait_ms, 8000)
+  assert.equal(pool('codex').session_queue_max, 16)
+  assert.equal(pool('claude').session_queue_timeout_ms, 42000)
+  assert.equal(pool('gemini').session_queue_timeout_ms, 60_000)
+})
+
+test('single Codex VM: independent sessions overlap, a same-session turn can wait past 60s', {
+  timeout: 90000,
+}, async (t) => {
+  const vm = {
+    id: 'vm-c',
+    kind: 'codex',
+    owner_user_id: 'tenant-a',
+    status: 'running',
+    schedulable: true,
+    policy: { maxConcurrency: 12 },
+  }
+  const runtime = await startSingleVm(t, vm)
+  const acquire = (sessionId) =>
+    runtime.acquireNode({
+      requestId: randomUUID(),
+      apiKeyKind: 'managed',
+      apiKeyRecord: {
+        id: 'key-fixture',
+        user_id: vm.owner_user_id,
+        category: 'oauth',
+        group_type: 'openai',
+        allowed_vms: [vm.id],
+        pool_binding_mode: 'legacy_scope',
+      },
+      ownerScope: { type: 'user', userId: vm.owner_user_id },
+      model: 'gpt-5',
+      modelFamily: 'openai',
+      protocol: 'openai.responses',
+      nodeTypes: ['codex_vm'],
+      sessionId,
+    })
+  const sessionId = randomUUID()
+  const holder = await acquire(sessionId)
+  await runtime.commitLease(holder.lease_id)
+  const independent = await acquire(randomUUID())
+  assert.equal(independent.selected_node.node_id, vm.id)
+  await runtime.releaseLease(independent.lease_id, 'ok')
+  const start = Date.now()
+  const release = delay(61_200).then(() => runtime.releaseLease(holder.lease_id, 'ok'))
+  const next = await acquire(sessionId)
+  const waited = Date.now() - start
+  await release
+  assert.ok(waited > 60_000, `same-session wait was ${waited}ms`)
+  assert.equal(next.selected_node.node_id, vm.id)
+  await runtime.releaseLease(next.lease_id, 'ok')
+  t.diagnostic(`Codex FIFO wait: ${waited}ms`)
+})
+
+test('single Claude VM: separate agents run concurrently, ordinary turns and tool replies share bounded FIFO waits', {
+  timeout: 90000,
+}, async (t) => {
+  const vm = {
+    id: 'vm-a',
+    owner_user_id: 'tenant-a',
+    status: 'running',
+    schedulable: true,
+    policy: { maxConcurrency: 12 },
+    claude: { account_uuid: 'acct-a', account_tier: 'max' },
+  }
+  const runtime = await startSingleVm(t, vm, {
+    snapshot: () => ({ accounts: [{ account_id: 'acct-a', vm_id: vm.id, status: 'active' }] }),
+  })
   const sessionId = randomUUID()
   const params = {
     apiKeyKind: 'managed',

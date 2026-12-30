@@ -152,6 +152,7 @@ env_lc() {
 # KIN_SCHEDULER_TOPOLOGY_OWNER=node, or a narrowed dataplane (KIN_RUST_DATAPLANE_MODE other than
 # all, e.g. off, or KIN_RUST_DATAPLANE_PLATFORMS other than all), which hands inference to Node.
 node_fallback_requested() {
+  [ "${VM2API_HYBRID_CODEX:-}" = 1 ] && return 0
   case "$(env_lc "${KIN_LEGACY_NODE:-}")" in 1|true|yes) return 0 ;; esac
   case "$(env_lc "${KIN_GATEWAY_ENABLED:-}")" in 0|false|no) return 0 ;; esac
   [ "$(env_lc "${KIN_CONTROL_PLANE:-}")" = node ] && return 0
@@ -455,6 +456,9 @@ if [ "$LEGACY_NODE" = 0 ]; then
 fi
 
 cd /opt/vm2api
+if [ "${VM2API_HYBRID_CODEX:-}" = 1 ]; then
+  exec node legacy/node/src/server.mjs
+fi
 if [ "$GATEWAY_ENABLED" = 1 ]; then
   if [ "$STANDBY" = 1 ] && [ -x "$IMAGE_BIN/kin-gateway" ] && [ "${KIN_GATEWAY_BIN:-$ROOT/bin/kin-gateway}" = "$ROOT/bin/kin-gateway" ]; then
     GATEWAY="$IMAGE_BIN/kin-gateway"

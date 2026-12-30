@@ -3764,6 +3764,7 @@ export class SchedulerRuntime {
       }),
       makeVirtualPool(VIRTUAL_POOL_IDS.codex, 'Virtual Legacy Codex', 'openai', 'passthrough', codexMembers, {
         intra_tier_strategy: codexVirtualStrategy,
+        session_queue_timeout_ms: 120_000,
         queue_wait_ms: codexVirtualQueueWaitMs,
         unbound_idle_first_window_seconds: 0,
       }),
