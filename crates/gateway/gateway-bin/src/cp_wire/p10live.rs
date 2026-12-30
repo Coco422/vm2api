@@ -227,7 +227,7 @@ pub fn format_account(
         }
     }
     let mut o = Map::new();
-    for k in ["account_id", "vm_id", "email"] {
+    for k in ["account_id", "vm_id", "email", "org_uuid"] {
         put_some(&mut o, k, a.get(k));
     }
     o.insert("inflight".into(), n(inflight));
@@ -406,7 +406,9 @@ const VIRTUAL_POOL_IDS: [&str; 5] = [
 ];
 
 fn pool_config(routing: &Value) -> (Value, Value, f64) {
-    let pool = vm2_core::routing::normalize::normalize_pool_routing(routing.get("pool"));
+    let pool = vm2_core::routing::normalize::normalize_pool_routing(
+        vm2_core::routing::vendors::scheduler(routing, "anthropic"),
+    );
     let strategy = pool.get("strategy").cloned().unwrap_or(json!("balanced"));
     let fable =
         to_number(nn(routing.pointer("/concurrency/fable_max_per_account")).unwrap_or(&json!(4)));
@@ -511,11 +513,8 @@ fn build_seat_entry(node: &Value, rank: Option<&SeatRank>, default_main_pool: &s
     let sessions = live_seat_sessions(node);
     let in_flight = num0(node.get("in_flight"));
     let used = match nn(node.get("active_sessions")) {
-        _ if default_main_pool == "openai"
-            && nn(node.get("online_sessions")).is_some()
-            && nn(node.get("held_sessions")).is_some() =>
-        {
-            num0(node.get("online_sessions")) + num0(node.get("held_sessions"))
+        _ if default_main_pool == "openai" && nn(node.get("online_sessions")).is_some() => {
+            num0(node.get("online_sessions"))
         }
         Some(v) => num0(Some(v)),
         None => sessions.len() as f64,
@@ -566,7 +565,16 @@ fn build_seat_entry(node: &Value, rank: Option<&SeatRank>, default_main_pool: &s
     if let Some(rpm) = node.get("recent_rpm").and_then(Value::as_u64) {
         s.insert("rpm".into(), json!(rpm));
     }
-    for field in ["online_sessions", "held_sessions"] {
+    for field in [
+        "openai_degraded",
+        "quota_reset_7d_at_ms",
+        "online_sessions",
+        "held_sessions",
+        "effective_max_concurrency",
+        "sticky_overflow",
+        "sticky_overflow_usable",
+        "sticky_overflow_limit",
+    ] {
         if let Some(value) = node.get(field) {
             s.insert(field.into(), value.clone());
         }
@@ -644,7 +652,13 @@ fn build_gemini_seat_entry(node: &Value, rank: Option<&SeatRank>) -> Value {
     if let Some(rpm) = node.get("recent_rpm").and_then(Value::as_u64) {
         s.insert("rpm".into(), json!(rpm));
     }
-    for field in ["online_sessions", "held_sessions"] {
+    for field in [
+        "online_sessions",
+        "held_sessions",
+        "sticky_overflow",
+        "sticky_overflow_usable",
+        "sticky_overflow_limit",
+    ] {
         if let Some(value) = node.get(field) {
             s.insert(field.into(), value.clone());
         }
@@ -1100,7 +1114,7 @@ impl vm2_panel::p10::PoolLive for ProcessPoolLive {
 
 // ------------------------------------------------------------------------------ dashboard facts
 
-/// Host / gateway / proxy facts of `/api/panel/dashboard`, and its per-slot view.
+/// Host / proxy facts of `/api/panel/dashboard`, and its per-slot view.
 pub struct ProcessDashboardFacts {
     pub proxies: Arc<vm2_panel::handlers::proxies::ProxyService>,
     pub slots: Arc<dyn vm2_panel::services::SlotDirectory>,
@@ -1567,10 +1581,37 @@ fn round1(x: f64) -> f64 {
     vm2_store::jscompat_local::math_round(x * 10.0) / 10.0
 }
 
+pub(super) fn host_cpu_stats(load1: f64) -> (f64, f64) {
+    // /proc/loadavg covers the host, while available_parallelism respects the gateway's CPU quota.
+    #[cfg(unix)]
+    // SAFETY: sysconf takes a valid selector and no pointers.
+    let online = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+    #[cfg(not(unix))]
+    let online = -1;
+    cpu_stats_for_load(load1, online, || {
+        std::thread::available_parallelism().map_or(1, usize::from)
+    })
+}
+
+fn cpu_stats_for_load(
+    load1: f64,
+    online: libc::c_long,
+    fallback: impl FnOnce() -> usize,
+) -> (f64, f64) {
+    let cpus = if online > 0 {
+        online as f64
+    } else {
+        fallback() as f64
+    };
+    let cpu_pct = round1((load1 / cpus * 100.0).clamp(0.0, 100.0));
+    (cpus, cpu_pct)
+}
+
+/// Local host figures from `/proc`. `cpu_pct` is the 1-minute load per CPU, not a measured CPU
+/// share; `memory_pressure` is null until this machine was sampled.
 pub fn host_stats(started: std::time::Instant, host_memory: Option<&HostMemoryPressure>) -> Value {
-    let cpus = std::thread::available_parallelism().map_or(1, usize::from) as f64;
     let [l1, l5, l15] = loadavg();
-    let cpu_pct = round1((l1 / cpus * 100.0).clamp(0.0, 100.0));
+    let (cpus, cpu_pct) = host_cpu_stats(l1);
     let (total, avail) = meminfo().unwrap_or((0.0, 0.0));
     let used = (total - avail).max(0.0);
     let pct = if total > 0.0 {
@@ -1579,18 +1620,10 @@ pub fn host_stats(started: std::time::Instant, host_memory: Option<&HostMemoryPr
         0.0
     };
     let rss = rss_bytes();
-    let memory_pressure = match host_memory {
-        Some(hm) => {
-            let cfg = hm.config();
-            json!({
-                "enabled": cfg.enabled,
-                "level": hm.level_of(vm2_slotjobs::host_memory::LOCAL).as_str(),
-                "tight_available_ratio": cfg.tight_available_ratio,
-                "critical_available_ratio": cfg.critical_available_ratio,
-            })
-        }
-        None => Value::Null,
-    };
+    let memory_pressure = crate::cp_wire::slots::host_memory_pressure_of(
+        host_memory,
+        vm2_slotjobs::host_memory::LOCAL,
+    );
     json!({
         "cpu_count": n(cpus),
         "load1": n(l1),
@@ -1602,8 +1635,6 @@ pub fn host_stats(started: std::time::Instant, host_memory: Option<&HostMemoryPr
         "mem_used": n(used),
         "mem_pct": n(pct),
         "rss": n(rss),
-        "heap_used": n(rss),
-        "heap_total": n(rss),
         "uptime": n(host_uptime()),
         "proc_uptime": n(started.elapsed().as_secs_f64()),
         "memory_pressure": memory_pressure,
@@ -1669,13 +1700,6 @@ impl vm2_panel::p10::dashboard::DashboardFacts for ProcessDashboardFacts {
 
     fn host_stats(&self) -> Value {
         host_stats(self.started, self.host_memory.as_deref())
-    }
-
-    fn gateway_stats(&self) -> Value {
-        json!({
-            "requests": 0, "passthrough": 0, "convert": 0, "rewrite": 0,
-            "stream": 0, "errors": 0, "by_route": {},
-        })
     }
 
     fn proxy_snapshot(&self) -> Option<Value> {
@@ -1754,6 +1778,34 @@ impl vm2_panel::p10::OauthWorker for ProcessOauthWorker {
         };
         vm2_panel::handlers::slots::credw::refresh::refresh_slot_for_admin(&cx, vm_id, &vm).await
     }
+}
+
+#[test]
+fn host_cpu_load_prefers_online_cpus_over_process_parallelism() {
+    let parallelism = || 2;
+    assert_eq!(cpu_stats_for_load(1.64, 8, parallelism), (8.0, 20.5));
+    assert_eq!(cpu_stats_for_load(1.64, -1, parallelism), (2.0, 82.0));
+}
+
+#[test]
+fn host_memory_pressure_carries_the_ratio_the_panel_prints() {
+    use vm2_slot::jscompat_local::json::JsValue;
+    struct NoNodes;
+    impl vm2_slotjobs::world::NodeHooks for NoNodes {}
+    let routing: Arc<JsValue> = Arc::new(vm2_slot::json_bridge::from_serde(&json!({
+        "host_memory_pressure": { "enabled": true }
+    })));
+    let hm = HostMemoryPressure::new(
+        Arc::new(move || routing.clone()),
+        Arc::new(|| Some((100.0, 5.0))),
+        Arc::new(NoNodes),
+        Arc::new(|| 1_800_000_000_000),
+    );
+    hm.refresh();
+    assert_eq!(
+        host_stats(std::time::Instant::now(), Some(&hm))["memory_pressure"],
+        json!({ "level": "critical", "ratio": 0.05 })
+    );
 }
 
 #[cfg(test)]
@@ -1924,6 +1976,7 @@ mod codex_routing_summary_tests {
                     "active_sessions": 1,
                     "max_sessions": 4,
                     "max_concurrency": 8,
+                    "effective_max_concurrency": 7,
                     "max_subagents_per_session": 3,
                     "sessions": [
                         {
@@ -1944,6 +1997,7 @@ mod codex_routing_summary_tests {
         assert_eq!(p1["subagents_queued"], json!(2));
         assert_eq!(snap["seats"]["vm-1"]["online_sessions"], 1);
         assert_eq!(snap["seats"]["vm-1"]["held_sessions"], 0);
+        assert_eq!(snap["seats"]["vm-1"]["effective_max_concurrency"], 7);
         assert_eq!(p1["subagents_max"], json!(3));
     }
 }

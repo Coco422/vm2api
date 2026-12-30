@@ -48,6 +48,7 @@ pub fn block<T: Send>(f: impl std::future::Future<Output = T> + Send) -> Option<
 
 /// Late-bound dependencies attached once the control plane finishes assembly.
 pub struct HotDeps {
+    pub failover: std::sync::Weak<gateway_upstream::FailoverRunner>,
     pub slots: Arc<SlotPlane>,
     pub host: Arc<HostPlane>,
     pub p6r: Arc<P6Runtime>,
@@ -66,6 +67,17 @@ pub struct ProcessRoutingHooks {
     pub deps: OnceLock<HotDeps>,
     pub monitors: OnceLock<Arc<LateMonitors>>,
     pub usage_plane: OnceLock<Arc<Usage>>,
+    pub client_releases: OnceLock<Arc<crate::cp_wire::client_releases::ClientReleaseTracker>>,
+    last_reset_priority: parking_lot::Mutex<Option<[bool; 3]>>,
+}
+
+/// `reset_priority` of each vendor; only an explicit `false` turns it off.
+fn reset_priority_flags(routing: &Value) -> [bool; 3] {
+    use vm2_core::routing::vendors;
+    vendors::NAMES.map(|name| {
+        vendors::scheduler(routing, name).and_then(|s| s.get("reset_priority"))
+            != Some(&Value::Bool(false))
+    })
 }
 
 impl ProcessRoutingHooks {
@@ -85,6 +97,8 @@ impl ProcessRoutingHooks {
             deps: OnceLock::new(),
             monitors: OnceLock::new(),
             usage_plane: OnceLock::new(),
+            client_releases: OnceLock::new(),
+            last_reset_priority: parking_lot::Mutex::new(None),
         }
     }
 
@@ -92,7 +106,11 @@ impl ProcessRoutingHooks {
     /// `runtime_view` file snapshot so the Rust dataplane sees the new config without lag.
     pub fn publish(&self, doc: &Value) {
         if let Some(d) = self.deps.get() {
-            *d.host.kernel_routing.cur.write() = doc.clone();
+            if let Some(runner) = d.failover.upgrade() {
+                runner.configure_tool_history(doc);
+            }
+            *d.host.kernel_routing.cur.write() =
+                vm2_core::routing::vendors::project(doc, "anthropic");
         }
         self.gateway_store.runtime_view.refresh_files_now();
     }
@@ -100,34 +118,72 @@ impl ProcessRoutingHooks {
 
 #[async_trait]
 impl RoutingHooks for ProcessRoutingHooks {
-    async fn capacity_slots(&self, routing: &Value, apply: bool) -> Value {
+    async fn ws_warm_reload(&self, routing: &Value) -> Value {
+        let Some(d) = self.deps.get() else {
+            return json!({"status":"failed"});
+        };
+        d.host
+            .codex_supervisor
+            .reload_shared_warm_settings(routing)
+            .await
+    }
+
+    fn routing_version(&self) -> Option<u64> {
+        Some(self.gateway_store.runtime_view.routing().version)
+    }
+
+    async fn loaded_routing(&self, wait: bool) -> Option<Arc<gateway_store::RoutingSnapshot>> {
+        let runtime = &self.gateway_store.runtime_view;
+        let version = runtime.routing().version;
+        if wait {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while runtime
+                .scheduler_routing()
+                .is_none_or(|s| s.version < version)
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        }
+        runtime.scheduler_routing()
+    }
+    async fn capacity_slots(&self, routing: &Value, vendor: &str, apply: bool) -> Value {
         use vm2_core::routing::capacity::{Capacity, table};
         use vm2_slot::vm_file::{Patch, scan_vm_records};
         let Some(d) = self.deps.get() else {
             return json!({"updated":0,"skipped":0,"failed":1});
         };
-        let (records, unreadable) = scan_vm_records(&d.slots.vm_store.vms_dir());
+        let (records, unreadable) = if vendor == "google" {
+            Default::default()
+        } else {
+            scan_vm_records(&d.slots.vm_store.vms_dir())
+        };
         let kernel = vm2_hostports::execution::HostInstallOps {
             deps: d.host.exec_deps.clone(),
             bind: false,
         };
         let (mut updated, mut skipped, mut failed) = (0usize, 0usize, unreadable.len());
         for (id, raw) in records {
+            let is_target = |vm: &JsValue| vm2_slot::kind::is_codex_vm(vm) == (vendor == "openai");
+            if !is_target(&JsValue::Object(raw.clone())) {
+                continue;
+            }
             // Check the latest policy inside the record lock, including changes since preview.
             let mut custom = false;
             let mut refresh = |record: &mut JsObject| {
                 let vm = JsValue::Object(record.clone());
+                if !is_target(&vm) {
+                    return Patch::Skip;
+                }
                 let codex = vm2_slot::kind::is_codex_vm(&vm);
                 let raw = to_serde(&vm);
-                let account = raw
-                    .pointer("/claude/account_uuid")
-                    .and_then(Value::as_str)
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or(&id);
+                let account = vm2_schedcfg::claude::resolve_account_session_key(&raw);
                 let acc = if codex {
                     None
                 } else {
-                    d.p6r.accounts.get(account).map(Value::Object)
+                    vm2_sched_helpers::claude::lookup(&account, &id, |k| {
+                        d.p6r.accounts.get(k).map(Value::Object)
+                    })
                 };
                 let limits = Capacity::resolve(routing, &raw, acc.as_ref(), codex);
                 custom = limits.concurrency.is_some()
@@ -163,6 +219,9 @@ impl RoutingHooks for ProcessRoutingHooks {
                     continue;
                 };
                 let vm = JsValue::Object(record);
+                if !is_target(&vm) {
+                    continue;
+                }
                 if !custom
                     && !vm2_slot::kind::is_codex_vm(&vm)
                     && vm2_kernelops::install::InstallOps::write_kernel_config(
@@ -183,6 +242,19 @@ impl RoutingHooks for ProcessRoutingHooks {
             } else {
                 updated += 1;
             }
+        }
+        if vendor == "openai" {
+            let supervisor = &d.host.codex_supervisor;
+            let warm = supervisor.reload_shared_warm_settings(routing).await;
+            let status = if failed != 0 {
+                json!("failed")
+            } else {
+                warm["status"].clone()
+            };
+            return json!({"updated":updated,"skipped":skipped,"failed":failed,"ws_warm_status":status});
+        }
+        if vendor != "google" {
+            return json!({"updated":updated,"skipped":skipped,"failed":failed});
         }
         let payload =
             json!({"policy":{"capacity_defaults":table(routing)}, "apply_capacity": apply});
@@ -221,9 +293,35 @@ impl RoutingHooks for ProcessRoutingHooks {
         }
     }
 
+    fn client_version_gate(&self, cfg: &Value) {
+        if let Some(tracker) = self.client_releases.get() {
+            tracker.on_config_saved(cfg);
+        }
+    }
+
     fn scheduler_reload(&self, routing: &Value, _pool_scheduler_config: &Value) {
+        let next_rp = reset_priority_flags(routing);
+        let rp_changed = {
+            let mut prev = self.last_reset_priority.lock();
+            let changed = prev.is_some_and(|old| old != next_rp);
+            *prev = Some(next_rp);
+            changed
+        };
         self.publish(routing);
+        if &self.gateway_store.runtime_view.routing().raw != routing {
+            self.gateway_store.runtime_view.reload_routing_now();
+        }
         (self.on_resync)("panel_routing_save");
+        if rp_changed {
+            let armed = self
+                .engine
+                .arm_cold_node_canaries(self.engine.now_ms(), 0, 0);
+            tracing::info!(
+                reset_priority = ?next_rp,
+                canary_armed = armed,
+                "reset_priority changed; armed cold-node canary wakeups"
+            );
+        }
     }
 
     fn kernel_persona(&self, routing: &Value) -> Value {
@@ -500,7 +598,7 @@ pub trait TierWorld {
     fn account(&self, id: &str) -> Option<Map<String, Value>>;
     fn accounts(&self) -> Vec<Map<String, Value>>;
     fn save_account(&self, acc: Map<String, Value>);
-    fn set_max_rpm(&self, id: &str, n: f64, override_: bool);
+    fn set_max_rpm(&self, id: &str, vm_id: &str, n: f64, override_: bool);
 }
 
 pub mod tiers {
@@ -580,15 +678,9 @@ pub mod tiers {
     }
 
     pub fn vm_tier_key(w: &dyn TierWorld, vm: &Value) -> &'static str {
-        let id = [
-            path(vm, &["claude", "account_uuid"]),
-            vm.get("account_uuid"),
-            vm.get("id"),
-        ]
-        .into_iter()
-        .find(|v| truthy(*v))
-        .flatten();
-        let acc = w.account(&str_of(id)).map(Value::Object);
+        let key = vm2_schedcfg::claude::resolve_account_session_key(vm);
+        let id = str_of(vm.get("id"));
+        let acc = vm2_sched_helpers::claude::lookup(&key, &id, |k| w.account(k).map(Value::Object));
         let stored = [
             vm.get("account_tier"),
             path(vm, &["claude", "account_tier"]),
@@ -620,11 +712,8 @@ pub mod tiers {
             p.insert("rpmOverride".into(), Value::Bool(override_));
         })?;
         if !is_codex(&vm) && truthy(vm.get("claude")) {
-            let acc = path(&vm, &["claude", "account_uuid"])
-                .filter(|v| truthy(Some(v)))
-                .map(|v| str_of(Some(v)))
-                .unwrap_or_else(|| str_of(vm.get("id")));
-            w.set_max_rpm(&acc, value, override_);
+            let acc = vm2_schedcfg::claude::resolve_account_session_key(&vm);
+            w.set_max_rpm(&acc, id, value, override_);
         }
         Some(vm)
     }
@@ -635,7 +724,7 @@ pub mod tiers {
             skip.push(str_of(vm.get("account_uuid")));
         }
         if with_claude && truthy(path(vm, &["claude", "account_uuid"])) {
-            skip.push(str_of(path(vm, &["claude", "account_uuid"])));
+            skip.push(vm2_schedcfg::claude::resolve_account_session_key(vm));
         }
     }
 
@@ -776,8 +865,8 @@ impl TierWorld for ProcessTierWorld {
         self.0.accounts.save(acc);
     }
 
-    fn set_max_rpm(&self, id: &str, n: f64, override_: bool) {
-        self.0.accounts.set_max_rpm(id, n, override_);
+    fn set_max_rpm(&self, id: &str, vm_id: &str, n: f64, override_: bool) {
+        self.0.accounts.set_max_rpm(id, Some(vm_id), n, override_);
     }
 }
 
@@ -902,10 +991,18 @@ pub struct RestoreHot {
 
 impl RestoreHot {
     pub async fn restored(&self) {
-        match vm2_core::routing::load_routing_config(&self.routing.path) {
+        match vm2_panel::routing::config::load_vendor_routing(&self.routing.path) {
             Ok(doc) => {
+                let store = vm2_store::Store::from_gateway(&self.gateway_store);
+                if let Err(err) = store
+                    .scheduler_pools()
+                    .freeze_mixed_defaults(&doc["mixed_pool_defaults"])
+                    .await
+                {
+                    tracing::warn!(error=%err,"failed to materialize restored mixed pool defaults");
+                }
                 self.routing.replace_for_test(doc.clone());
-                self.hooks.publish(&doc);
+                self.hooks.scheduler_reload(&doc, &Value::Null);
                 if let (Some(u), Some(l)) = (&self.routing.usage, doc.get("logging")) {
                     if let Some(m) = l.get("mode").and_then(Value::as_str) {
                         u.set_mode(m);
@@ -990,14 +1087,7 @@ mod phase3_risk_pg_tests {
     use vm2_panel::store::{PgSessions, PgSettings, PgUsers};
     use vm2_panel::{Env as PanelEnv, PanelConfig, PanelStateBuilder};
 
-    fn test_pg_url() -> Option<String> {
-        ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        })
-    }
+    use gateway_store::test_pg_url;
 
     async fn call_panel(
         app: &axum::Router,
@@ -1322,7 +1412,7 @@ mod tier_skip_tests {
             self.saved.lock().unwrap().push(acc);
         }
 
-        fn set_max_rpm(&self, _id: &str, _n: f64, _override: bool) {}
+        fn set_max_rpm(&self, _id: &str, _vm_id: &str, _n: f64, _override: bool) {}
     }
 
     #[test]
@@ -1338,6 +1428,32 @@ mod tier_skip_tests {
         assert!(
             world.saved.lock().unwrap().is_empty(),
             "accounts linked to an unpatched VM must stay skipped without tier overwrite"
+        );
+    }
+}
+
+#[cfg(test)]
+mod reset_priority_tests {
+    use super::*;
+
+    #[test]
+    fn any_vendor_switch_changes_the_flags() {
+        let with = |vendor: &str| {
+            let mut doc = json!({ "vendors": {
+                "anthropic": { "scheduler": {} },
+                "openai": { "scheduler": {} },
+                "google": { "scheduler": {} },
+            }});
+            doc["vendors"][vendor]["scheduler"]["reset_priority"] = json!(false);
+            reset_priority_flags(&doc)
+        };
+        assert_eq!(reset_priority_flags(&json!({ "vendors": {} })), [true; 3]);
+        assert_eq!(with("anthropic"), [false, true, true]);
+        assert_eq!(with("openai"), [true, false, true]);
+        assert_eq!(with("google"), [true, true, false]);
+        assert_eq!(
+            reset_priority_flags(&json!({ "pool": { "reset_priority": false } })),
+            [false; 3]
         );
     }
 }

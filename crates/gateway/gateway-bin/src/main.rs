@@ -1,14 +1,15 @@
 #[cfg(unix)]
-mod company_hybrid;
+mod company_rolling;
 
-#[cfg(unix)]
-use gateway_bin::start_embedded_scheduler_uds_with_all_services;
+use gateway_bin::shutdown::{RUNTIME_STOP, StopSignals, graceful_shutdown};
 use gateway_bin::{
-    ControlPlaneRuntime, DataplaneMode, GatewayConfig, GatewayHttpState, GatewayRateLimiter,
-    GatewayRole, GatewayRuntimeMeta, GatewayStatsCollector, HandoverCoordinator, MUST_FINISH_WAIT,
-    NodeSupervisor, RouteOwnership, SpecReloadCoordinator, WiredGatewayRuntime,
-    build_gateway_router, cluster_ready, events,
+    ControlPlaneRuntime, DATAPLANE_MODE, DATAPLANE_NODE_TYPES, GatewayConfig, GatewayHttpState,
+    GatewayRateLimiter, GatewayRole, GatewayRuntimeMeta, GatewayStatsCollector,
+    HandoverCoordinator, MUST_FINISH_WAIT, RouteOwnership, SpecReloadCoordinator,
+    WiredGatewayRuntime, build_gateway_router, cluster_ready, events,
 };
+#[cfg(unix)]
+use gateway_bin::{remove_stale_scheduler_files, spawn_lease_reaper, write_secret_file};
 use gateway_proto::{SpecRegistry, global_spec_registry};
 use scheduler_core::SchedulerEngine;
 use std::net::SocketAddr;
@@ -37,6 +38,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(code);
     }
 
+    // There is no Node to fall back to: refuse before any port is bound, rather than serve
+    // something other than what the operator asked for.
+    if let Some(message) = gateway_bin::cli_ops::node_preflight::startup_refusal(std::env::vars()) {
+        eprintln!("{message}");
+        std::process::exit(gateway_bin::cli_ops::node_preflight::BLOCKED);
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -44,26 +52,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_target(false)
         .init();
 
-    let mut cfg = GatewayConfig::from_env()?;
-    // Refuse to start on an owner request the code cannot honour (e.g. KIN_CONTROL_PLANE=rust while
-    // control-plane routes are still Node-only), before any port is bound or child spawned.
-    let route_ownership = Arc::new(RouteOwnership::from_env().map_err(std::io::Error::other)?);
-    // Zero-Node invariant: without a hosted Node child nothing else can own the scheduler topology.
-    // Must run before `WiredGatewayRuntime` opens (it reads `topology_owner`).
-    if cfg.enforce_zero_node_topology(route_ownership.needs_node()) {
-        warn!(
-            "KIN_SCHEDULER_TOPOLOGY_OWNER=node ignored: no route needs the hosted Node child \
-             (zero-Node mode), so the scheduler topology owner is forced to rust"
-        );
+    #[cfg(unix)]
+    match gateway_bin::fd_limit::raise_nofile_limit() {
+        Ok(limit) => info!(limit, "open file limit"),
+        Err(e) => warn!(error = %e, "could not raise the open file limit"),
     }
+
+    let cfg = GatewayConfig::from_env()?;
+    // Refuse to start on a mistyped ownership setting or a route Rust cannot serve, before any
+    // port is bound.
+    let route_ownership = Arc::new(RouteOwnership::from_env().map_err(std::io::Error::other)?);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(cfg.worker_threads)
+        // Large prompt scans can make a single poll expensive. Check the
+        // I/O driver between small groups of polls even with a busy run queue.
+        .event_interval(2)
+        // An I/O wakeup from outside this worker must not queue behind a
+        // long local chain of synchronous prompt scans.
+        .global_queue_interval(3)
         .thread_stack_size(8 * 1024 * 1024)
         .thread_name("kin-gw-worker")
         .build()?;
 
-    runtime.block_on(run_gateway(cfg, route_ownership))
+    let result = runtime.block_on(run_gateway(cfg, route_ownership));
+    // A plain drop waits for every blocking task, however long it takes.
+    runtime.shutdown_timeout(RUNTIME_STOP);
+    result
 }
 
 /// `applyPgMigrations` on boot for both roles, like Node's `openDatabaseAsync`: a leader and a
@@ -91,20 +106,6 @@ async fn run_schema_migrations(cfg: &GatewayConfig) -> Result<(), Box<dyn std::e
     Ok(())
 }
 
-// A hosted Node child only starts *after* the embedded scheduler reads its state.
-// Use the shared migration ledger and advisory lock before opening the store; Node
-// then sees an up-to-date schema. Leave external Node and pure proxy mode alone.
-async fn prepare_gateway_schema(
-    cfg: &GatewayConfig,
-    ownership: &RouteOwnership,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let hosted_dataplane = cfg.manage_node && cfg.dataplane_mode != DataplaneMode::Off;
-    if !ownership.needs_node() || ownership.any_control_plane_rust() || hosted_dataplane {
-        run_schema_migrations(cfg).await?;
-    }
-    Ok(())
-}
-
 async fn run_gateway(
     cfg: GatewayConfig,
     route_ownership: Arc<RouteOwnership>,
@@ -113,10 +114,7 @@ async fn run_gateway(
     if cfg.standby_start {
         engine.set_role(scheduler_proto::Role::Standby);
     }
-    let owned_node_types = cfg.dataplane_platforms.owned_node_types();
-    if !owned_node_types.is_empty() {
-        engine.set_dataplane_owned_node_types(&owned_node_types);
-    }
+    engine.set_dataplane_owned_node_types(&DATAPLANE_NODE_TYPES);
 
     let initial_role = if cfg.standby_start {
         GatewayRole::Standby
@@ -145,29 +143,20 @@ async fn run_gateway(
         }
     }
 
-    prepare_gateway_schema(&cfg, &route_ownership).await?;
+    run_schema_migrations(&cfg).await?;
 
     // 1. Wire concrete `gateway-{store,risk,proto,upstream}` runtime and background supervisors.
     let mut wired = match WiredGatewayRuntime::open_with_handover(
         &cfg,
         Arc::clone(&engine),
         Some(Arc::clone(&handover)),
-        route_ownership.any_rust_mounted(),
     )
     .await
     {
         Ok(rt) => Some(rt),
-        Err(e) if cfg.dataplane_mode == DataplaneMode::Off => {
-            warn!(
-                error = %e,
-                "gateway-store unavailable in mode=off; continuing with pure reverse proxy"
-            );
-            None
-        }
         Err(e) => return Err(e.into()),
     };
 
-    let cache_sink = wired.as_ref().map(|w| Arc::clone(&w.cache_sink));
     let dataplane = wired.as_ref().map(|w| w.dataplane.clone());
     let log_sink = wired.as_ref().map(|w| Arc::clone(&w.dataplane.log_sink));
     let billing_auth = wired.as_ref().map(|w| Arc::clone(&w.store.auth));
@@ -177,13 +166,12 @@ async fn run_gateway(
         .as_ref()
         .map(|w| w.background_task_names())
         .unwrap_or_default();
-    let (spec_registry, spec_reload) = match wired.as_ref() {
-        Some(w) => (Arc::clone(&w.spec_registry), w.spec_reload.clone()),
+    let spec_reload = match wired.as_ref() {
+        Some(w) => w.spec_reload.clone(),
         None => {
             let reg = Arc::new(SpecRegistry::new(cfg.project_root.clone()));
             global_spec_registry().store_loaded((*reg.current()).clone());
-            let coord = SpecReloadCoordinator::new(Arc::clone(&reg), None, None);
-            (reg, coord)
+            SpecReloadCoordinator::new(reg, None, None)
         }
     };
 
@@ -191,7 +179,6 @@ async fn run_gateway(
         engine: Arc::clone(&engine),
         handover: Arc::clone(&handover),
         store: wired.as_ref().map(|w| Arc::clone(&w.store)),
-        dataplane_mode: cfg.dataplane_mode,
         worker_threads: cfg.worker_threads,
         background_tasks: Arc::new(bg_tasks.clone()),
     };
@@ -203,70 +190,33 @@ async fn run_gateway(
     #[cfg(unix)]
     let mut sigusr2 = signal(SignalKind::user_defined2())?;
 
-    // 2. Start in-process `scheduler-daemon` UDS server before spawning hosted Node child.
+    // 2. Publish the internal token and start the lease reaper before the HTTP listener binds.
     #[cfg(unix)]
-    let scheduler_host = start_embedded_scheduler_uds_with_all_services(
-        Arc::clone(&engine),
-        cfg.scheduler_socket.clone(),
-        Some(cfg.scheduler_token_file.clone()),
-        Some(cfg.scheduler_cap_file.clone()),
-        cfg.internal_token.clone(),
-        cache_sink,
-        Some(stats_collector.clone()),
-        Some(spec_reload.clone()),
-        Some(Arc::clone(&restoring_flag)),
-        cfg.scheduler_reap_interval_ms,
-    )
-    .await
-    .map_err(std::io::Error::other)?;
-
-    // 3. Spawn hosted Node control-plane child on `127.0.0.1:<node_port>` (stripping FD=9)
-    //    and propagating file-backed `CRAG_PROTOCOL_SPEC_PATH` when present.
-    let spawn_node = cfg.manage_node && route_ownership.needs_node();
-    let node_supervisor = if spawn_node {
-        Some(NodeSupervisor::spawn_with_spec_registry(
-            cfg.clone(),
-            Some(Arc::clone(&spec_registry)),
-        ))
-    } else {
-        None
+    let lease_reaper = {
+        write_secret_file(&cfg.scheduler_token_file, &cfg.internal_token)
+            .map_err(std::io::Error::other)?;
+        remove_stale_scheduler_files(
+            &cfg.data_dir.join("run"),
+            std::env::var("KIN_BG_COLOR").ok().as_deref(),
+        );
+        spawn_lease_reaper(Arc::clone(&engine), cfg.scheduler_reap_interval_ms)
     };
 
-    // Relay Node's `standby-warm` event when booting in blue-green standby mode.
-    if cfg.standby_start {
-        if let Some(sup) = node_supervisor.as_ref() {
-            let mut rx = sup.subscribe_events();
-            tokio::spawn(async move {
-                while let Ok(ev) = rx.recv().await {
-                    if ev.name == "standby-warm" {
-                        println!("{}", ev.raw);
-                        break;
-                    }
-                }
-            });
-        }
-    }
-
-    // 3b. Mount in-process Rust control plane ONLY when at least one control-plane or `other`
-    //     route group is assigned to `rust` (`KIN_CONTROL_PLANE` / `KIN_ROUTE_OWNER_*`).
-    let control_plane = if route_ownership.any_rust_mounted() {
-        if let Some(w) = wired.as_ref() {
-            Some(
-                ControlPlaneRuntime::start(
-                    &cfg,
-                    Arc::clone(&engine),
-                    w,
-                    Arc::clone(&handover),
-                    Arc::clone(&route_ownership),
-                    Arc::clone(&restoring_flag),
-                )
-                .await,
+    // 3b. Mount the in-process control plane.
+    let control_plane = if let Some(w) = wired.as_ref() {
+        Some(
+            ControlPlaneRuntime::start(
+                &cfg,
+                Arc::clone(&engine),
+                w,
+                Arc::clone(&handover),
+                Arc::clone(&route_ownership),
+                Arc::clone(&restoring_flag),
             )
-        } else {
-            warn!("control-plane route group assigned to rust but gateway-store is unavailable");
-            None
-        }
+            .await,
+        )
     } else {
+        warn!("gateway-store is unavailable; the control plane is not mounted");
         None
     };
 
@@ -288,25 +238,18 @@ async fn run_gateway(
     }
 
     // 4. Bind external `:8787` (`PORT`) HTTP/WS gateway listener.
-    let node_addr = format!("{}:{}", cfg.node_host, cfg.node_port);
-    let mut http_state = GatewayHttpState::new(
-        Arc::clone(&handover),
-        cfg.dataplane_mode,
-        node_addr,
-        dataplane,
-    )
-    .with_dataplane_platforms(cfg.dataplane_platforms)
-    .with_rate_limiter(GatewayRateLimiter::new(
-        cfg.rate_capacity,
-        cfg.rate_refill_per_sec,
-        cfg.rate_capacity_explicit,
-    ))
-    .with_max_body_bytes(cfg.max_body_bytes)
-    .with_internal_stats(cfg.internal_token.clone(), stats_collector)
-    .with_spec_reload(cfg.internal_token.clone(), spec_reload)
-    .with_restoring(restoring_flag)
-    .with_runtime_meta(runtime_meta)
-    .with_route_ownership(Arc::clone(&route_ownership));
+    let mut http_state = GatewayHttpState::new(Arc::clone(&handover), dataplane)
+        .with_rate_limiter(GatewayRateLimiter::new(
+            cfg.rate_capacity,
+            cfg.rate_refill_per_sec,
+            cfg.rate_capacity_explicit,
+        ))
+        .with_max_body_bytes(cfg.max_body_bytes)
+        .with_internal_stats(cfg.internal_token.clone(), stats_collector)
+        .with_spec_reload(cfg.internal_token.clone(), spec_reload)
+        .with_restoring(restoring_flag)
+        .with_runtime_meta(runtime_meta)
+        .with_route_ownership(Arc::clone(&route_ownership));
     if let Some(cp) = control_plane.as_ref() {
         http_state = http_state.with_control_plane(Arc::clone(cp));
     }
@@ -316,9 +259,7 @@ async fn run_gateway(
     let listener = tokio::net::TcpListener::bind(addr).await?;
     info!(
         listen = %addr,
-        node_port = cfg.node_port,
-        dataplane_mode = cfg.dataplane_mode.as_str(),
-        topology_owner = cfg.topology_owner.as_str(),
+        dataplane_mode = DATAPLANE_MODE,
         lease_ttl_ms = cfg.scheduler_lease_ttl_ms,
         config_barrier_timeout_ms = cfg.scheduler_config_barrier_timeout_ms,
         reap_interval_ms = cfg.scheduler_reap_interval_ms,
@@ -352,7 +293,7 @@ async fn run_gateway(
         rewrite: false,
         standby: cfg.standby_start,
     }));
-    if cfg.standby_start && !spawn_node {
+    if cfg.standby_start {
         let cp_warm = control_plane.clone();
         tokio::spawn(async move {
             let t0 = Instant::now();
@@ -365,25 +306,6 @@ async fn run_gateway(
         });
     }
 
-    #[cfg(unix)]
-    let company_pipe = if std::env::var("VM2API_COMPANY_PIPE").as_deref() == Ok("1") {
-        if cfg.manage_node
-            || cfg.bluegreen_enabled
-            || control_plane.is_some()
-            || cfg.dataplane_platforms.owned_node_types().len() != 1
-            || !cfg.dataplane_platforms.codex
-            || cfg.topology_owner != gateway_bin::TopologyOwner::Node
-        {
-            return Err("invalid company hybrid ownership".into());
-        }
-        Some(company_hybrid::start(
-            Arc::clone(&handover),
-            billing_auth.clone().ok_or("missing hybrid billing store")?,
-            log_sink.clone().ok_or("missing hybrid log sink")?,
-        ))
-    } else {
-        None
-    };
     let (http_shutdown_tx, http_shutdown_rx) = oneshot::channel::<()>();
     let server_handle = tokio::spawn(async move {
         if let Err(e) = axum::serve(
@@ -399,21 +321,28 @@ async fn run_gateway(
         }
     });
 
+    let mut stop = StopSignals::listen()?;
+    #[cfg(unix)]
+    let rolling = std::env::var("VM2API_ROLLING_CHILD").as_deref() == Ok("container");
     // 5. PID 1 Blue-Green signal loop (`SIGUSR1`, `SIGUSR2`, `SIGHUP`, `SIGTERM`, `SIGINT`).
     #[cfg(unix)]
     {
         let mut sigusr1 = signal(SignalKind::user_defined1())?;
         let mut sighup = signal(SignalKind::hangup())?;
-        let mut sigterm = signal(SignalKind::terminate())?;
-        let mut sigint = signal(SignalKind::interrupt())?;
-        let parent_gone = async move {
-            if let Some(pipe) = company_pipe {
-                let _ = pipe.await;
+        let release = async {
+            if rolling {
+                company_rolling::serve(
+                    addr,
+                    handover.clone(),
+                    billing_auth.clone().unwrap(),
+                    log_sink.clone().unwrap(),
+                )
+                .await;
             } else {
                 std::future::pending::<()>().await;
             }
         };
-        tokio::pin!(parent_gone);
+        tokio::pin!(release);
 
         loop {
             tokio::select! {
@@ -430,7 +359,6 @@ async fn run_gateway(
                     let cp_demote = control_plane.clone();
                     handover
                         .handle_sigusr1_bluegreen(
-                            node_supervisor.as_ref(),
                             log_sink.as_ref(),
                             billing_auth.as_ref(),
                             Some(&engine),
@@ -496,7 +424,6 @@ async fn run_gateway(
                     };
                     let promoted = handover
                         .handle_sigusr2_bluegreen(
-                            node_supervisor.as_ref(),
                             Some(&engine),
                             scheduler_store.as_ref(),
                             &tasks,
@@ -525,7 +452,6 @@ async fn run_gateway(
                     let cp_excl = control_plane.clone();
                     handover
                         .handle_sighup_bluegreen(
-                            node_supervisor.as_ref(),
                             deferred,
                             async move {
                                 match cp_recycle {
@@ -542,126 +468,32 @@ async fn run_gateway(
                         )
                         .await;
                 }
-                _ = async {
-                    tokio::select! {
-                        _ = sigterm.recv() => (),
-                        _ = &mut parent_gone => (),
-                    }
-                } => {
-                    let _ = http_shutdown_tx.send(());
-                    handover.set_shutting_down(true);
-                    let drained = handover
-                        .wait_inflight_drain(handover.shutdown_drain_timeout())
-                        .await;
-                    info!(
-                        drained,
-                        remaining = handover.in_flight_count(),
-                        "gateway in-flight drain complete"
-                    );
-                    if let Some(cp) = control_plane.as_ref() {
-                        cp.shutdown().await;
-                    }
-                    if let Some(w) = wired.as_mut() {
-                        w.stop_background_jobs_graceful(Duration::from_secs(3)).await;
-                    }
-                    handover
-                        .finalize_sigterm_with_persistence(
-                            node_supervisor,
-                            log_sink.as_ref(),
-                            billing_auth.as_ref(),
-                            Some(&engine),
-                            scheduler_store.as_ref(),
-                            observability.as_ref(),
-                        )
-                        .await;
-                    break;
-                }
-                _ = sigint.recv() => {
-                    let _ = http_shutdown_tx.send(());
-                    handover.set_shutting_down(true);
-                    let drained = handover
-                        .wait_inflight_drain(handover.shutdown_drain_timeout())
-                        .await;
-                    info!(
-                        drained,
-                        remaining = handover.in_flight_count(),
-                        "gateway in-flight drain complete"
-                    );
-                    if let Some(cp) = control_plane.as_ref() {
-                        cp.shutdown().await;
-                    }
-                    if let Some(w) = wired.as_mut() {
-                        w.stop_background_jobs_graceful(Duration::from_secs(3)).await;
-                    }
-                    handover
-                        .finalize_sigterm_with_persistence(
-                            node_supervisor,
-                            log_sink.as_ref(),
-                            billing_auth.as_ref(),
-                            Some(&engine),
-                            scheduler_store.as_ref(),
-                            observability.as_ref(),
-                        )
-                        .await;
-                    break;
-                }
+                () = &mut release => break,
+                () = stop.recv() => break,
             }
         }
-        scheduler_host.shutdown().await;
     }
-
     #[cfg(not(unix))]
+    stop.recv().await;
+
+    graceful_shutdown(
+        &handover,
+        &engine,
+        control_plane.as_ref(),
+        wired.as_mut(),
+        http_shutdown_tx,
+        server_handle,
+        &mut stop,
+    )
+    .await;
+    #[cfg(unix)]
+    lease_reaper.abort();
+    #[cfg(unix)]
+    if rolling
+        && let Some(w) = wired.as_ref()
+        && !company_rolling::settled(&handover, &w.store.auth, w.dataplane.log_sink.as_ref()).await
     {
-        let _ = tokio::signal::ctrl_c().await;
-        let _ = http_shutdown_tx.send(());
-        handover.set_shutting_down(true);
-        let _ = handover
-            .wait_inflight_drain(handover.shutdown_drain_timeout())
-            .await;
-        if let Some(w) = wired.as_mut() {
-            w.stop_background_jobs_graceful(Duration::from_secs(3))
-                .await;
-        }
-        handover
-            .finalize_sigterm_with_persistence(
-                node_supervisor,
-                log_sink.as_ref(),
-                billing_auth.as_ref(),
-                Some(&engine),
-                scheduler_store.as_ref(),
-                observability.as_ref(),
-            )
-            .await;
+        return Err("unconfirmed billing during rolling shutdown".into());
     }
-
-    let _ = server_handle.await;
     Ok(())
-}
-
-#[cfg(test)]
-mod startup_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn hosted_node_cannot_skip_a_failed_schema_check_before_hydration() {
-        let ownership = RouteOwnership::embedded_default();
-        let mut cfg = GatewayConfig {
-            // Invalid locally: no DB, child process or network access required.
-            database_url: Some("postgresql://[invalid".into()),
-            manage_node: true,
-            ..Default::default()
-        };
-        for mode in [DataplaneMode::Anthropic, DataplaneMode::All] {
-            cfg.dataplane_mode = mode;
-            for standby in [false, true] {
-                cfg.standby_start = standby;
-                assert!(prepare_gateway_schema(&cfg, &ownership).await.is_err());
-            }
-        }
-        cfg.dataplane_mode = DataplaneMode::Off;
-        prepare_gateway_schema(&cfg, &ownership).await.unwrap();
-        cfg.dataplane_mode = DataplaneMode::All;
-        cfg.manage_node = false;
-        prepare_gateway_schema(&cfg, &ownership).await.unwrap();
-    }
 }

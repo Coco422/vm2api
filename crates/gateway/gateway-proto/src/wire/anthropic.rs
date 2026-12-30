@@ -46,7 +46,9 @@ use crate::inbound::{
     verify_official_claude_code_detailed,
 };
 use crate::spec::current_spec;
-use crate::wire::{InboundParser, RenderedClientResponse, WireError};
+use crate::wire::{
+    InboundParser, RenderedClientResponse, WireError, parse_inline_document_resource,
+};
 use bytes::Bytes;
 use compact_str::CompactString;
 use facts::{
@@ -101,6 +103,8 @@ pub fn anthropic_signature_owner_key(raw: &str) -> Option<String> {
     Some(hex_encode_lower(&digest)[..32].to_owned())
 }
 
+pub const FOREIGN_ANTHROPIC_SIG_OWNER: &str = "__foreign__";
+
 /// Binds an upstream Anthropic `thinking.signature` or `redacted_thinking.data` payload to its
 /// issuing `account_id` without mutating wire signature bytes (#69 #2).
 pub fn record_anthropic_signature_owner(raw_sig_or_data: &str, account_id: &str) {
@@ -127,6 +131,16 @@ pub fn record_anthropic_signature_owner(raw_sig_or_data: &str, account_id: &str)
             }
             guard.order.push_back(key);
         }
+    }
+}
+
+/// Marks an unowned inbound Anthropic `thinking.signature` as foreign after an upstream
+/// `400 Invalid signature in thinking` rejection so follow-up turns in `compat` mode
+/// proactively replace it without repeating the 400 roundtrip, while never overwriting
+/// an already-recorded real account owner.
+pub fn record_foreign_anthropic_signature_if_unknown(raw_sig_or_data: &str) {
+    if lookup_anthropic_signature_owner(raw_sig_or_data).is_none() {
+        record_anthropic_signature_owner(raw_sig_or_data, FOREIGN_ANTHROPIC_SIG_OWNER);
     }
 }
 
@@ -716,6 +730,16 @@ impl AnthropicWireParser {
         headers: &HeaderMap,
         count_tokens: bool,
     ) -> Result<RoutingFacts, WireError> {
+        self.extract_facts_and_cch(raw, headers, count_tokens)
+            .map(|(facts, _)| facts)
+    }
+
+    pub(crate) fn extract_facts_and_cch(
+        &self,
+        raw: &[u8],
+        headers: &HeaderMap,
+        count_tokens: bool,
+    ) -> Result<(RoutingFacts, Option<bool>), WireError> {
         let is_count = count_tokens || is_count_tokens_header(headers);
         extract_anthropic_facts_streaming(raw, headers, is_count)
     }
@@ -1998,7 +2022,7 @@ fn parse_anthropic_messages(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let (output_text, attachments) =
-                extract_anthropic_tool_result_content(mobj.get("content"));
+                extract_anthropic_tool_result_content(mobj.get("content"))?;
             let msg_cc = parse_cache_control_mark(mobj.get("cache_control"));
             req.items.push(FlatItem {
                 turn_index: 0,
@@ -2436,13 +2460,15 @@ fn extract_origin_account_from_block_or_sig(
     lookup_anthropic_signature_owner(sig_str)
 }
 
-fn extract_anthropic_tool_result_content(content: Option<&Value>) -> (String, Vec<FlatMedia>) {
+fn extract_anthropic_tool_result_content(
+    content: Option<&Value>,
+) -> Result<(String, Vec<FlatMedia>), WireError> {
     let Some(val) = content else {
-        return (String::new(), Vec::new());
+        return Ok((String::new(), Vec::new()));
     };
     match val {
-        Value::Null => (String::new(), Vec::new()),
-        Value::String(s) => (s.clone(), Vec::new()),
+        Value::Null => Ok((String::new(), Vec::new())),
+        Value::String(s) => Ok((s.clone(), Vec::new())),
         Value::Array(arr) => {
             let mut texts = Vec::new();
             let mut attachments = Vec::new();
@@ -2473,11 +2499,15 @@ fn extract_anthropic_tool_result_content(content: Option<&Value>) -> (String, Ve
                     if let Some(media) = parse_anthropic_media_block(kind, obj) {
                         attachments.push(media);
                     }
+                } else if matches!(btype, "resource" | "resource_link") {
+                    if let Some(media) = parse_inline_document_resource(obj)? {
+                        attachments.push(media);
+                    }
                 }
             }
-            (texts.join("\n"), attachments)
+            Ok((texts.join("\n"), attachments))
         }
-        other => (other.to_string(), Vec::new()),
+        other => Ok((other.to_string(), Vec::new())),
     }
 }
 
@@ -2784,6 +2814,20 @@ fn parse_anthropic_content_block(
                 });
             }
         }
+        "resource" | "resource_link" => {
+            if let Some(media) = parse_inline_document_resource(bobj)? {
+                req.items.push(FlatItem {
+                    turn_index: 0,
+                    role,
+                    block: FlatBlock::Media(media),
+                    block_boundary: true,
+                    cache_ttl,
+                    cache_scope,
+                    is_system_context: false,
+                    readonly_protected: true,
+                });
+            }
+        }
         "tool_use" => {
             let call_id = bobj
                 .get("id")
@@ -2874,6 +2918,11 @@ fn parse_anthropic_content_block(
                                 if let Some(m) =
                                     parse_anthropic_media_block(MediaKind::Document, pobj)
                                 {
+                                    attachments.push(m);
+                                }
+                            }
+                            "resource" | "resource_link" => {
+                                if let Some(m) = parse_inline_document_resource(pobj)? {
                                     attachments.push(m);
                                 }
                             }

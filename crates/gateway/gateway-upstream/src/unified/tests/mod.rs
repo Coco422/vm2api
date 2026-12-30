@@ -7,6 +7,7 @@ mod gemini_policy_and_tools;
 mod session_identity_and_codex;
 mod streaming_and_tail;
 mod support;
+mod thinking_signature_repair;
 
 #[test]
 fn draft_has_video_detects_video_from_every_inbound_wire_shape() {
@@ -34,6 +35,11 @@ fn keepalive_pre_commit_deadline_covers_the_whole_gemini_first_byte_budget() {
 }
 
 #[test]
+fn keepalive_pre_commit_deadline_covers_openai_first_byte_budget_and_ingress() {
+    streaming_and_tail::keepalive_pre_commit_deadline_covers_openai_first_byte_budget_and_ingress();
+}
+
+#[test]
 fn responses_encoders_use_codex_keepalive_event_only_for_codex_user_agents() {
     streaming_and_tail::responses_encoders_use_codex_keepalive_event_only_for_codex_user_agents();
 }
@@ -43,9 +49,9 @@ fn committed_stream_log_distinguishes_timeouts_from_other_truncation() {
     streaming_and_tail::committed_stream_log_distinguishes_timeouts_from_other_truncation();
 }
 
-#[test]
-fn streaming_encode_entry_emits_text_tail_before_tool_use_block() {
-    streaming_and_tail::streaming_encode_entry_emits_text_tail_before_tool_use_block();
+#[tokio::test]
+async fn streaming_encode_entry_emits_text_tail_before_tool_use_block() {
+    streaming_and_tail::streaming_encode_entry_emits_text_tail_before_tool_use_block().await;
 }
 
 #[test]
@@ -176,8 +182,13 @@ async fn execute_unified_non_2xx_429_retry_after_triggers_timed_cooldown_and_rec
 }
 
 #[tokio::test]
-async fn execute_unified_keep_session_home_slot_busy_waits_emits_529_and_never_switches() {
-    failover_and_routing::execute_unified_keep_session_home_slot_busy_waits_emits_529_and_never_switches().await;
+async fn execute_unified_crag_local_gate_429_parks_the_slot_and_switches_in_request() {
+    failover_and_routing::execute_unified_crag_local_gate_429_parks_the_slot_and_switches_in_request().await;
+}
+
+#[tokio::test]
+async fn execute_unified_keep_session_home_slot_busy_waits_emits_429_and_never_switches() {
+    failover_and_routing::execute_unified_keep_session_home_slot_busy_waits_emits_429_and_never_switches().await;
 }
 
 #[tokio::test]
@@ -384,6 +395,11 @@ async fn gemini_429_stop_loss_stalled_risk_store_respects_pre_commit_deadline() 
 }
 
 #[tokio::test]
+async fn upstream_refusals_pause_the_account_only_when_switched_on() {
+    failover_and_routing::upstream_refusals_pause_the_account_only_when_switched_on().await;
+}
+
+#[tokio::test]
 async fn upstream_refusal_stalled_risk_store_retains_inflight_token_and_respects_deadline() {
     failover_and_routing::upstream_refusal_stalled_risk_store_retains_inflight_token_and_respects_deadline().await;
 }
@@ -541,4 +557,19 @@ fn caller_path_facts_reach_crag_in_every_prompt_mode_and_are_never_synthesized()
 #[test]
 fn bare_cwd_in_code_fences_or_unclosed_env_is_not_a_working_directory() {
     caller_paths_4806::bare_cwd_in_code_fences_or_unclosed_env_is_not_a_working_directory();
+}
+
+#[tokio::test]
+async fn home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_turn() {
+    caller_paths_4806::home_path_unify_e2e_crag_windows_wsl_macos_linux_and_multi_turn().await;
+}
+
+#[tokio::test]
+async fn home_path_unify_e2e_codex_incremental_gemini_and_api_direct_exempt() {
+    caller_paths_4806::home_path_unify_e2e_codex_incremental_gemini_and_api_direct_exempt().await;
+}
+
+#[tokio::test]
+async fn home_path_unify_e2e_six_bug_regressions() {
+    caller_paths_4806::home_path_unify_e2e_six_bug_regressions().await;
 }

@@ -13,7 +13,6 @@
 //!   sticky sessions, daily session gate, thinking owners, evidence files, notify audit). F4/F5
 //!   writes return `vm2_core::Committed<T>` carrying the invalidation Node's
 //!   `onDbTablesMutated` would have sent ([`cache::table_prefixes`]).
-//! - [`log_writer`]: usage / attempt / debug batch writer, one lane per request id.
 //! - [`flushers`]: billing, quota, JEV usage and credential-lifecycle batch writers.
 //! - [`usage_logs_view`]: keyset-paginated `usage_logs` reads for the log page.
 //!
@@ -31,7 +30,6 @@ pub mod config;
 pub mod error;
 pub mod flushers;
 pub mod jscompat_local;
-pub mod log_writer;
 pub mod loose;
 pub mod migrations;
 pub mod pool;
@@ -41,6 +39,7 @@ pub mod sql_split;
 pub mod time;
 pub mod usage_health;
 pub mod usage_logs_view;
+mod uuid;
 
 pub use error::{Result, StoreError};
 
@@ -62,6 +61,8 @@ pub struct Caches {
     pub group_rate: Arc<TypedCache<f64>>,
     pub api_key_auth: Arc<TypedCache<ApiKeyRecord>>,
     pub pool_policy: Arc<TypedCache<Option<String>>>,
+    /// Usage a Codex lifecycle misses on its own row, by lifecycle id.
+    pub lifecycle_recovery: Arc<TypedCache<repos::credential_lifecycles::Recovered>>,
 }
 
 pub(crate) struct StoreInner {
@@ -72,9 +73,7 @@ pub(crate) struct StoreInner {
     pub secret: SecretBox,
     pub guards: Arc<repos::refusal_guards::GuardSnapshotCell>,
     pub jev_next_prune_at: std::sync::atomic::AtomicI64,
-    pub panel_sessions_last_prune_at: std::sync::atomic::AtomicI64,
     pub direct_links: repos::cluster_nodes::DirectLinksCache,
-    pub thinking_owners: repos::thinking_owners::OwnerCaches,
 }
 
 /// Cheap-to-clone handle shared by every repository.
@@ -106,6 +105,10 @@ impl Store {
                 hub.config.api_key_ttl_ms.clamp(1_000, 15_000),
             ),
             pool_policy: hub.domain(cache::POOL_POLICY_PREFIX, cache::POOL_TTL_MS),
+            lifecycle_recovery: hub.domain(
+                cache::LIFECYCLE_RECOVERY_PREFIX,
+                cache::LIFECYCLE_RECOVERY_TTL_MS,
+            ),
         };
         let guards = Arc::new(repos::refusal_guards::GuardSnapshotCell::default());
         {
@@ -130,9 +133,7 @@ impl Store {
                 secret,
                 guards,
                 jev_next_prune_at: std::sync::atomic::AtomicI64::new(0),
-                panel_sessions_last_prune_at: std::sync::atomic::AtomicI64::new(i64::MIN / 2),
                 direct_links: Default::default(),
-                thinking_owners: Default::default(),
             }),
         }
     }
@@ -205,9 +206,6 @@ impl Store {
     pub fn vm_pools(&self) -> repos::vm_pools::VmPoolsRepo {
         repos::vm_pools::VmPoolsRepo::new(self.clone())
     }
-    pub fn panel_sessions(&self) -> repos::panel_sessions::PanelSessionsRepo {
-        repos::panel_sessions::PanelSessionsRepo::new(self.clone())
-    }
     pub fn plugins(&self) -> repos::plugins::PluginsRepo {
         repos::plugins::PluginsRepo::new(self.clone())
     }
@@ -247,9 +245,6 @@ impl Store {
     pub fn backup_records(&self) -> repos::backup_records::BackupRecordsRepo {
         repos::backup_records::BackupRecordsRepo::new(self.clone())
     }
-    pub fn redeem_codes(&self) -> repos::redeem_codes::RedeemCodesRepo {
-        repos::redeem_codes::RedeemCodesRepo::new(self.clone())
-    }
     pub fn vms(&self) -> repos::vms::VmsRepo {
         repos::vms::VmsRepo::new(self.clone())
     }
@@ -267,20 +262,14 @@ impl Store {
     pub fn credential_lifecycles(&self) -> repos::credential_lifecycles::CredentialLifecyclesRepo {
         repos::credential_lifecycles::CredentialLifecyclesRepo::new(self.clone())
     }
-    pub fn sticky_sessions(&self) -> repos::sticky_sessions::StickySessionsRepo {
-        repos::sticky_sessions::StickySessionsRepo::new(self.clone())
-    }
-    pub fn daily_session_gate(&self) -> repos::daily_session_gate::DailySessionGateRepo {
-        repos::daily_session_gate::DailySessionGateRepo::new(self.clone())
-    }
-    pub fn thinking_owners(&self) -> repos::thinking_owners::ThinkingOwnersRepo {
-        repos::thinking_owners::ThinkingOwnersRepo::new(self.clone())
-    }
     pub fn notify_audit(&self) -> repos::notify_audit::NotifyAuditRepo {
         repos::notify_audit::NotifyAuditRepo::new(self.clone())
     }
     pub fn evidence_files(&self) -> repos::evidence_files::EvidenceFilesRepo {
         repos::evidence_files::EvidenceFilesRepo::new(self.clone())
+    }
+    pub fn remediation(&self) -> repos::remediation::RemediationRepo {
+        repos::remediation::RemediationRepo::new(self.clone())
     }
     /// The scrolling usage-log view (`UsageLogsView`; `None` = default muted classes `['auth']`).
     pub fn usage_logs_view(&self, muted: Option<Vec<String>>) -> usage_logs_view::UsageLogsView {

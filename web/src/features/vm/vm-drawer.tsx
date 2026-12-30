@@ -6,7 +6,7 @@ import { ChevronDown, ChevronUp, ExternalLink } from 'lucide-react'
 import { toast } from 'sonner'
 import {
   credEndpointLabel,
-  credentialRegistrationOf,
+  credEndpointOf,
   credTypeLabel,
   credTypeOf,
 } from '@/lib/cred-type'
@@ -36,6 +36,7 @@ import {
   slotCodeOf,
   slotCustomName,
   slotListName,
+  vmHasAccount,
 } from '@/lib/vm-kind'
 import {
   credExpiry,
@@ -105,11 +106,13 @@ import {
 } from './vm-brief-model'
 import {
   HealthPulse,
+  KernelTag,
   LeftTrack,
   RATE_FG,
   SlotActionButton,
   StateMark,
   TierBadge,
+  UsageLegend,
   type OpenSlot,
   type SlotSection,
 } from './vm-brief-parts'
@@ -123,6 +126,7 @@ import {
   type WindowReadout,
 } from './vm-rack-model'
 import { VmSchedulingBlock } from './vm-scheduling'
+import { vmOpenButton } from './vm-tree-model'
 import { useCloseGuard, useWriteBusy } from './vm-write-guard'
 import { windowTiming } from './window-timing'
 
@@ -376,7 +380,7 @@ function WindowRow({ w, now }: { w: WindowReadout; now: number }) {
         )}
       </div>
       <div className='bar'>
-        <LeftTrack left={left} />
+        <LeftTrack left={left} week={w.key === '7d'} />
         {left != null && t.elapsedPct != null ? (
           <em
             style={{ left: `${100 - t.elapsedPct}%` }}
@@ -469,6 +473,7 @@ function QuotaSection({ vm, now }: { vm: Vm; now: number }) {
           {windows.map((w) => (
             <WindowRow key={w.key} w={w} now={now} />
           ))}
+          {windows.length ? <UsageLegend /> : null}
           {quota.weeklyOnly ? (
             <p className='ve-note mt-1'>仅周额度：该账号没有 5H 窗口。</p>
           ) : null}
@@ -691,7 +696,9 @@ function GeminiSection({ vm, now }: { vm: Vm; now: number }) {
             : '尚未拉取模型'}
         </Item>
         <Item label='认证方式'>
-          {env.auth_method === 'api_key' ? 'API Key，按量计费' : 'OAuth'}
+          {env.auth_method === 'api_key'
+            ? 'API Key（已停用，请改用 API 渠道）'
+            : 'OAuth'}
         </Item>
         <Item label='最近测试'>
           {status.inference.text}
@@ -975,7 +982,7 @@ function CostSection({ vm }: { vm: Vm }) {
     rows.splice(1, 1)
   const perReq = week.req > 0 && week.cost > 0 ? week.cost / week.req : null
   return (
-    <Section title='成本' note='官方价估算 · 网关外用量不计'>
+    <Section title='成本' note='实扣 · 网关外用量不计'>
       <table className='ve-ct'>
         <thead>
           <tr>
@@ -1048,19 +1055,25 @@ function AccountSection({ vm, now }: { vm: Vm; now: number }) {
               {type === 'none'
                 ? '无凭证'
                 : [
-                    ...new Set([
-                      credEndpointLabel(credentialRegistrationOf(vm)),
-                      type === 'apikey' ? 'API Key' : credTypeLabel(type),
-                    ]),
-                  ].join(' · ')}
+                    credEndpointLabel(credEndpointOf(vm)),
+                    type === 'apikey'
+                      ? 'API Key'
+                      : type === 'oauth' || type === 'siwc'
+                        ? null
+                        : credTypeLabel(type),
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
             </Item>
             <Item label='令牌'>
-              Access {vm.has_token ? '已写入' : '-'} · Refresh{' '}
-              {vm.has_refresh ? '已绑定' : '-'}
+              Access {vmHasAccount(vm) ? '已写入' : '-'} · Refresh{' '}
+              {vm.has_refresh || vm.siwc ? '已绑定' : '-'}
             </Item>
             <Item label='凭证过期'>
               <StatusMark tone={credExpiry(vm)} />
-              <span className='ve-3'>{fmtExpiresAt(vm.expires_at)}</span>
+              <span className='ve-3'>
+                {fmtExpiresAt(vm.siwc ? vm.siwc.expires_at : vm.expires_at)}
+              </span>
             </Item>
           </>
         )}
@@ -1130,7 +1143,7 @@ function ActionsSection({ vm }: { vm: Vm }) {
   const perms = useVmPerms(actions.perms)
   const items = slotMenuGroups(vm, actions, perms).flat()
   return (
-    <Section title='全部操作' extra={<FullPageButton vm={vm} />}>
+    <Section title='全部操作' name='actions' extra={<FullPageButton vm={vm} />}>
       {[false, true].map((destructive) => (
         <div key={String(destructive)} className='ve-acts'>
           {items
@@ -1166,10 +1179,13 @@ export function VmDrawerHead({
   vm,
   now,
   onOpen,
+  actionInFoot = false,
 }: {
   vm: Vm
   now: number
   onOpen: OpenSlot
+  /** 手机面板把该做的那一步固定在底部，这里就不再放。 */
+  actionInFoot?: boolean
 }) {
   const actions = useVmActions()
   const perms = useVmPerms(actions.perms)
@@ -1217,7 +1233,10 @@ export function VmDrawerHead({
             <small>{detail}</small>
           ) : null}
         </span>
-        {action.kind === 'switch' || action.kind === 'occupancy' ? null : (
+        <KernelTag vm={vm} />
+        {actionInFoot ||
+        action.kind === 'switch' ||
+        action.kind === 'occupancy' ? null : (
           <SlotActionButton vm={vm} action={action} onOpen={onOpen} />
         )}
       </div>
@@ -1246,11 +1265,14 @@ export function VmDrawerBody({
   vm,
   now,
   section,
+  lead,
 }: {
   vm: Vm
   now: number
   /** 打开后直接停在这一段。 */
   section?: SlotSection
+  /** 手机面板跟着正文一起滚动的开头；传了就把额度提到健康前面。 */
+  lead?: ReactNode
 }) {
   // 只读视图只看额度、平台诊断和成本，其余各段都是运维信息和写操作。
   const readOnly = useVmActions().readOnly === true
@@ -1263,11 +1285,13 @@ export function VmDrawerBody({
   }, [section])
   return (
     <div ref={ref} className='ve-body'>
-      {readOnly ? null : <HealthSection vm={vm} />}
+      {lead}
+      {readOnly || lead ? null : <HealthSection vm={vm} />}
       <QuotaSection vm={vm} now={now} />
+      {!readOnly && lead ? <HealthSection vm={vm} /> : null}
       {vm.gemini ? (
         <GeminiSection vm={vm} now={now} />
-      ) : isCodexVm(vm) ? (
+      ) : vm.siwc ? null : isCodexVm(vm) ? (
         <OpenAiSection vm={vm} now={now} />
       ) : (
         <ClaudeSection vm={vm} now={now} />
@@ -1373,11 +1397,7 @@ export function VmDrawer({
         onCloseAutoFocus={(e) => {
           e.preventDefault()
           if (!shown) return
-          document
-            .querySelector<HTMLElement>(
-              `[data-vm-open="${CSS.escape(shown.id)}"]`
-            )
-            ?.focus({ preventScroll: true })
+          vmOpenButton(shown.id)?.focus({ preventScroll: true })
         }}
       >
         {shown ? (

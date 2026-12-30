@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, type ReactNode } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   createFileRoute,
@@ -10,6 +10,7 @@ import { useAuthStore } from '@/stores/auth-store'
 import { ApiError } from '@/lib/api'
 import { resetPanelQuerySession } from '@/lib/query-session'
 import { hasSession } from '@/lib/session'
+import { useIsMobile } from '@/hooks/use-mobile'
 import { AuthenticatedLayout } from '@/components/layout/authenticated-layout'
 import {
   CardGridSkeleton,
@@ -20,13 +21,56 @@ import { AuthenticatedError } from '@/features/auth/authenticated-route-shell'
 import { PanelCapabilitiesProvider } from '@/features/auth/capabilities'
 import { meQueryOptions } from '@/features/auth/queries'
 import { guardPanelRoute } from '@/features/auth/route-guard'
-import { TenantAccountDialog } from '@/features/company/tenant-account-dialog'
 import { FleetActions } from '@/features/fleet/fleet-actions'
-import { onboardingQueryOptions } from '@/features/welcome/queries'
+
+const MobileHeader = lazy(() =>
+  import('@/features/mobile/mobile-shell').then((m) => ({
+    default: m.MobileHeader,
+  }))
+)
+const MobileNav = lazy(() =>
+  import('@/features/mobile/mobile-shell').then((m) => ({
+    default: m.MobileNav,
+  }))
+)
+
+/** 手机上换成精简顶栏和底部导航；电脑上不下载这部分代码。 */
+function PanelLayout({
+  actions,
+  children,
+}: {
+  actions?: ReactNode
+  children?: ReactNode
+}) {
+  const isMobile = useIsMobile()
+  return (
+    <AuthenticatedLayout
+      headerActions={actions}
+      header={
+        isMobile ? (
+          <Suspense
+            fallback={<div className='h-(--app-header-height) shrink-0' />}
+          >
+            <MobileHeader actions={actions} />
+          </Suspense>
+        ) : undefined
+      }
+      bottomNav={
+        isMobile ? (
+          <Suspense fallback={null}>
+            <MobileNav />
+          </Suspense>
+        ) : undefined
+      }
+    >
+      {children}
+    </AuthenticatedLayout>
+  )
+}
 
 function AuthenticatedPending() {
   return (
-    <AuthenticatedLayout>
+    <PanelLayout>
       <main
         id='main-content'
         tabIndex={-1}
@@ -37,7 +81,7 @@ function AuthenticatedPending() {
         <CardGridSkeleton cards={4} />
         <SectionSkeleton rows={4} />
       </main>
-    </AuthenticatedLayout>
+    </PanelLayout>
   )
 }
 
@@ -81,41 +125,25 @@ function Authenticated() {
   })
   const meQuery = useQuery(meQueryOptions())
   const isAdmin = meQuery.data?.role === 'admin'
-  const onboarding = useQuery(onboardingQueryOptions())
-  const [accountOpen, setAccountOpen] = useState(false)
   const setMe = useAuthStore((s) => s.setMe)
   const signOut = useAuthStore((s) => s.signOut)
-  const sessionExpired =
-    meQuery.error instanceof ApiError && meQuery.error.status === 401
   useEffect(() => {
     if (meQuery.data) setMe(meQuery.data)
   }, [meQuery.data, setMe])
   useEffect(() => {
-    if (sessionExpired) {
+    if (meQuery.error instanceof ApiError && meQuery.error.status === 401) {
       signOut()
       void resetPanelQuerySession(queryClient)
       navigate({ to: '/login' })
     }
   }, [meQuery.error, signOut, queryClient, navigate])
-  const needsGuide =
-    onboarding.data?.role !== 'user' && onboarding.data?.guide_used === false
-  useEffect(() => {
-    if (needsGuide && !sessionExpired) {
-      void navigate({ to: '/welcome', search: { setup: true }, replace: true })
-    }
-  }, [needsGuide, sessionExpired, navigate])
-  if (sessionExpired) {
+  if (meQuery.error instanceof ApiError && meQuery.error.status === 401) {
     return null
   }
-  const me = meQuery.data
-  const canManageAccount = me?.capabilities?.includes('account.manage')
   return (
     <PanelCapabilitiesProvider>
-      <AuthenticatedLayout
-        onAccountSettings={
-          canManageAccount ? () => setAccountOpen(true) : undefined
-        }
-        headerActions={
+      <PanelLayout
+        actions={
           onKernelPage ? null : (
             <FleetActions
               onRefresh={
@@ -131,12 +159,6 @@ function Authenticated() {
           )
         }
       />
-      {me && accountOpen && canManageAccount && (
-        <TenantAccountDialog
-          currentUsername={me.user}
-          onClose={() => setAccountOpen(false)}
-        />
-      )}
     </PanelCapabilitiesProvider>
   )
 }

@@ -6,18 +6,20 @@ use gateway_upstream::{
 };
 use std::collections::BTreeMap;
 
-fn valid_image(data: &str) -> Option<&'static str> {
+fn valid_image(data: &str, allow_gif: bool) -> Option<&'static str> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data)
         .ok()?;
     if bytes.len() > DEFAULT_MAX_REMOTE_IMAGE_BYTES {
         return None;
     }
-    let mime = super::super::image_params::detect_image_magic_mime(&bytes, false).ok()?;
+    let mime = super::super::image_params::detect_image_magic_mime(&bytes, allow_gif).ok()?;
     validate_image_dimensions(&bytes, DEFAULT_MAX_IMAGE_DIMENSION_PX).ok()?;
     match mime {
         "image/png" if bytes.ends_with(b"IEND\xaeB`\x82") => Some(mime),
         "image/jpeg" if bytes.ends_with(&[0xff, 0xd9]) => Some(mime),
+        // The last block's terminator, then the GIF trailer.
+        "image/gif" if bytes.ends_with(&[0x00, 0x3b]) => Some(mime),
         "image/webp"
             if u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?) as usize + 8
                 == bytes.len() =>
@@ -37,7 +39,7 @@ pub(super) fn validate_references(body: &Value) -> Option<()> {
     {
         let url = entry.as_str().or_else(|| entry["image_url"].as_str())?;
         let (mime, data) = url.strip_prefix("data:")?.split_once(";base64,")?;
-        if valid_image(data)? != mime {
+        if valid_image(data, false)? != mime {
             return None;
         }
     }
@@ -64,7 +66,7 @@ fn clean_label(value: &str) -> String {
     label
 }
 
-fn log_content_type(headers: &HeaderMap) -> &str {
+pub(in crate::p2_routes) fn media_type(headers: &HeaderMap) -> &str {
     // Parameters can contain arbitrary strings (e.g. multipart boundaries).
     let mime = headers
         .get(header::CONTENT_TYPE)
@@ -137,7 +139,7 @@ impl From<&'static str> for Rejection {
     }
 }
 
-fn check_envelope(v: &Value, model: &str, allow_codex_label: bool) -> Result<(), &'static str> {
+fn check_result(v: &Value) -> Result<(), &'static str> {
     if v["type"].as_str().is_some_and(failure) {
         return Err("failure_event");
     }
@@ -159,6 +161,11 @@ fn check_envelope(v: &Value, model: &str, allow_codex_label: bool) -> Result<(),
     {
         return Err("invalid_envelope");
     }
+    Ok(())
+}
+
+fn check_envelope(v: &Value, model: &str, allow_codex_label: bool) -> Result<(), &'static str> {
+    check_result(v)?;
     if let Some(reported) = v.get("model") {
         let name = reported.as_str().ok_or("invalid_model_type")?;
         if allow_codex_label && name == "gpt-image-2-codex" {
@@ -194,7 +201,7 @@ fn product(row: &Value) -> Option<&str> {
     match (row.get("b64_json"), row.get("url")) {
         (Some(v), None) => {
             let b64 = v.as_str()?;
-            valid_image(b64)?;
+            valid_image(b64, true)?;
             Some(b64)
         }
         (None, Some(v)) => {
@@ -271,6 +278,72 @@ pub(super) fn validate_json(payload: &mut Value, model: &str, n: u32) -> Result<
     }
     payload["data"] = Value::Array(rows);
     Ok(())
+}
+
+pub(in crate::p2_routes) fn has_completed_images(payload: &Value) -> bool {
+    check_result(payload).is_ok()
+        && payload["data"].as_array().is_some_and(|rows| {
+            !rows.is_empty()
+                && rows
+                    .iter()
+                    .all(|row| check_result(row).is_ok() && product(row).is_some())
+        })
+}
+
+pub(in crate::p2_routes) fn render_json_stream(
+    mut payload: Value,
+    kind: &str,
+) -> Result<(Vec<u8>, Vec<usize>), Response> {
+    let name = if kind == "edits" {
+        "image_edit.completed"
+    } else {
+        "image_generation.completed"
+    };
+    let prefix = format!("event: {name}\ndata: ");
+    let Value::Array(rows) = payload["data"].take() else {
+        return Err(broken());
+    };
+    let count = rows.len();
+    // Deduplication can shift a row onto an explicit index already in use.
+    let reserved: Vec<_> = rows
+        .iter()
+        .filter_map(|row| row.get("output_index").or_else(|| row.get("index")))
+        .filter_map(Value::as_u64)
+        .collect();
+    let mut available = (0..count as u64).filter(|i| !reserved.contains(i));
+    let mut output = Vec::new();
+    let mut boundaries = Vec::with_capacity(count);
+    for (index, mut row) in rows.into_iter().enumerate() {
+        let event = row.as_object_mut().ok_or_else(broken)?;
+        event.insert("type".into(), name.into());
+        if !event.contains_key("index")
+            && !event.contains_key("output_index")
+            && !event.contains_key("id")
+        {
+            event.insert(
+                "output_index".into(),
+                available.next().ok_or_else(broken)?.into(),
+            );
+        }
+        if let Some(created) = payload.get("created") {
+            event.entry("created_at").or_insert_with(|| created.clone());
+        }
+        for field in ["size", "quality", "background", "output_format"] {
+            if let Some(value) = payload.get(field) {
+                event.entry(field).or_insert_with(|| value.clone());
+            }
+        }
+        // The JSON envelope reports usage for the whole request.
+        event.remove("usage");
+        if index + 1 == count && !payload["usage"].is_null() {
+            event.insert("usage".into(), payload["usage"].take());
+        }
+        output.extend_from_slice(prefix.as_bytes());
+        serde_json::to_writer(&mut output, event).map_err(|_| broken())?;
+        output.extend_from_slice(b"\n\n");
+        boundaries.push(output.len());
+    }
+    Ok((output, boundaries))
 }
 
 #[derive(Default)]
@@ -391,7 +464,7 @@ impl EventReader {
     pub(super) fn new(body: CodexBodyStream, headers: &HeaderMap) -> Self {
         Self {
             decoder: Utf8SseFrameDecoder::new(MAX_ACTION_RESPONSE_BYTES),
-            content_type: log_content_type(headers).to_owned(),
+            content_type: media_type(headers).to_owned(),
             events: ImageEvents::default(),
             remaining: MAX_ACTION_RESPONSE_BYTES,
             body,
@@ -447,37 +520,47 @@ pub(super) async fn read_sse(
     Ok((reader.events.output, reader.events.boundaries))
 }
 
-/// At most one unacknowledged batch. An upstream failure invalidates even previously
-/// written products, while a downstream cancellation retains the confirmed subset.
+/// At most one unacknowledged batch. An upstream failure, a timeout and a downstream
+/// cancellation all retain, and charge, the images confirmed as written.
 pub(super) async fn stream_fixed(
     mut reader: EventReader,
     mut bill: Settlement,
     connection: GatewayConnection,
     deadline: Instant,
     lease: LeaseGuard,
+    mut beat: Heartbeat,
 ) -> Result<Response, Response> {
     let mut eof = false;
     while !eof && reader.events.output.is_empty() {
-        eof = reader.advance(&mut bill).await?;
+        bill.outcome = "cancelled";
+        let read = reader.advance(&mut bill).await;
+        bill.outcome = "failed";
+        eof = read?;
     }
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(1);
+    // One slot for a batch or a heartbeat, and one which is always left for the error event.
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(2);
     tokio::spawn(async move {
         let mut count = 0;
+        let mut unconfirmed = None;
         let result = tokio::time::timeout_at(deadline, async {
             loop {
                 if !reader.events.output.is_empty() {
                     let data = std::mem::take(&mut reader.events.output);
                     let size = data.len();
                     let boundaries = std::mem::take(&mut reader.events.boundaries);
+                    let start = data.as_ptr() as usize;
                     let (bytes, receipt) = connection.track(data, deadline);
+                    let (boundaries, _, receipt) = unconfirmed.insert((boundaries, start, receipt));
                     if tx.send(Ok(bytes)).await.is_err() {
                         return "cancelled";
                     }
                     let written = receipt.await.unwrap_or(0);
                     count += boundaries.partition_point(|end| *end <= written) as u32;
+                    unconfirmed = None;
                     if written < size {
                         return "cancelled";
                     }
+                    beat.reset();
                 }
                 if eof {
                     return "success";
@@ -485,7 +568,7 @@ pub(super) async fn stream_fixed(
                 tokio::select! {
                     biased;
                     _=tx.closed()=>return "cancelled",
-                    next=reader.advance(&mut bill)=>match next {
+                    next=beat.during(reader.advance(&mut bill), &tx, true)=>match next {
                         Ok(done)=>eof=done,
                         Err(_)=>return "failed",
                     }
@@ -499,7 +582,7 @@ pub(super) async fn stream_fixed(
         });
         bill.outcome = result;
         if result == "success" {
-            lease.commit();
+            lease.commit_images(count);
             lease.release_ok(None, None, None);
         } else if result == "failed" {
             lease.release_failure(
@@ -507,9 +590,19 @@ pub(super) async fn stream_fixed(
                 action_failure_report(502, Some("image_stream_failed"), None, None, None, None),
                 None,
             );
-            let _ = tx.try_send(Ok(bytes::Bytes::from_static(
-                b"event: error\ndata: {\"type\":\"error\",\"code\":\"image_stream_failed\"}\n\n",
+            let _ = tx.try_send(Ok(image_keepalive::error_event(
+                "image_stream_failed",
+                "Image request could not be completed",
             )));
+        }
+        // The time ran out during a write, which may have delivered some images.
+        // The data is either still tracked or gone with a receipt.
+        if let Some((boundaries, start, mut receipt)) = unconfirmed {
+            let written = connection
+                .written(start)
+                .or_else(|| receipt.try_recv().ok())
+                .unwrap_or(0);
+            count += boundaries.partition_point(|end| *end <= written) as u32;
         }
         bill.finish(count);
     });
@@ -546,7 +639,7 @@ mod tests {
             header::CONTENT_TYPE,
             HeaderValue::from_static("text/event-stream; charset=utf-8"),
         );
-        assert_eq!(log_content_type(&headers), "text/event-stream");
+        assert_eq!(media_type(&headers), "text/event-stream");
         let mut events = ImageEvents::default();
         let model = "gpt-image-2";
         for frame in [
@@ -647,6 +740,71 @@ mod tests {
             validate_json(&mut payload, model, 1).unwrap_err().reason,
             "invalid_product"
         );
+    }
+
+    #[test]
+    fn json_edits_end_each_image_at_a_frame_boundary_and_report_usage_once() {
+        let usage = json!({"total_tokens": 110});
+        let payload = json!({
+            "data": [
+                {"url":"https://files.oaiusercontent.com/1.png", "revised_prompt":"图", "index":1},
+                {"url":"https://files.oaiusercontent.com/2.png"}
+            ],
+            "usage": usage
+        });
+        let (bytes, ends) = render_json_stream(payload, "edits").unwrap();
+        assert_eq!(ends.len(), 2);
+        assert_eq!(ends[1], bytes.len());
+        let (first, second) = bytes.split_at(ends[0]);
+        let mut events = ImageEvents::default();
+        for frame in [first, second] {
+            assert!(frame.starts_with(b"event: image_edit.completed\n"));
+            assert!(frame.ends_with(b"\n\n"));
+        }
+        events.push(first, "gpt-image-2", 2).unwrap();
+        assert!(events.usage.is_none());
+        events.push(second, "gpt-image-2", 2).unwrap();
+        assert_eq!(events.slots.len(), 2);
+        assert_eq!(events.boundaries, ends);
+        assert_eq!(events.usage, Some(usage));
+    }
+
+    #[test]
+    fn complete_gif_is_a_product_but_never_a_reference() {
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let gif =
+            b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+        let model = "gpt-image-2";
+        let json_result =
+            |b64: &str| validate_json(&mut json!({"data":[{"b64_json":b64}]}), model, 1);
+        let sse_result = |b64: &str| {
+            let event = json!({"type":"image_generation.completed","b64_json":b64});
+            ImageEvents::default().push(format!("data: {event}\n\n").as_bytes(), model, 1)
+        };
+        let complete = encode(gif);
+        json_result(&complete).unwrap();
+        sse_result(&complete).unwrap();
+        let truncated = encode(&gif[..gif.len() - 1]);
+        for result in [json_result(&truncated), sse_result(&truncated)] {
+            assert_eq!(result.unwrap_err().reason, "invalid_product");
+        }
+        let reference = json!({"images":[format!("data:image/gif;base64,{complete}")]});
+        assert!(validate_references(&reference).is_none());
+    }
+
+    #[test]
+    fn frame_params_are_limited_to_openai_image_endpoints() {
+        for spec in gateway_ir::IMAGE_MODELS {
+            for (field, max) in [("frame_count", 60), ("frame_duration_ms", 10_000)] {
+                let accepts = |value: u64| {
+                    let body = json!({"model":spec.id,"prompt":"draw",field:value});
+                    ImageRequest::parse(body, spec, "/v1/images/generations").is_ok()
+                };
+                let openai = spec.provider == ImageProvider::Openai;
+                assert_eq!(accepts(max), openai, "{} {field}", spec.id);
+                assert!(!accepts(0) && !accepts(max + 1));
+            }
+        }
     }
 
     #[test]

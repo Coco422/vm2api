@@ -28,8 +28,8 @@ use std::sync::LazyLock;
 /// Default per-slice byte limit (32 MiB, matching `bin/kin-redact` `DefaultMaxBodyBytes`).
 pub const DEFAULT_REDACT_MAX_SLICE_BYTES: usize = 32 * 1024 * 1024;
 
-/// Maximum bytes held across SSE chunks while waiting for a split placeholder suffix.
-const MAX_PLACEHOLDER_HOLD_BYTES: usize = 64;
+/// Include room for a 24-byte panel label, the counter and a UUID suffix.
+const MAX_PLACEHOLDER_HOLD_BYTES: usize = 96;
 
 /// Static literal secret rule for deterministic native redaction.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -164,6 +164,8 @@ pub struct RedactorConfig {
     /// Detect Emails, Mainland China & international phone numbers, CN 18-digit ID cards (mod-11), and Bank cards (Luhn).
     #[serde(default = "default_true")]
     pub personal: bool,
+    #[serde(default)]
+    pub kinds: std::collections::BTreeMap<String, bool>,
     /// Exact sensitive words to mask.
     #[serde(default)]
     pub words: Vec<String>,
@@ -203,6 +205,7 @@ impl Default for RedactorConfig {
         Self {
             secrets: true,
             personal: true,
+            kinds: Default::default(),
             words: Vec::new(),
             words_any_case: false,
             rules: Vec::new(),
@@ -234,18 +237,29 @@ pub struct NativeRedactor {
     initialized: bool,
     init_error: Option<String>,
     config: RedactorConfig,
+    request_nonce: Option<u128>,
     compiled_custom: Vec<CompiledCustomEntry>,
     allow_set: HashSet<String>,
     panel_allow: HashSet<String>,
 }
 
 impl NativeRedactor {
+    /// Scope placeholders to one request when the upstream retains masked history.
+    pub fn with_request_nonce(mut self, nonce: u128) -> Self {
+        self.request_nonce = Some(nonce);
+        self
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.initialized && self.init_error.is_none()
+    }
     /// Uninitialized redactor: fails closed if `ctx.redaction_enabled == true`.
     pub fn unconfigured() -> Self {
         Self {
             initialized: false,
             init_error: None,
             config: RedactorConfig::default(),
+            request_nonce: None,
             compiled_custom: Vec::new(),
             allow_set: HashSet::new(),
             panel_allow: HashSet::new(),
@@ -263,6 +277,7 @@ impl NativeRedactor {
         Self::new(RedactorConfig {
             secrets: false,
             personal: false,
+            kinds: Default::default(),
             words: Vec::new(),
             words_any_case: false,
             rules: Vec::new(),
@@ -283,6 +298,7 @@ impl NativeRedactor {
                 initialized: true,
                 init_error: Some("redactor max_slice_bytes must be > 0".to_owned()),
                 config,
+                request_nonce: None,
                 compiled_custom: Vec::new(),
                 allow_set: HashSet::new(),
                 panel_allow: HashSet::new(),
@@ -434,6 +450,7 @@ impl NativeRedactor {
             initialized: true,
             init_error,
             config,
+            request_nonce: None,
             compiled_custom,
             allow_set,
             panel_allow,
@@ -540,6 +557,7 @@ impl NativeRedactor {
         // 4. Built-in Personal / PII Detectors (CN ID Card mod-11, Bank Card Luhn, Email, Phone)
         if self.config.personal {
             collect_builtin_personal_matches(slice, &mut candidates);
+            collect_panel_personal_matches(slice, &self.config, &mut candidates);
         }
 
         if candidates.is_empty() {
@@ -653,12 +671,19 @@ impl NativeRedactor {
     }
 
     pub fn restore_json_value(val: &mut Value, id_map: &AttemptIdMap) {
-        if !id_map.has_redactions() {
+        if !id_map.has_redactions() && !id_map.has_brand_aliases() {
             return;
         }
         match val {
             Value::String(s) => {
-                let restored = id_map.unmask_redacted_text(s);
+                let mut restored = if id_map.has_redactions() {
+                    id_map.unmask_redacted_text(s)
+                } else {
+                    s.clone()
+                };
+                if id_map.has_brand_aliases() {
+                    restored = id_map.restore_brand_aliases_in_text(&restored);
+                }
                 if restored != *s {
                     *s = restored;
                 }
@@ -742,9 +767,15 @@ impl NativeRedactor {
         loop {
             let n = *counter;
             *counter += 1;
-            let candidate = match self.config.placeholder_style {
-                PlaceholderStyle::KinDoubleBracket => format!("[[KIN_REDACT_{n:04}]]"),
-                PlaceholderStyle::BracketLabeled => format!("[REDACTED_{label}_{n}]"),
+            let candidate = match (self.config.placeholder_style, self.request_nonce) {
+                (PlaceholderStyle::KinDoubleBracket, None) => format!("[[KIN_REDACT_{n:04}]]"),
+                (PlaceholderStyle::BracketLabeled, None) => format!("[REDACTED_{label}_{n}]"),
+                (PlaceholderStyle::KinDoubleBracket, Some(nonce)) => {
+                    format!("[[KIN_REDACT_{n:04}_{nonce:032X}]]")
+                }
+                (PlaceholderStyle::BracketLabeled, Some(nonce)) => {
+                    format!("[REDACTED_{label}_{n}_{nonce:032X}]")
+                }
             };
             if id_map.secret_for_placeholder(&candidate).is_none() {
                 return candidate;
@@ -855,7 +886,11 @@ struct CandidateMatch {
 }
 
 static RE_EXISTING_PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\[\[KIN_REDACT_[0-9]{1,8}\]\]|\[REDACTED_[A-Z0-9_]+_[0-9]{1,8}\]").unwrap()
+    Regex::new(concat!(
+        r"\[\[KIN_REDACT_[0-9]{1,8}(?:_[0-9A-F]{32})?\]\]|",
+        r"\[REDACTED_[A-Z0-9_]+_[0-9]{1,8}(?:_[0-9A-F]{32})?\]"
+    ))
+    .unwrap()
 });
 
 static RE_PEM_PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
@@ -994,6 +1029,9 @@ fn collect_builtin_secret_matches(slice: &str, out: &mut Vec<CandidateMatch>) {
         });
     }
 }
+
+mod personal;
+use personal::collect_panel_personal_matches;
 
 fn collect_builtin_personal_matches(slice: &str, out: &mut Vec<CandidateMatch>) {
     // 1. Emails (with false-positive guards for `git@`, `example.com`, `@2x.png`, URL authority)
@@ -1223,12 +1261,29 @@ enum StreamBufKey {
 /// Stateful cross-SSE-chunk prefix-buffering restorer for [`AttemptIdMap`] redaction placeholders.
 ///
 /// Handles arbitrary byte/token splits across SSE frames (e.g. `"[[KIN_RED"` + `"ACT_0001]]"` or
-/// `"[REDACTED_"` + `"APIKEY_1]"`), holding at most 64 bytes when a chunk ends mid-placeholder
-/// and flushing immediately on any non-placeholder byte or stream end.
+/// `"[REDACTED_"` + `"APIKEY_1]"`), buffering incomplete prefixes until the next chunk or stream end.
+#[derive(Clone, Debug, Default)]
+struct StreamChunkBuf {
+    redact_buf: String,
+    vp_buf: String,
+    sha_buf: String,
+    brand_buf: String,
+    prev_context: String,
+}
+
+impl StreamChunkBuf {
+    fn is_empty(&self) -> bool {
+        self.redact_buf.is_empty()
+            && self.vp_buf.is_empty()
+            && self.sha_buf.is_empty()
+            && self.brand_buf.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SseRedactionRestorer {
-    pending: String,
-    event_buffers: BTreeMap<StreamBufKey, String>,
+    pending: StreamChunkBuf,
+    event_buffers: BTreeMap<StreamBufKey, StreamChunkBuf>,
     text_phases: BTreeMap<u32, compact_str::CompactString>,
 }
 
@@ -1304,6 +1359,7 @@ impl SseRedactionRestorer {
                     flushed_before_terminal,
                 );
             }
+            FlatStreamEvent::ItemMeta { .. } => {}
             FlatStreamEvent::TextSignature { index, .. } => {
                 self.flush_event_buffer(
                     StreamBufKey::Text(*index),
@@ -1350,12 +1406,36 @@ impl SseRedactionRestorer {
             }
             FlatStreamEvent::SealedThinking { sealed, .. } => {
                 self.flush_content_except(None, id_map, flushed_before_terminal);
-                if let gateway_ir::SealedBlob::Opaque {
-                    proto: gateway_ir::VendorProto::Anthropic,
-                    payload,
-                } = sealed
-                {
-                    restore_anthropic_opaque_tool_ids_with_seed(payload, id_map);
+                match sealed {
+                    gateway_ir::SealedBlob::ResponsesEncryptedContent { summary, .. } => {
+                        if id_map.has_text_rewrites() {
+                            for part in summary.iter_mut() {
+                                if !part.is_empty()
+                                    && let std::borrow::Cow::Owned(updated) =
+                                        id_map.restore_mapped_text_cow(part)
+                                {
+                                    *part = updated;
+                                }
+                            }
+                        }
+                    }
+                    gateway_ir::SealedBlob::Opaque {
+                        proto: gateway_ir::VendorProto::Anthropic,
+                        payload,
+                    } => {
+                        restore_anthropic_opaque_tool_ids_with_seed(payload, id_map);
+                        gateway_ir::restore_anthropic_opaque_tool_block(payload, id_map);
+                    }
+                    gateway_ir::SealedBlob::ResponsesCallbackItemAdded { item } => {
+                        gateway_ir::restore_responses_local_tool_item(item, id_map);
+                    }
+                    gateway_ir::SealedBlob::Opaque {
+                        proto: gateway_ir::VendorProto::OpenAiResponses,
+                        payload,
+                    } => {
+                        gateway_ir::restore_responses_local_tool_item(payload, id_map);
+                    }
+                    _ => {}
                 }
             }
             FlatStreamEvent::Stop {
@@ -1434,124 +1514,214 @@ impl SseRedactionRestorer {
         });
     }
 
+    fn unmask_fragment(ids: &AttemptIdMap, is_json_args: bool, text: &str) -> String {
+        if is_json_args {
+            ids.unmask_redacted_json_fragment(text)
+        } else {
+            ids.unmask_redacted_text(text)
+        }
+    }
+
     fn push_into_buf(
-        buf: &mut String,
+        state: &mut StreamChunkBuf,
         chunk: &str,
         id_map: &AttemptIdMap,
         is_json_args: bool,
     ) -> String {
-        if chunk.is_empty() && buf.is_empty() {
+        if chunk.is_empty() && state.is_empty() {
             return String::new();
         }
-        buf.push_str(chunk);
 
-        // Stage 1a: Unmask complete redaction placeholders on the ready prefix of `buf`,
-        // holding any trailing incomplete `[...` placeholder or strict prefix of a redaction key.
-        if id_map.has_redactions() {
-            let redact_hold = find_trailing_incomplete_placeholder_start(buf)
-                .into_iter()
-                .chain(find_trailing_incomplete_redaction_prefix_start(buf, id_map))
-                .min();
-            match redact_hold {
-                Some(pos) if pos > 0 => {
-                    let head = id_map.unmask_redacted_text(&buf[..pos]);
-                    let tail = buf[pos..].to_owned();
-                    buf.clear();
-                    buf.push_str(&head);
-                    buf.push_str(&tail);
+        // Stage 1: Redaction unmasking in its own `redact_buf`. Splitting off incomplete
+        // trailing placeholders BEFORE unmasking ensures restored secrets are never re-scanned.
+        let unmasked = if id_map.has_redactions() || !state.redact_buf.is_empty() {
+            state.redact_buf.push_str(chunk);
+            let redact_hold = if id_map.has_redactions() {
+                find_trailing_incomplete_placeholder_start(&state.redact_buf)
+                    .into_iter()
+                    .chain(find_trailing_incomplete_redaction_prefix_start(
+                        &state.redact_buf,
+                        id_map,
+                    ))
+                    .min()
+            } else {
+                None
+            };
+            let ready = match redact_hold {
+                Some(0) => String::new(),
+                Some(pos) => {
+                    let head = state.redact_buf[..pos].to_owned();
+                    let tail = state.redact_buf[pos..].to_owned();
+                    state.redact_buf = tail;
+                    head
                 }
-                Some(_) => {}
-                None => {
-                    *buf = id_map.unmask_redacted_text(buf);
-                }
+                None => std::mem::take(&mut state.redact_buf),
+            };
+            if ready.is_empty() {
+                String::new()
+            } else {
+                Self::unmask_fragment(id_map, is_json_args, &ready)
             }
-        }
+        } else {
+            chunk.to_owned()
+        };
 
-        // Stage 1b: Restore complete slot virtual paths on the ready prefix of `buf`
-        // BEFORE checking Git-SHA hex holds (so paths ending in hex chars like `workspace`
-        // or `my-repo-dead` restore intact on 1-byte chunk splits).
+        // Stage 2: Virtual-path restoration in its own `vp_buf`. Splitting off incomplete
+        // prefixes and unterminated cross-OS tails BEFORE restoring ensures restored client
+        // paths are NEVER re-scanned or double-rewritten even when they collide with another
+        // slot key in `id_map`.
         let max_vp_hold = id_map.max_virtual_path_hold_bytes();
-        if max_vp_hold > 0 {
-            let vp_hold = find_trailing_incomplete_virtual_path_start(buf, id_map, max_vp_hold)
-                .into_iter()
-                .chain(id_map.find_trailing_unterminated_cross_os_virtual_path(buf, is_json_args))
-                .min();
-            match vp_hold {
-                Some(pos) if pos > 0 => {
-                    let head = if is_json_args {
-                        id_map.restore_virtual_paths_in_json(&buf[..pos])
-                    } else {
-                        id_map.restore_virtual_paths_in_text(&buf[..pos])
-                    };
-                    let tail = buf[pos..].to_owned();
-                    buf.clear();
-                    buf.push_str(&head);
-                    buf.push_str(&tail);
+        let vp_restored = if max_vp_hold > 0 || !state.vp_buf.is_empty() {
+            state.vp_buf.push_str(&unmasked);
+            let vp_hold = if max_vp_hold > 0 {
+                id_map
+                    .find_trailing_incomplete_virtual_path_start(&state.vp_buf, max_vp_hold)
+                    .into_iter()
+                    .chain(
+                        id_map.find_trailing_unterminated_cross_os_virtual_path_with_prefix(
+                            &state.prev_context,
+                            &state.vp_buf,
+                            is_json_args,
+                        ),
+                    )
+                    .min()
+            } else {
+                None
+            };
+            let ready = match vp_hold {
+                Some(0) => String::new(),
+                Some(pos) => {
+                    let head = state.vp_buf[..pos].to_owned();
+                    let tail = state.vp_buf[pos..].to_owned();
+                    state.vp_buf = tail;
+                    head
                 }
-                Some(_) => {}
-                None => {
-                    *buf = if is_json_args {
-                        id_map.restore_virtual_paths_in_json(buf)
-                    } else {
-                        id_map.restore_virtual_paths_in_text(buf)
-                    };
-                }
+                None => std::mem::take(&mut state.vp_buf),
+            };
+            if ready.is_empty() {
+                String::new()
+            } else {
+                let restored = if is_json_args {
+                    id_map.restore_virtual_paths_in_json_with_prefix(&state.prev_context, &ready)
+                } else {
+                    id_map.restore_virtual_paths_in_text_with_prefix(&state.prev_context, &ready)
+                };
+                gateway_ir::advance_stream_boundary_context(
+                    &mut state.prev_context,
+                    &restored,
+                    is_json_args,
+                );
+                restored
             }
-        }
+        } else {
+            if !unmasked.is_empty() {
+                gateway_ir::advance_stream_boundary_context(
+                    &mut state.prev_context,
+                    &unmasked,
+                    is_json_args,
+                );
+            }
+            unmasked
+        };
 
-        // Stage 2: Hold any still-incomplete placeholder, virtual-path prefix, or candidate
-        // Git-SHA hex run (including an exact short-SHA match at the end of `buf` whose next
-        // byte might still be hex, preventing premature prefix replacement of a 40-char SHA).
-        let mut hold_start: Option<usize> = None;
-        let mut merge_hold = |cand: Option<usize>| {
-            if let Some(pos) = cand {
-                hold_start = Some(match hold_start {
-                    Some(cur) => cur.min(pos),
-                    None => pos,
-                });
+        // Stage 3: Git-SHA restoration strictly downstream in its own `sha_buf`.
+        let sha_restored = if !id_map.has_git_shas() && state.sha_buf.is_empty() {
+            vp_restored
+        } else {
+            state.sha_buf.push_str(&vp_restored);
+            if state.sha_buf.is_empty() {
+                String::new()
+            } else {
+                let next_is_non_hex = state
+                    .vp_buf
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| !b.is_ascii_hexdigit());
+                let sha_hold = if next_is_non_hex || !id_map.has_git_shas() {
+                    None
+                } else {
+                    find_trailing_candidate_git_sha_start(&state.sha_buf, id_map)
+                };
+                let ready = match sha_hold {
+                    Some(0) => String::new(),
+                    Some(pos) => {
+                        let head = state.sha_buf[..pos].to_owned();
+                        let tail = state.sha_buf[pos..].to_owned();
+                        state.sha_buf = tail;
+                        head
+                    }
+                    None => std::mem::take(&mut state.sha_buf),
+                };
+                if ready.is_empty() {
+                    String::new()
+                } else {
+                    id_map.restore_git_shas_in_text(&ready)
+                }
             }
         };
 
-        if id_map.has_redactions() {
-            merge_hold(find_trailing_incomplete_placeholder_start(buf));
-            merge_hold(find_trailing_incomplete_redaction_prefix_start(buf, id_map));
+        // Stage 4: Reversible brand alias restoration strictly downstream in its own `brand_buf`.
+        if !id_map.has_brand_aliases() && state.brand_buf.is_empty() {
+            return sha_restored;
         }
-        if max_vp_hold > 0 {
-            merge_hold(find_trailing_incomplete_virtual_path_start(
-                buf,
-                id_map,
-                max_vp_hold,
-            ));
-            merge_hold(id_map.find_trailing_unterminated_cross_os_virtual_path(buf, is_json_args));
-        }
-        if id_map.has_git_shas() {
-            merge_hold(find_trailing_candidate_git_sha_start(buf, id_map));
-        }
-
-        let (ready_raw, held_tail) = match hold_start {
-            Some(pos) => (buf[..pos].to_owned(), buf[pos..].to_owned()),
-            None => (std::mem::take(buf), String::new()),
-        };
-        *buf = held_tail;
-
-        if ready_raw.is_empty() {
+        state.brand_buf.push_str(&sha_restored);
+        if state.brand_buf.is_empty() {
             return String::new();
         }
-        id_map.restore_git_shas_in_text(&ready_raw)
+        let brand_hold = if id_map.has_brand_aliases() {
+            id_map.find_trailing_incomplete_brand_alias_start(&state.brand_buf)
+        } else {
+            None
+        };
+        let ready = match brand_hold {
+            Some(0) => return String::new(),
+            Some(pos) => {
+                let head = state.brand_buf[..pos].to_owned();
+                let tail = state.brand_buf[pos..].to_owned();
+                state.brand_buf = tail;
+                head
+            }
+            None => std::mem::take(&mut state.brand_buf),
+        };
+        if is_json_args {
+            id_map.restore_brand_aliases_in_json(&ready)
+        } else {
+            id_map.restore_brand_aliases_in_text(&ready)
+        }
     }
 
-    fn flush_buf(buf: &mut String, id_map: &AttemptIdMap, is_json_args: bool) -> String {
-        if buf.is_empty() {
+    fn flush_buf(state: &mut StreamChunkBuf, id_map: &AttemptIdMap, is_json_args: bool) -> String {
+        if state.is_empty() {
+            state.prev_context.clear();
             return String::new();
         }
-        let raw = std::mem::take(buf);
-        let unmasked = id_map.unmask_redacted_text(&raw);
-        let unmasked = if is_json_args {
-            id_map.restore_virtual_paths_in_json(&unmasked)
+        let raw_redact = std::mem::take(&mut state.redact_buf);
+        if !raw_redact.is_empty() {
+            let unmasked = Self::unmask_fragment(id_map, is_json_args, &raw_redact);
+            state.vp_buf.push_str(&unmasked);
+        }
+        let raw_vp = std::mem::take(&mut state.vp_buf);
+        let prev = std::mem::take(&mut state.prev_context);
+        if !raw_vp.is_empty() {
+            let restored = if is_json_args {
+                id_map.restore_virtual_paths_in_json_with_prefix(&prev, &raw_vp)
+            } else {
+                id_map.restore_virtual_paths_in_text_with_prefix(&prev, &raw_vp)
+            };
+            state.sha_buf.push_str(&restored);
+        }
+        let raw_sha = std::mem::take(&mut state.sha_buf);
+        if !raw_sha.is_empty() {
+            state
+                .brand_buf
+                .push_str(&id_map.restore_git_shas_in_text(&raw_sha));
+        }
+        let raw_brand = std::mem::take(&mut state.brand_buf);
+        if is_json_args {
+            id_map.restore_brand_aliases_in_json(&raw_brand)
         } else {
-            id_map.restore_virtual_paths_in_text(&unmasked)
-        };
-        id_map.restore_git_shas_in_text(&unmasked)
+            id_map.restore_brand_aliases_in_text(&raw_brand)
+        }
     }
 }
 
@@ -1625,28 +1795,6 @@ fn restore_anthropic_opaque_tool_ids_with_seed(val: &mut serde_json::Value, id_m
     }
 }
 
-fn find_trailing_incomplete_virtual_path_start(
-    text: &str,
-    id_map: &AttemptIdMap,
-    max_hold: usize,
-) -> Option<usize> {
-    if text.is_empty() || max_hold == 0 {
-        return None;
-    }
-    let min_scan = text.len().saturating_sub(max_hold.saturating_add(1));
-    let mut scan_start = min_scan;
-    while scan_start < text.len() && !text.is_char_boundary(scan_start) {
-        scan_start += 1;
-    }
-    for (rel, _) in text[scan_start..].char_indices() {
-        let pos = scan_start + rel;
-        if id_map.is_incomplete_virtual_path_prefix(&text[pos..]) {
-            return Some(pos);
-        }
-    }
-    None
-}
-
 fn find_trailing_incomplete_redaction_prefix_start(
     text: &str,
     id_map: &AttemptIdMap,
@@ -1718,7 +1866,7 @@ fn is_incomplete_placeholder_prefix(tail: &str) -> bool {
         return false;
     }
 
-    // 1. Check `[[KIN_REDACT_<1..8 digits>]]`
+    // Both numbered and request-scoped tokens may split inside the closing `]]`.
     if tail.len() < KIN_PREFIX.len() && KIN_PREFIX.starts_with(tail) {
         return true;
     }
@@ -1729,28 +1877,27 @@ fn is_incomplete_placeholder_prefix(tail: &str) -> bool {
         let digits = after_kin.bytes().take_while(|b| b.is_ascii_digit()).count();
         if digits > 0 && digits <= 8 {
             let rem = &after_kin[digits..];
-            if rem.is_empty() || rem == "]" {
-                return true;
+            if let Some(suffix) = rem.strip_prefix('_') {
+                let hex = suffix.strip_suffix(']').unwrap_or(suffix);
+                return hex.len() <= 32
+                    && (hex.len() == suffix.len() || hex.len() == 32)
+                    && hex
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || matches!(b, b'A'..=b'F'));
             }
+            return rem.is_empty() || rem == "]";
         }
     }
 
-    // 2. Check `[REDACTED_<LABEL>_<1..8 digits>]`
+    // Labels, counters and optional uppercase hex suffixes share this alphabet.
     if tail.len() < BRACKET_PREFIX.len() && BRACKET_PREFIX.starts_with(tail) {
         return true;
     }
-    if let Some(after_red) = tail.strip_prefix(BRACKET_PREFIX) {
-        if !after_red.contains(']')
-            && after_red.len() <= 48
-            && after_red
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-        {
-            return true;
-        }
-    }
-
-    false
+    tail.strip_prefix(BRACKET_PREFIX).is_some_and(|after_red| {
+        after_red
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    })
 }
 
 #[cfg(test)]
@@ -1840,6 +1987,7 @@ mod tests {
             panic!("expected text");
         };
 
+        assert!(masked.starts_with("Email: [[KIN_REDACT_0001]], Phone: [[KIN_REDACT_0002]]"));
         assert!(!masked.contains("alice.dev@corp.io"));
         assert!(!masked.contains("13800138000\n"));
         assert!(!masked.contains("+86-13800138000"));
@@ -1866,6 +2014,51 @@ mod tests {
         assert!(restored.contains("Bearer super_secret_token_987654"));
         assert!(restored.contains("sk-proj-AbCdEfGhIjKlMnOpQrStUvWx12"));
         assert!(restored.contains(jwt));
+    }
+
+    #[test]
+    fn numbered_and_request_scoped_placeholders_survive_replay_and_every_split() {
+        let nonce = 0x0123456789abcdef0123456789abcdef;
+        let label = "CUSTOM_LONG_LABEL_123456";
+        for (style, numbered, scoped) in [
+            (
+                PlaceholderStyle::KinDoubleBracket,
+                "[[KIN_REDACT_0001]]",
+                "[[KIN_REDACT_0001_0123456789ABCDEF0123456789ABCDEF]]",
+            ),
+            (
+                PlaceholderStyle::BracketLabeled,
+                "[REDACTED_CUSTOM_LONG_LABEL_123456_1]",
+                "[REDACTED_CUSTOM_LONG_LABEL_123456_1_0123456789ABCDEF0123456789ABCDEF]",
+            ),
+        ] {
+            let engine = NativeRedactor::new(RedactorConfig {
+                placeholder_style: style,
+                words: vec!["REDACT".into()],
+                literal_rules: vec![LiteralRedactionRule {
+                    label: label.into(),
+                    secret: "test-value".into(),
+                }],
+                ..Default::default()
+            });
+            for (redactor, expected) in [
+                (engine.clone(), numbered),
+                (engine.with_request_nonce(nonce), scoped),
+            ] {
+                let mut input = serde_json::json!(["test-value", numbered, scoped]);
+                let mut ids = AttemptIdMap::new();
+                redactor.redact_json_value(&mut input, &mut ids).unwrap();
+                assert_eq!(input, serde_json::json!([expected, numbered, scoped]));
+                assert!(!is_incomplete_placeholder_prefix(expected));
+                for split in 1..expected.len() {
+                    let (start, end) = expected.split_at(split);
+                    assert!(is_incomplete_placeholder_prefix(start), "{start}");
+                    let mut restorer = SseRedactionRestorer::new();
+                    assert!(restorer.push_chunk(start, &ids).is_empty());
+                    assert_eq!(restorer.push_chunk(end, &ids), "test-value");
+                }
+            }
+        }
     }
 
     #[test]

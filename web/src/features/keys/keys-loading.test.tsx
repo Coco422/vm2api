@@ -3,7 +3,8 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { LS_TOKEN } from '@/lib/session'
-import { KeysPage } from './index'
+import { MobileKeys } from '@/features/mobile/keys-page'
+import { KeysPage, type KeysView } from './index'
 import { apiKeysQueryOptions } from './queries'
 
 const keysLoadingState = vi.hoisted(() => ({
@@ -118,6 +119,8 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
                       conversion: null,
                     },
                     requests: 4,
+                    quota_requests: 10,
+                    quota_used: 4,
                     revealable: true,
                   },
                 ],
@@ -196,7 +199,7 @@ describe('keys VM list enabled guard (§4.6 ⑤)', () => {
       ).toEqual(['api-keys', 'me'])
       const labels = keysLoadingState.buttonClicks.map((b) => b.label)
       expect(labels).toContain('创建密钥')
-      expect(labels).not.toContain('创建生图密钥')
+      expect(labels.includes('创建生图密钥')).toBe(role === 'admin')
       keysLoadingState.buttonClicks
         .find((b) => b.label === '创建密钥')
         ?.onClick?.()
@@ -337,5 +340,50 @@ describe('keys dialogs VM loading placeholders (P2④, slow VM request)', () => 
     )
     expect(loadedHtml).toContain('Friendly Slot A')
     expect(loadedHtml).not.toContain('data-slot="skeleton"')
+  })
+})
+
+describe('keys page with another view', () => {
+  it('shows remaining quota in the same direction in both lists', () => {
+    for (const view of [undefined, MobileKeys]) {
+      const html = renderToStaticMarkup(
+        <QueryClientProvider client={new QueryClient()}>
+          <KeysPage view={view} />
+        </QueryClientProvider>
+      )
+      expect(html).toContain('剩 6 次')
+      expect(html).toContain('aria-valuenow="60"')
+      expect(html).toContain('aria-label="Tenant Key 剩余额度"')
+    }
+  })
+
+  it('hands the same list and row operations to the view, dialogs included', () => {
+    keysLoadingState.role = 'admin'
+    let seen: KeysView | null = null
+    const View = (props: KeysView) => {
+      seen = props
+      return <p>phone</p>
+    }
+    keysLoadingState.hooks = { values: [], cursor: 0 }
+    const render = () => {
+      keysLoadingState.hooks!.cursor = 0
+      return renderToStaticMarkup(
+        <QueryClientProvider client={new QueryClient()}>
+          <KeysPage view={View} />
+        </QueryClientProvider>
+      )
+    }
+    expect(render()).toContain('phone')
+    const view = seen as unknown as KeysView
+    expect(view.isAdmin).toBe(true)
+    expect(view.shown.map((item) => item.name)).toEqual(['Tenant Key'])
+    // 停用要先确认，不能直接发请求。
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+    view.actionsFor(view.shown[0]).onToggle(null)
+    render()
+    expect(keysLoadingState.hooks.values).toContain('k1')
+    expect(fetchMock).not.toHaveBeenCalled()
+    vi.unstubAllGlobals()
   })
 })

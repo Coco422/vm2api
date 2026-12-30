@@ -9,7 +9,6 @@ import type { PanelCapabilities } from '@/extensions/types'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { PanelCapabilitiesContext } from '@/features/auth/capabilities'
-import { meQueryOptions } from '@/features/auth/queries'
 import { LogsPage } from './index'
 
 const harness = vi.hoisted(() => ({
@@ -94,18 +93,13 @@ function probe(caps: PanelCapabilities): ReactElement {
 function renderOnce(caps: PanelCapabilities): ReactElement {
   harness.state!.cursor = 0
   harness.state!.refCursor = 0
-  const client = new QueryClient()
-  client.setQueryData(meQueryOptions().queryKey, {
-    role: 'admin',
-    user: 'test-admin',
-  })
   let tree: ReactElement | null = null
   function Probe() {
     tree = LogsPage() as ReactElement
     return null
   }
   renderToStaticMarkup(
-    <QueryClientProvider client={client}>
+    <QueryClientProvider client={new QueryClient()}>
       <PanelCapabilitiesContext.Provider value={caps}>
         <Probe />
       </PanelCapabilitiesContext.Provider>

@@ -1,10 +1,5 @@
 //! Native Rust Integration API (`/api/integration/v1/*`, strict allowlist).
 //!
-//! 1:1 port of:
-//! - `src/lib/admin/integration-routes.mjs`
-//! - `src/lib/admin/integration-tokens.mjs`
-//! - `src/lib/afo/integration-ext.mjs`
-//!
 //! All routes execute strictly in-process against the mounted `vm2-panel` / `vm2-gemini-admin` /
 //! `cp_routes` Axum router (`IntegrationDelegated` + `IntegrationTokenId`), sharing the single
 //! PostgreSQL pool (`vm2_store::Store::from_gateway`), single `Arc<SchedulerEngine>`, and
@@ -20,9 +15,9 @@ use axum::response::Response;
 use bytes::Bytes;
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use gateway_store::constant_time_eq as constant_time_token_eq;
 use http_body_util::BodyExt;
 use parking_lot::Mutex;
-use scheduler_daemon::auth::constant_time_token_eq;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write as _;
@@ -105,8 +100,6 @@ const VM_CREATE_ALLOWED: &[&str] = &[
     "computer_db_id",
     "computer_spec_id",
     "node_id",
-    "machine_profile_mode",
-    "enable_3os",
     "machine_profile_opt_in",
     "proxy_cli_enabled",
     "desktop",
@@ -481,7 +474,7 @@ fn json_response(
 }
 
 // ---------------------------------------------------------------------------
-// Sanitization & Projection Helpers (1:1 port of integration-routes.mjs & afo/integration-ext.mjs)
+// Sanitization & Projection Helpers
 
 fn pick_allowed(body: &Value, allowed: &[&str], extra: &[&str]) -> Value {
     let mut out = Map::new();
@@ -817,9 +810,21 @@ fn project_overview(raw: &Value, backend_mode_view: &Value) -> Value {
     out.insert("vms".into(), Value::Array(vms));
     out.insert("billing".into(), billing);
     out.insert("ops".into(), obj.get("ops").cloned().unwrap_or(Value::Null));
+    // Published shape. `requests` and `errors` are the usage-log totals (null when they could not
+    // be read); the other counters have no source and stay at their constant.
+    let total = |k: &str| {
+        obj.get("billing")
+            .and_then(|b| b.get("total"))
+            .and_then(|t| t.get(k))
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
     out.insert(
         "gateway_stats".into(),
-        obj.get("gateway_stats").cloned().unwrap_or(Value::Null),
+        json!({
+            "requests": total("requests"), "passthrough": 0, "convert": 0, "rewrite": 0,
+            "stream": 0, "errors": total("errors"), "by_route": {},
+        }),
     );
     Value::Object(out)
 }
@@ -832,6 +837,7 @@ fn project_proxy_pool(raw: &Value) -> Value {
     if let Some(Value::Object(mut cfg)) = out.get("config").cloned() {
         cfg.remove("dns_primary");
         cfg.remove("dns_disable_svcb_https");
+        cfg.remove("degraded_pool_ids");
         out.insert("config".into(), Value::Object(cfg));
     }
     Value::Object(out)
@@ -1328,6 +1334,10 @@ enum MatchedRoute {
         sanitizer: Option<BodySanitizer>,
         projector: Option<ResponseProjector>,
     },
+    DelegateAnyScope {
+        any_of_scopes: &'static [&'static str],
+        panel_path: String,
+    },
 }
 
 fn match_integration_route(method: &HttpMethod, pathname: &str) -> Option<MatchedRoute> {
@@ -1339,7 +1349,7 @@ fn match_integration_route(method: &HttpMethod, pathname: &str) -> Option<Matche
         return Some(MatchedRoute::Ping);
     }
 
-    // 1. Overview / Dashboard
+    // 1. Overview / Dashboard & read-only Analytics
     if *method == HttpMethod::GET && (sub == "/overview" || sub == "/dashboard") {
         return Some(MatchedRoute::Delegate {
             scopes: &["overview:read"],
@@ -1348,6 +1358,12 @@ fn match_integration_route(method: &HttpMethod, pathname: &str) -> Option<Matche
             unwrap_item: false,
             sanitizer: None,
             projector: Some(ResponseProjector::Overview),
+        });
+    }
+    if *method == HttpMethod::GET && sub == "/analytics/pool-mortality" {
+        return Some(MatchedRoute::DelegateAnyScope {
+            any_of_scopes: &["overview:read", "analytics:read"],
+            panel_path: "/api/panel/analytics/pool-mortality".to_owned(),
         });
     }
 
@@ -2350,6 +2366,8 @@ struct CachedListEntry {
     /// The build that produced it: a later build only replaces it with a higher `seq`.
     seq: u64,
     at_ms: i64,
+    /// The last rebuild saw panel SWR. Check its outcome before serving this copy again.
+    revalidate: bool,
     used: u64,
     status: StatusCode,
     body: Arc<Value>,
@@ -2542,6 +2560,7 @@ impl IntegrationReadCache {
             CachedListEntry {
                 seq,
                 at_ms,
+                revalidate: false,
                 used: self.clock,
                 status,
                 body,
@@ -2569,24 +2588,37 @@ impl Drop for BuildRegistration {
     }
 }
 
-/// `rebuild(key, load)`: join the key's build in flight, or start it. `forced` (`refresh=1`)
-/// joins only a build that was itself forced, so it never answers from a build registered
-/// before the refresh. Background work never queues behind a full panel.
+struct DelegatedResponse {
+    answer: (StatusCode, Value),
+    panel_swr: bool,
+}
+
+#[cfg(test)]
 fn rebuild_list(
     cache: &Arc<Mutex<IntegrationReadCache>>,
     key: &str,
     forced: bool,
     load: impl FnOnce() -> futures_util::future::BoxFuture<'static, (StatusCode, Value)>,
 ) -> Option<ListLoad> {
-    schedule_list(cache, key, forced, false, load)
+    schedule_list(cache, key, forced, false, || {
+        let fut = load();
+        Box::pin(async move {
+            DelegatedResponse {
+                answer: fut.await,
+                panel_swr: false,
+            }
+        })
+    })
 }
 
+/// `forced` (`refresh=1`) joins only a build that was itself forced, so it never answers from
+/// a build registered before the refresh. Background work never queues behind a full panel.
 fn schedule_list(
     cache: &Arc<Mutex<IntegrationReadCache>>,
     key: &str,
     forced: bool,
     foreground: bool,
-    load: impl FnOnce() -> futures_util::future::BoxFuture<'static, (StatusCode, Value)>,
+    load: impl FnOnce() -> futures_util::future::BoxFuture<'static, DelegatedResponse>,
 ) -> Option<ListLoad> {
     use futures_util::FutureExt as _;
     let mut g = cache.lock();
@@ -2599,6 +2631,7 @@ fn schedule_list(
     if foreground
         && !forced
         && let Some(entry) = g.entries.get(key)
+        && !entry.revalidate
         && now_ms().saturating_sub(entry.at_ms) < READ_CACHE_FRESH_MS
     {
         return Some(
@@ -2644,7 +2677,21 @@ fn schedule_list(
         };
         vm2_panel::swr::admitted_build(permit, async move {
             match tokio::time::timeout_at(deadline, fut).await {
-                Ok((status, body)) => {
+                Ok(DelegatedResponse {
+                    answer: (status, body),
+                    panel_swr,
+                }) => {
+                    // SWR is valid for this read only. Giving it a new integration TTL would
+                    // hide a failed background refresh and extend the panel's usable window.
+                    if panel_swr {
+                        let mut cache = c.lock();
+                        if cache.inflight.get(&k).is_some_and(|build| build.seq == seq)
+                            && let Some(entry) = cache.entries.get_mut(&k)
+                        {
+                            entry.revalidate = true;
+                        }
+                        return (status, Arc::new(body));
+                    }
                     let bytes = size_of::<CachedListEntry>()
                         + size_of::<Value>()
                         + k.len()
@@ -2809,7 +2856,7 @@ async fn run_delegated_on(
     body_bytes: Bytes,
     projector: Option<ResponseProjector>,
     unwrap_item: bool,
-) -> (StatusCode, Value) {
+) -> DelegatedResponse {
     let target_uri = match query.filter(|q| !q.is_empty()) {
         Some(q) => format!("{panel_path}?{q}"),
         None => panel_path.to_owned(),
@@ -2829,10 +2876,13 @@ async fn run_delegated_on(
         builder = builder.header(header::CONTENT_TYPE, "application/json");
     }
     let Ok(mut delegated_req) = builder.body(Body::from(body_bytes)) else {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            json!({ "ok": false, "error": { "code": "request_failed", "message": "failed to build delegated request" } }),
-        );
+        return DelegatedResponse {
+            answer: (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "ok": false, "error": { "code": "request_failed", "message": "failed to build delegated request" } }),
+            ),
+            panel_swr: false,
+        };
     };
     delegated_req.extensions_mut().insert(IntegrationDelegated);
     let read_keys = permissions.read_keys && panel_path.starts_with("/api/panel/pools");
@@ -2846,11 +2896,12 @@ async fn run_delegated_on(
         Err(infallible) => match infallible {},
     };
     let status = resp.status();
-    let stale = resp
+    let snapshot = resp
         .headers()
         .get("x-snapshot-cache")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| s.starts_with("stale"));
+        .and_then(|v| v.to_str().ok());
+    let stale = snapshot.is_some_and(|s| s.starts_with("stale"));
+    let plain_stale = snapshot == Some("stale");
     let raw_bytes = match resp.into_body().collect().await {
         Ok(c) => c.to_bytes(),
         Err(_) => Bytes::new(),
@@ -2860,18 +2911,32 @@ async fn run_delegated_on(
             json!({ "ok": false, "error": { "code": "request_failed", "message": "Request failed" } })
         }
     });
+    let mut panel_swr = false;
     if *method == HttpMethod::GET && status.is_success() {
+        let inventory = matches!(panel_path, "/api/panel/vms" | "/api/panel/gemini");
         let data = payload.get("data").unwrap_or(&payload);
-        if stale
+        // Same-token replay always requests refresh=1. Only ordinary inventory reads can
+        // use a bounded SWR snapshot, never stale-error or other degraded responses.
+        panel_swr = plain_stale
+            && if_match.is_none()
+            && query_param(query, "refresh").as_deref() != Some("1")
+            && match panel_path {
+                "/api/panel/vms" => data["items"].is_array(),
+                "/api/panel/gemini" => data["environments"].is_array(),
+                _ => false,
+            };
+        let degraded = (stale && !panel_swr)
             || payload["ok"] == false
             || data["stale"] == true
-            || (panel_path == "/api/panel/gemini"
-                && (data["available"] == false || !data["host_error"].is_null()))
-        {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!({"ok":false,"error":{"code":"snapshot_unavailable","message":"A fresh snapshot is unavailable"}}),
-            );
+            || (inventory && (data["available"] == false || !data["host_error"].is_null()));
+        if degraded {
+            return DelegatedResponse {
+                answer: (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"ok":false,"error":{"code":"snapshot_unavailable","message":"A fresh snapshot is unavailable"}}),
+                ),
+                panel_swr: false,
+            };
         }
     }
     redact_integration(
@@ -2884,7 +2949,10 @@ async fn run_delegated_on(
     if panel_path == "/api/panel/cluster/nodes" && status.is_success() {
         envelope["data"] = placement_nodes(&envelope["data"]);
     }
-    (status, envelope)
+    DelegatedResponse {
+        answer: (status, envelope),
+        panel_swr,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3144,7 +3212,7 @@ impl IntegrationRuntime {
             })
             .unwrap_or_default();
 
-        // Rate-limited `last_used_at` touch (60s window, matching `integration-tokens.mjs:572-579`).
+        // Rate-limited `last_used_at` touch (60s window).
         let should_touch = {
             let mut touches = self.last_touch_ms.lock();
             let prev = touches.get(&token_id).copied().unwrap_or(0);
@@ -3215,6 +3283,7 @@ impl IntegrationRuntime {
         projector: Option<ResponseProjector>,
         unwrap_item: bool,
     ) -> (StatusCode, Value) {
+        use futures_util::FutureExt as _;
         let delegated = run_delegated_on(
             self.panel_router.clone(),
             &self.afo,
@@ -3228,7 +3297,8 @@ impl IntegrationRuntime {
             body_bytes,
             projector,
             unwrap_item,
-        );
+        )
+        .map(|response| response.answer);
         if *method != HttpMethod::GET {
             return delegated.await;
         }
@@ -3484,6 +3554,41 @@ impl IntegrationRuntime {
                     self.public_base_url.as_deref(),
                 )
             }
+            MatchedRoute::DelegateAnyScope {
+                any_of_scopes,
+                panel_path,
+            } => {
+                if !any_of_scopes.iter().any(|scope| token.has_scope(scope)) {
+                    let mut extra = Map::new();
+                    extra.insert("required_any_scope".into(), json!(any_of_scopes));
+                    return err_response(
+                        StatusCode::FORBIDDEN,
+                        "scope_denied",
+                        &format!(
+                            "Integration token lacks any required scope ({})",
+                            any_of_scopes.join(" | ")
+                        ),
+                        Some(extra),
+                        &req_headers,
+                        self.public_base_url.as_deref(),
+                    );
+                }
+                let (status, body) = self
+                    .run_delegated(
+                        &method,
+                        &panel_path,
+                        query.as_deref(),
+                        host_header.as_deref(),
+                        req_headers.get(header::IF_MATCH),
+                        &token.id,
+                        token.permissions(),
+                        Bytes::new(),
+                        None,
+                        false,
+                    )
+                    .await;
+                json_response(status, &body, &req_headers, self.public_base_url.as_deref())
+            }
             MatchedRoute::Delegate {
                 scopes,
                 panel_path,
@@ -3514,6 +3619,7 @@ impl IntegrationRuntime {
                     || req_headers.contains_key("x-owner-id");
                 if method == HttpMethod::GET
                     && !is_caller_scoped
+                    && !req_headers.contains_key(header::IF_MATCH)
                     && self.read_cache.lock().covers(&panel_path)
                 {
                     return self
@@ -3618,7 +3724,19 @@ impl IntegrationRuntime {
                     let next_val = match sanitizer {
                         None => parsed,
                         Some(BodySanitizer::VmCreate) => {
-                            pick_allowed(&parsed, VM_CREATE_ALLOWED, extra)
+                            let mut picked = pick_allowed(&parsed, VM_CREATE_ALLOWED, extra);
+                            if let Some(obj) = picked.as_object_mut() {
+                                if let Some(coerced) = obj
+                                    .get("computer_os")
+                                    .and_then(Value::as_str)
+                                    .and_then(|s| {
+                                        vm2_slot::machine_spec::coerce_legacy_computer_os(Some(s))
+                                    })
+                                {
+                                    obj.insert("computer_os".into(), Value::String(coerced.into()));
+                                }
+                            }
+                            picked
                         }
                         Some(BodySanitizer::VmPatch) => {
                             pick_allowed(&parsed, VM_PATCH_ALLOWED, extra)
@@ -3794,7 +3912,7 @@ impl IntegrationRuntime {
             let q = query.map(str::to_owned);
             let host = host_header.map(str::to_owned);
             let token = token_id.to_owned();
-            let fut: futures_util::future::BoxFuture<'static, (StatusCode, Value)> =
+            let fut: futures_util::future::BoxFuture<'static, DelegatedResponse> =
                 Box::pin(async move {
                     run_delegated_on(
                         panel_router,
@@ -3816,13 +3934,14 @@ impl IntegrationRuntime {
         };
         if let (Some(hit), Some(age)) = (&existing, age_ms)
             && !force
+            && !hit.revalidate
             && age < READ_CACHE_STALE_MS
         {
             let label = if age < READ_CACHE_FRESH_MS {
                 "hit"
             } else {
                 // Stale-while-revalidate: at most one background rebuild per key.
-                drop(rebuild_list(&self.read_cache, &key, false, load));
+                drop(schedule_list(&self.read_cache, &key, false, false, load));
                 "stale"
             };
             return self
@@ -3852,6 +3971,7 @@ impl IntegrationRuntime {
                     .unwrap_or_else(|| CachedListEntry {
                         seq: 0,
                         at_ms: now_ms(),
+                        revalidate: false,
                         used: 0,
                         status,
                         body,
@@ -4122,8 +4242,7 @@ impl IntegrationRuntime {
 mod contract_tests;
 
 #[cfg(test)]
-mod tests {
-    //! Shared vectors with `legacy/node/test/unit/integration-api.test.mjs`.
+pub(super) mod tests {
     use super::*;
 
     fn golden() -> Value {
@@ -4187,18 +4306,11 @@ mod tests {
         );
     }
 
-    pub(super) fn test_pg_url() -> Option<String> {
-        ["TEST_PG_URL", "VM2API_TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        })
-    }
+    pub(in crate::cp_routes) use gateway_store::test_pg_url;
 
     pub(super) const DISPATCH_TOKEN: &str = "sk-int-it3351-scoped-token-0123456789abcdef";
 
-    pub(super) async fn dispatch_store(
+    pub(in crate::cp_routes) async fn dispatch_store(
         base_url: &str,
         case: &str,
     ) -> (
@@ -4503,7 +4615,8 @@ mod tests {
                     "unavailable_reasons": ["ban_suspected"],
                     "lifecycle": { "state": "quarantined", "since": "2026-01-01T00:00:00Z", "reason": "manual", "extra": "ignored" }
                 }],
-                "proxy_pool": { "total": 12, "ok": 10, "dead": 2, "bound": 8 }
+                "proxy_pool": { "total": 12, "ok": 10, "dead": 2, "bound": 8 },
+                "billing": { "total": { "requests": 12, "errors": 2 } }
             }),
             &json!({ "backend_mode": "standard" }),
         );
@@ -4518,6 +4631,23 @@ mod tests {
         assert_eq!(out["proxy_pool"]["online"], json!(10));
         assert_eq!(out["proxy_pool"]["offline"], json!(2));
         assert_eq!(out["proxy_pool"]["bound_vms"], json!(8));
+        assert_eq!(out["gateway_stats"]["requests"], json!(12));
+        assert_eq!(out["gateway_stats"]["errors"], json!(2));
+        for key in ["passthrough", "convert", "rewrite", "stream", "by_route"] {
+            assert!(out["gateway_stats"].get(key).is_some(), "{key}");
+        }
+    }
+
+    #[test]
+    fn proxy_pool_projection_hides_the_degraded_pool_list() {
+        let out = project_proxy_pool(&json!({
+            "proxies": [{ "id": "px-a" }],
+            "config": { "bind_limit": 5, "degraded_pool_ids": ["px-a"] }
+        }));
+        assert_eq!(
+            out,
+            json!({ "proxies": [{ "id": "px-a" }], "config": { "bind_limit": 5 } })
+        );
     }
 
     #[test]
@@ -4619,6 +4749,7 @@ mod tests {
         CachedListEntry {
             seq: 1,
             at_ms: 0,
+            revalidate: false,
             used: 0,
             status: StatusCode::OK,
             body: Arc::new(body),

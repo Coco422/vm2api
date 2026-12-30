@@ -66,7 +66,9 @@ class SandboxProbeTests(unittest.TestCase):
                 path.write_text(val + "\n", encoding="utf-8")
 
     def test_probe_command_is_bounded_and_unprivileged(self):
-        argv = self.mod._sandbox_probe_command(29000, true_bin="/usr/bin/true")
+        with patch.object(self.mod, "_run_bounded_probe", return_value=(0, b"")):
+            argv = self.mod._sandbox_probe_command(29000, true_bin="/usr/bin/true")
+            fallback = self.mod._sandbox_probe_command(29000, true_bin="/bin/true")
         self.assertEqual(argv[:10], [
             "setpriv",
             "--reuid", "29000",
@@ -89,8 +91,26 @@ class SandboxProbeTests(unittest.TestCase):
             self.assertIn(flag, argv)
         self.assertEqual(argv[-2:], ["--", "/usr/bin/true"])
 
-        fallback = self.mod._sandbox_probe_command(29000, true_bin="/bin/true")
         self.assertEqual(fallback[-2:], ["--", "/bin/true"])
+
+    def test_size_probe_errors_never_allow_an_unlimited_sandbox(self):
+        for error in (
+            FileNotFoundError(),
+            PermissionError(),
+            (None, b""),
+            (1, b"bwrap: Permission denied"),
+            (1, b"bwrap: Unknown option --tmpfs"),
+        ):
+            with (
+                self.subTest(error=error),
+                patch.object(self.mod.shutil, "which", return_value="/usr/bin/tool"),
+                patch.object(self.mod, "_run_bounded_probe", side_effect=[error, error]) as probe,
+            ):
+                with self.assertRaises(self.mod.Failure) as failure:
+                    self.mod._sandbox_probe_command(29000)
+                self.assertEqual(failure.exception.code, "gemini_sandbox_unavailable")
+                self.assertEqual(self.host.probe_sandbox(force=True), "gemini_sandbox_unavailable")
+                self.assertEqual(probe.call_count, 2)
 
     def test_apparmor_evidence_classification_requires_confirmed_evidence(self):
         # 1. Restricted + unconfined -> True
@@ -163,6 +183,7 @@ class SandboxProbeTests(unittest.TestCase):
 
         with (
             patch.object(self.mod.shutil, "which", return_value="/usr/bin/tool"),
+            patch.object(self.mod, "_sandbox_tmpfs_args", return_value=["--tmpfs", "/tmp"]),
             patch.object(
                 self.mod,
                 "_apparmor_sandbox_evidence",
@@ -345,8 +366,10 @@ class AgyAndLoginExitClassificationTests(unittest.TestCase):
         terminal.use_terminal_exec = True
         terminal.login_committed = False
         terminal._token_seen_at = None
+        terminal._oauth_auto_enabled = True
         terminal._oauth_menu_selected = False
         terminal._plain_tail = ""
+        terminal._auth_error = None
         terminal._eof = False
         terminal.display = self.mod.Display()
         terminal.input = bytearray()
@@ -508,6 +531,59 @@ class AgyAndLoginExitClassificationTests(unittest.TestCase):
         terminal._maybe_select_oauth_menu(b"> 1. Google OAuth\r\n")
         self.assertEqual(bytes(terminal.input), b"\r")
 
+    def test_login_auto_selects_agy_160_google_menu(self):
+        terminal, _slave = self._make_login_with_pty(sandbox_issue=None)
+        terminal.flush_input = lambda: None
+
+        terminal._maybe_select_oauth_menu(
+            b"Select login method:\r\n> 1. Continue with Google\r\n"
+        )
+
+        self.assertEqual(bytes(terminal.input), b"\r")
+
+    def test_login_auto_selection_stops_after_user_input_and_unknown_page(self):
+        terminal, _slave = self._make_login_with_pty(sandbox_issue=None)
+        terminal.flush_input = lambda: None
+        terminal.alive = lambda: True
+        terminal.live_profile = lambda: True
+
+        terminal.relay(b"\x1b[A", None, user_input=True)
+        terminal._maybe_select_oauth_menu(
+            b"Select login method:\r\n> 1. Continue with Google\r\n"
+        )
+        self.assertEqual(bytes(terminal.input), b"\x1b[A")
+
+        terminal.input.clear()
+        terminal._oauth_auto_enabled = True
+        terminal._oauth_menu_selected = False
+        terminal._plain_tail = ""
+        terminal._maybe_select_oauth_menu(b"> 1. Continue with Google\r\n")
+        self.assertEqual(bytes(terminal.input), b"")
+
+    def test_login_relay_keeps_terminal_queries_automatic_and_classifies_auth_outcomes(self):
+        terminal, slave = self._make_login_with_pty(sandbox_issue=None)
+        terminal.flush_input = lambda: None
+        terminal.alive = lambda: True
+        terminal.live_profile = lambda: True
+
+        os.write(slave, b"terminal query response\r\n")
+        terminal.relay(b"\x1b[?2026;1$y", None, user_input=False)
+        self.assertTrue(terminal._oauth_auto_enabled)
+        self.assertIsNone(terminal._auth_error)
+
+        os.write(slave, b"Authentication succeeded\r\n")
+        terminal.relay(b"code\r", None, user_input=True)
+        self.assertIsNone(terminal._auth_error)
+
+        for rendered, expected in (
+            (b"Authentication failed: invalid_grant\r\n", "\u6388\u6743\u7801\u65e0\u6548\u6216\u5df2\u5931\u6548\uff0c\u8bf7\u91cd\u65b0\u751f\u6210\u6388\u6743\u94fe\u63a5\u540e\u518d\u8bd5"),
+            (b"Authorization code expired\r\n", "\u6388\u6743\u7801\u5df2\u8fc7\u671f\uff0c\u8bf7\u91cd\u65b0\u751f\u6210\u6388\u6743\u94fe\u63a5\u540e\u518d\u8bd5"),
+        ):
+            terminal._auth_error = None
+            os.write(slave, rendered)
+            terminal.relay(b"code\r", None, user_input=True)
+            self.assertEqual(terminal._auth_error, expected)
+
     def test_login_terminal_relay_drains_final_pty_output_after_process_exit_before_409(self):
         master, slave = pty.openpty()
         tty.setraw(slave)
@@ -522,6 +598,7 @@ class AgyAndLoginExitClassificationTests(unittest.TestCase):
         terminal.use_terminal_exec = True
         terminal.login_committed = False
         terminal._token_seen_at = None
+        terminal._oauth_auto_enabled = True
         terminal._oauth_menu_selected = False
         terminal._plain_tail = ""
         terminal._eof = False
@@ -576,8 +653,7 @@ class AgyAndLoginExitClassificationTests(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, bound_paths)
 
-    def test_agy_and_shard_worker_bwrap_include_ca_cert_mounts(self):
-        expected_ca = self.mod._sandbox_ca_cert_mounts()
+    def _worker_commands(self):
         with tempfile.TemporaryDirectory(prefix="gemini-ca-mounts-") as tmpdir:
             root = Path(tmpdir)
             payload = root / "payload"
@@ -641,10 +717,6 @@ class AgyAndLoginExitClassificationTests(unittest.TestCase):
                     size=(24, 80),
                 )
 
-            agy_argv = captured_agy["argv"]
-            ca_start = agy_argv.index("/etc/ssl/certs") - 1
-            self.assertEqual(agy_argv[ca_start : ca_start + len(expected_ca)], expected_ca)
-
             captured_shard = {}
 
             class FakeProc:
@@ -671,12 +743,36 @@ class AgyAndLoginExitClassificationTests(unittest.TestCase):
                     [(env, "socks5h://u1:pass@192.0.2.15:1080", ((), b""), "gemini-3-flash")],
                 )
 
-            shard_argv = captured_shard["argv"]
-            shard_ca_start = shard_argv.index("/etc/ssl/certs") - 1
-            self.assertEqual(
-                shard_argv[shard_ca_start : shard_ca_start + len(expected_ca)],
-                expected_ca,
-            )
+            return captured_agy["argv"], captured_shard["argv"]
+
+    def test_agy_and_shard_worker_bwrap_include_ca_cert_mounts(self):
+        expected_ca = self.mod._sandbox_ca_cert_mounts()
+        with patch.object(self.mod, "_run_bounded_probe", return_value=(0, b"")):
+            for argv in self._worker_commands():
+                ca_start = argv.index("/etc/ssl/certs") - 1
+                self.assertEqual(argv[ca_start : ca_start + len(expected_ca)], expected_ca)
+
+    def test_tmpfs_limit_matches_selected_bwrap_for_workers_and_probe(self):
+        bwrap = "/opt/fixture/bwrap"
+        limited = ["--size", "134217728", "--tmpfs", "/tmp"]
+        warning = io.StringIO()
+        for result, expected in (
+            ((1, b"bwrap: Unknown option --size\n"), ["--tmpfs", "/tmp"]),
+            ((0, b""), limited),
+        ):
+            with (
+                self.subTest(result=result),
+                patch.object(self.mod, "resolve_bwrap_argv0", return_value=bwrap),
+                patch.object(self.mod, "_run_bounded_probe", return_value=result) as probe,
+                patch.object(self.mod.sys, "stderr", warning),
+            ):
+                for argv in (*self._worker_commands(), self.mod._sandbox_probe_command(29000)):
+                    self.assertIn(bwrap, argv)
+                    end = argv.index("--tmpfs") + 2
+                    self.assertEqual(argv[end - len(expected):end], expected)
+                    self.assertEqual(argv.count("--size"), expected.count("--size"))
+                self.assertEqual(probe.call_args.args[0][-6:], [bwrap, *limited, "--version"])
+        self.assertEqual(warning.getvalue().count("/tmp"), 1)
 
     def test_control_handler_rejects_retired_authorize_and_complete_with_404(self):
         from types import SimpleNamespace

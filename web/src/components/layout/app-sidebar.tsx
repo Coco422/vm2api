@@ -12,11 +12,7 @@ import { sidebarData, visibleNavGroups } from './data/sidebar-data'
 import { NavGroup } from './nav-group'
 import { NavUser } from './nav-user'
 
-export function AppSidebar({
-  onAccountSettings,
-}: {
-  onAccountSettings?: () => void
-}) {
+export function AppSidebar() {
   const { collapsible, variant } = useLayout()
   const me = useAuthStore((s) => s.me)
   const userName = useAuthStore((s) => s.user) || me?.user || 'admin'
@@ -41,7 +37,6 @@ export function AppSidebar({
             avatar: '',
           }}
           views={me ? me.views : []}
-          onAccountSettings={onAccountSettings}
         />
       </SidebarFooter>
       <SidebarRail />

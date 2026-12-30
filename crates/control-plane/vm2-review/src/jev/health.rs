@@ -193,6 +193,8 @@ pub struct TargetSnapshot {
     pub state: TargetState,
     pub retired_reason: Option<u16>,
     pub retired_at_ms: Option<i64>,
+    /// Only timed pauses have a deadline. Round up while the target is still paused.
+    pub seconds_left: Option<i64>,
     pub last_success_at_ms: Option<i64>,
     pub last_error_at_ms: Option<i64>,
     pub last_error_class: Option<String>,
@@ -353,13 +355,6 @@ impl JudgeHealth {
         self.pauses.lock().remove(&target.id()).is_some()
     }
 
-    /// `resumeJevKeys`: clear the pause on all configured targets (when `fingerprint` is empty) or
-    /// those matching `fingerprint`, returning deduplicated fingerprints of the ones that were
-    /// paused, in configuration order.
-    pub fn resume_by_fingerprint(&self, fingerprint: &str) -> Vec<String> {
-        self.resume_by_fingerprint_at(fingerprint, now_ms())
-    }
-
     pub fn resume_by_fingerprint_at(&self, fingerprint: &str, now_ms: i64) -> Vec<String> {
         let entries = self.entries.lock();
         let order = self.order.lock();
@@ -479,6 +474,9 @@ impl JudgeHealth {
                     state,
                     retired_reason: pause.map(|p| p.status),
                     retired_at_ms: pause.map(|p| p.at_ms),
+                    seconds_left: pause
+                        .and_then(|p| p.until_ms)
+                        .map(|until| until.saturating_sub(now_ms).saturating_add(999) / 1000),
                     last_success_at_ms: st.last_success_ms,
                     last_error_at_ms: st.last_error.map(|(at, _)| at),
                     last_error_class: st.last_error.map(|(_, c)| c.as_str()),

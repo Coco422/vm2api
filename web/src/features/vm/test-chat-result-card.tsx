@@ -17,7 +17,6 @@ import {
   groupTestChatStages,
   lineElapsedMs,
 } from './test-chat-types'
-import { useVmPerms } from './vm-perms'
 
 const LEVEL_CLS: Record<string, string> = {
   error: 'text-[color:var(--status-bad)]',
@@ -46,12 +45,10 @@ export function TestChatResultCard({
   running: boolean
   vm?: Vm
 }) {
-  const perms = useVmPerms()
   const [recoveryOpen, setRecoveryOpen] = useState(false)
   const status = result?.status
   // 仅上游 5xx 才自动诊断；缺 status 的网络错不请求，避免误报槽位故障。
   const shouldDiagnose =
-    perms.credential &&
     !!vm &&
     !running &&
     !!result &&
@@ -205,7 +202,7 @@ export function TestChatResultCard({
             {causeLine ? (
               <p className='text-xs text-muted-foreground'>{causeLine}</p>
             ) : null}
-            {perms.recovery && vm ? (
+            {vm ? (
               <Button
                 size='sm'
                 variant='outline'

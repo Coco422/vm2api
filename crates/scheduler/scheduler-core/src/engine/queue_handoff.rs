@@ -9,8 +9,9 @@ use crate::pool_queue::{
 use crate::snapshot::IndexedSnapshot;
 use crate::tier_rank;
 use scheduler_proto::{
-    AcquireRequest, BackendNodeConfig, DecisionExplain, NodeKey, NodeType, PoolAvailabilityState,
-    PoolConfig, PoolId, PoolMemberConfig, QueueKind, ScheduleError, ScopedSessionKey,
+    AcquireRequest, DecisionExplain, IntraTierStrategy, ModelFamily, NodeKey, NodeType,
+    PoolAvailabilityState, PoolConfig, PoolId, PoolMemberConfig, QueueKind, ScheduleError,
+    ScopedSessionKey,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -295,7 +296,7 @@ impl SchedulerEngine {
         }
     }
 
-    /// O(1) targeted direct handoff when `node_key` becomes freer (release / switch / telemetry / unrest / recovery).
+    /// Wake compatible waiters when a node becomes freer.
     /// Checks `has_waiters()` (~1ns) and touches ONLY pools containing `node_key` via reverse `node_pools`.
     pub(super) fn try_handoff_for_node(&self, node_key: &NodeKey) {
         let snap = self.config.load();
@@ -315,7 +316,8 @@ impl SchedulerEngine {
         };
 
         // ~1ns fast exit when node has no free concurrency right now
-        if !rt.fast.has_free_concurrency_fast() {
+        let overflow = node.capacity.sticky_overflow;
+        if !rt.fast.has_room_fast(overflow) {
             return;
         }
         for pool_id in pool_ids {
@@ -334,8 +336,30 @@ impl SchedulerEngine {
             if !member.enabled {
                 continue;
             }
-            let _ = self.handoff_node_to_pool_queue(&snap, pool, member, node, &rt, &queue);
-            if !rt.fast.has_free_concurrency_fast() {
+            // One telemetry batch can reopen several accounts before its first wake.
+            // A targeted drain would spend all of those tickets on the first account.
+            let family = match node.node_type {
+                NodeType::CodexVm => Some(ModelFamily::Openai),
+                NodeType::GeminiEnv => Some(ModelFamily::Gemini),
+                _ => None,
+            };
+            if family
+                .and_then(|f| snap.get_vendor_pool(pool_id, f))
+                .is_some_and(|p| balanced_account(p, member))
+                && pool.members.iter().any(|other| {
+                    other.enabled
+                        && other.node_type == member.node_type
+                        && other.node_key != *node_key
+                        && snap
+                            .get_node_rt(&other.node_key)
+                            .is_some_and(|peer| peer.fast.has_free_concurrency_fast())
+                })
+            {
+                self.try_handoff_pool(pool_id);
+            } else {
+                self.handoff_node_to_pool_queue(&snap, pool, member, &rt, &queue, false);
+            }
+            if !rt.fast.has_room_fast(overflow) {
                 break;
             }
         }
@@ -354,6 +378,42 @@ impl SchedulerEngine {
         let Some(pool) = snap.get_pool(pool_id) else {
             return;
         };
+        // Bound the work to the tickets present at this wake. A successful balanced
+        // grant changes the least-loaded peer, so rank again before the next grant.
+        let mut policies = smallvec::SmallVec::<[(&PoolConfig, usize); 3]>::new();
+        {
+            let inner = queue.inner.lock();
+            if !matches!(pool.id.as_str(), "__virtual_all__" | "__virtual_api__") {
+                policies.push((pool, inner.total_len()));
+            } else {
+                for ticket in inner.continuing.iter().chain(&inner.normal) {
+                    let policy = queue_policy(&snap, pool, &ticket.req);
+                    if let Some((_, depth)) = policies
+                        .iter_mut()
+                        .find(|(p, _)| p.intra_tier_strategy == policy.intra_tier_strategy)
+                    {
+                        *depth += 1;
+                    } else {
+                        policies.push((policy, 1));
+                    }
+                }
+            }
+        }
+        for (policy, depth) in policies {
+            for _ in 0..depth {
+                if !self.handoff_pool_round(&snap, policy, &queue) {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn handoff_pool_round(
+        &self,
+        snap: &IndexedSnapshot,
+        pool: &PoolConfig,
+        queue: &crate::pool_queue::PoolAdmissionQueue,
+    ) -> bool {
         let now = self.now_ms();
         let mut candidates: Vec<(usize, AdmittedCandidate<'_>, Arc<NodeRuntimeState>)> =
             Vec::with_capacity(pool.members.len());
@@ -374,11 +434,13 @@ impl SchedulerEngine {
             else {
                 continue;
             };
-            if !rt.fast.has_free_concurrency_fast() {
+            if !rt.fast.has_room_fast(node.capacity.sticky_overflow)
+                || rt.fast.is_fast_blocked_at(now)
+            {
                 continue;
             }
             let (cls, metrics) = admission::classify_node(
-                &snap,
+                snap,
                 pool,
                 member,
                 node,
@@ -388,6 +450,7 @@ impl SchedulerEngine {
                 false,
                 false,
                 Some(&self.daily_ledger),
+                Some(&self.daily_image_ledger),
                 Some(&self.account_caps),
                 now,
             );
@@ -430,7 +493,7 @@ impl SchedulerEngine {
         }
 
         if candidates.is_empty() {
-            return;
+            return false;
         }
         let admitted_only: Vec<AdmittedCandidate<'_>> =
             candidates.iter().map(|(_, c, _)| c.clone()).collect();
@@ -454,14 +517,7 @@ impl SchedulerEngine {
                 .find(|(_, c, _)| c.node_key == ranked_cand.node_key)
             {
                 let member = &pool.members[*member_idx];
-                let handed = self.handoff_node_to_pool_queue(
-                    &snap,
-                    pool,
-                    member,
-                    ranked_cand.node_cfg,
-                    rt,
-                    &queue,
-                );
+                let handed = self.handoff_node_to_pool_queue(snap, pool, member, rt, queue, true);
                 for _ in 0..handed {
                     tier_rank::commit_swrr_pick(
                         pool,
@@ -470,8 +526,12 @@ impl SchedulerEngine {
                         &self.swrr_states,
                     );
                 }
+                if handed > 0 && balanced_account(pool, member) {
+                    return true;
+                }
             }
         }
+        false
     }
 
     pub(super) fn try_handoff_all_waiting_pools(&self) {
@@ -489,22 +549,35 @@ impl SchedulerEngine {
         snap: &IndexedSnapshot,
         pool: &PoolConfig,
         member: &PoolMemberConfig,
-        node: &BackendNodeConfig,
         rt: &NodeRuntimeState,
         queue: &crate::pool_queue::PoolAdmissionQueue,
+        ranked: bool,
     ) -> usize {
+        let Some(node) = snap.get_node(&member.node_key) else {
+            return 0;
+        };
+        let Some(base) = snap.get_pool(&pool.id) else {
+            return 0;
+        };
         let now = self.now_ms();
+        if rt.fast.is_fast_blocked_at(now) {
+            return 0;
+        }
         let mut skipped: Vec<AdmissionTicket> = Vec::new();
         let mut handed_off = 0usize;
 
-        while rt.fast.has_free_concurrency_fast() {
+        let overflow = node.capacity.sticky_overflow;
+        while rt.fast.has_room_fast(overflow) {
+            // Above the limit, only sessions returning to this node may leave the queue.
+            let free = rt.fast.has_free_concurrency_fast();
             let ticket_opt = {
                 let mut inner = queue.inner.lock();
                 inner.pop_next_matching(now, |t| {
-                    t.only_node
-                        .as_ref()
-                        .is_none_or(|only| *only == node.node_key)
-                        && admission::request_matches_static_node(pool, member, node, &t.req)
+                    (free || t.own_continuing_node.as_ref() == Some(&node.node_key))
+                        && (!ranked
+                            || pool.intra_tier_strategy
+                                == queue_policy(snap, base, &t.req).intra_tier_strategy)
+                        && t.accepts(snap, pool, member, node)
                 })
             };
 
@@ -546,7 +619,7 @@ impl SchedulerEngine {
 
             if let Some(slot) = self.try_reserve_slot(
                 snap,
-                pool,
+                snap.request_pool(base, &ticket.req),
                 member,
                 node,
                 rt,
@@ -559,6 +632,7 @@ impl SchedulerEngine {
                 continuing_own_session,
                 false,
                 true,
+                &mut false,
                 false,
                 None,
                 now,
@@ -567,6 +641,9 @@ impl SchedulerEngine {
                     // Sibling pool in joint multi-pool wait already won this ticket!
                     if let Some(acc_key) = slot.daily_account_key.as_deref() {
                         self.daily_ledger.rollback(acc_key, &slot.lease_id);
+                    }
+                    if let Some(acc_key) = slot.daily_image_account_key.as_deref() {
+                        self.daily_image_ledger.rollback(acc_key, &slot.lease_id);
                     }
                     self.rollback_node_slot_raw(
                         rt,
@@ -583,12 +660,18 @@ impl SchedulerEngine {
                 match ticket.tx.send(slot) {
                     Ok(()) => {
                         handed_off += 1;
-                        // Direct handoff succeeded! Keep checking if node still has more free seats.
+                        if ranked && balanced_account(pool, member) {
+                            break;
+                        }
                     }
                     Err(unclaimed_slot) => {
                         // Waiter closed/timed out in the race window -> roll back and continue!
                         if let Some(acc_key) = unclaimed_slot.daily_account_key.as_deref() {
                             self.daily_ledger
+                                .rollback(acc_key, &unclaimed_slot.lease_id);
+                        }
+                        if let Some(acc_key) = unclaimed_slot.daily_image_account_key.as_deref() {
+                            self.daily_image_ledger
                                 .rollback(acc_key, &unclaimed_slot.lease_id);
                         }
                         self.rollback_node_slot_raw(
@@ -607,7 +690,7 @@ impl SchedulerEngine {
                 // Reservation failed for this ticket (either live gate like `new_sessions_blocked`
                 // rejected this ticket, OR the node raced full). Preserve FIFO order!
                 skipped.push(ticket);
-                if !rt.fast.has_free_concurrency_fast() {
+                if !rt.fast.has_room_fast(overflow) {
                     break;
                 }
             }
@@ -623,5 +706,24 @@ impl SchedulerEngine {
             }
         }
         handed_off
+    }
+}
+
+fn balanced_account(pool: &PoolConfig, member: &PoolMemberConfig) -> bool {
+    pool.members.len() > 1
+        && matches!(member.node_type, NodeType::CodexVm | NodeType::GeminiEnv)
+        && pool.intra_tier_strategy.canonical() == IntraTierStrategy::Balanced
+}
+
+// Mixed virtual pools can have a different default strategy than the native
+// account pool. Keep other vendors on their existing queue ordering.
+fn queue_policy<'a>(
+    snap: &'a IndexedSnapshot,
+    pool: &'a PoolConfig,
+    req: &AcquireRequest,
+) -> &'a PoolConfig {
+    match req.model_family {
+        ModelFamily::Openai | ModelFamily::Gemini => snap.request_pool(pool, req),
+        _ => pool,
     }
 }

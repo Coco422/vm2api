@@ -86,19 +86,9 @@ impl SessionGateTable {
         self.gates.len()
     }
 
-    /// Read-only snapshot of live waiter counts per busy gate, for observability only.
-    /// Returns `(gate_key, busy, live_waiter_count)` for every gate that currently holds
-    /// an in-flight session; waiter counts are taken after pruning closed channels so
-    /// abandoned waiters are not overcounted. Never blocks acquisitions: each entry is
-    /// visited under its own shard lock, mirroring `peek`.
-    pub fn busy_gate_waiters(&self) -> Vec<(ScopedSessionKey, bool, usize)> {
-        let mut out = Vec::with_capacity(self.gates.len());
-        for entry in self.gates.iter() {
-            let state = entry.value();
-            let live = state.waiters.iter().filter(|w| !w.tx.is_closed()).count();
-            out.push((entry.key().clone(), state.holder.is_some(), live));
-        }
-        out
+    pub(crate) fn holder_without_waiters(&self, key: &ScopedSessionKey) -> Option<GateToken> {
+        let state = self.gates.get(key)?;
+        state.holder.filter(|_| state.waiters.is_empty())
     }
 
     /// Record a rejected gate wait due to zero remaining caller budget.

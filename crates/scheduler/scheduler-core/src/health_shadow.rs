@@ -15,7 +15,7 @@ use credential_health::{
     Axis, Channel, CredentialState, Evidence, HealthState, Observation, PersistedHealthSlot,
     Platform, ReasonCode, Schedulability, Scope, Signal, Source, Verdict, apply,
     can_accept_control_plane_enable, clear_recoverable, export_long_lived_slots,
-    hydrate_from_persisted, manual_unban, reset_for_new_credential, verdict,
+    hydrate_from_persisted, reset_for_new_credential, verdict,
 };
 use dashmap::DashMap;
 use parking_lot::Mutex;
@@ -39,6 +39,7 @@ pub struct ObserveOutcome {
     pub verdict: Option<Verdict>,
     pub breaker_tripped: bool,
     pub accepted: usize,
+    pub quarantine_suppressed: bool,
 }
 
 #[derive(Default)]
@@ -247,26 +248,27 @@ impl CredentialHealthTracker {
         key: &NodeKey,
         binding: Option<&scheduler_proto::GeminiTurnBinding>,
         now_ms: u64,
-    ) -> Option<Verdict> {
+    ) -> (Option<Verdict>, bool) {
         let Some(binding) = binding else {
-            if self.gemini_generations.remove(key).is_some() {
+            let changed = self.gemini_generations.remove(key).is_some();
+            if changed {
                 self.states.remove(key);
             }
-            return None;
+            return (None, changed);
         };
         let generation = binding.credential_generation.clone();
-        if self
+        let generation_changed = self
             .gemini_generations
             .insert(key.clone(), generation.clone())
-            != Some(generation)
-        {
+            != Some(generation);
+        if generation_changed {
             self.states.remove(key);
         }
         let state = self
             .states
             .entry(key.clone())
             .or_insert_with(|| HealthState::new(Channel::GeminiHost));
-        Some(verdict(&state, now_ms))
+        (Some(verdict(&state, now_ms)), generation_changed)
     }
 
     pub(crate) fn uses_gemini_model_test(&self, key: &str) -> bool {
@@ -314,10 +316,6 @@ impl CredentialHealthTracker {
             .is_none_or(|entry| can_accept_control_plane_enable(entry.value(), now_ms))
     }
 
-    pub fn is_breaker_tripped(&self, platform: Platform) -> bool {
-        self.breaker.lock().is_tripped(platform)
-    }
-
     pub fn reset_breaker(&self, raw_platform: &str, now_ms: u64) -> HealthBreakerResetResponse {
         let Some(platform) = Self::parse_platform(raw_platform) else {
             return HealthBreakerResetResponse {
@@ -347,6 +345,14 @@ impl CredentialHealthTracker {
             }
         }
         Value::Object(map)
+    }
+
+    pub fn is_breaker_tripped(&self, platform: Platform, now_ms: u64) -> bool {
+        self.breaker
+            .lock()
+            .snapshot(now_ms)
+            .get(&platform)
+            .is_some_and(|s| s.tripped)
     }
 
     pub fn shadow_report(
@@ -414,6 +420,7 @@ impl CredentialHealthTracker {
                 verdict: None,
                 breaker_tripped: false,
                 accepted: 0,
+                quarantine_suppressed: false,
             };
         };
         let scope = quota_group
@@ -481,6 +488,7 @@ impl CredentialHealthTracker {
                         | "invalid_grant"
                         | "account_banned"
                         | "organization_disabled"
+                        | "account_on_hold"
                         | "tos_violation"
                         | "account_suspended"
                         | "gemini_account_suspended",
@@ -606,7 +614,13 @@ impl CredentialHealthTracker {
                     codex_limited_until_ms: failure
                         .quota_headers
                         .as_ref()
-                        .and_then(|q| q.resets_at_ms)
+                        .and_then(|q| {
+                            (q.rejected_5h
+                                || q.rejected_7d
+                                || effective_class == ErrorClass::QuotaExhausted)
+                                .then_some(q.resets_at_ms)
+                                .flatten()
+                        })
                         .or(retry_at_ms.filter(|_| effective_class == ErrorClass::QuotaExhausted)),
                     grant_dead: matches!(
                         raw_error_code.as_deref(),
@@ -664,6 +678,7 @@ impl CredentialHealthTracker {
                 verdict: None,
                 breaker_tripped: false,
                 accepted: 0,
+                quarantine_suppressed: false,
             };
         };
         let obs = Observation {
@@ -689,6 +704,7 @@ impl CredentialHealthTracker {
                 verdict: None,
                 breaker_tripped: false,
                 accepted: 0,
+                quarantine_suppressed: false,
             };
         };
         let obs = Observation {
@@ -904,41 +920,6 @@ impl CredentialHealthTracker {
         changed
     }
 
-    pub fn manual_unban_node(
-        &self,
-        node_key: &NodeKey,
-        delta_ring: &DirtyDeltaRing,
-        now_ms: u64,
-    ) -> bool {
-        let Some((node_type, node_id)) = Self::infer_node_type_and_id(node_key.as_str()) else {
-            return false;
-        };
-        let Some(channel) = self.node_channel(node_key, node_type, None) else {
-            return false;
-        };
-        let prev = self
-            .states
-            .get(node_key)
-            .map(|e| e.value().clone())
-            .unwrap_or_else(|| HealthState::new(channel));
-        let tr = manual_unban(prev, now_ms, now_ms);
-        let changed = !tr.events.is_empty();
-        if changed {
-            self.sync_persisted_slots(
-                node_type,
-                node_key,
-                node_id.as_str(),
-                &tr.state,
-                delta_ring,
-                now_ms,
-                true,
-                |_| true,
-            );
-            self.states.insert(node_key.clone(), tr.state);
-        }
-        changed
-    }
-
     pub fn record_control_plane_enable_shadow_diff(
         &self,
         node_type: NodeType,
@@ -1005,6 +986,11 @@ impl CredentialHealthTracker {
                 ReasonCode::AccountBanned
                     | ReasonCode::CredentialRevoked
                     | ReasonCode::BanSuspected
+                    | ReasonCode::Reauth
+                    | ReasonCode::VerifyAccount
+                    | ReasonCode::LocationUnsupported
+                    | ReasonCode::ClientUnsupported
+                    | ReasonCode::AccountIneligible
             )
         });
         let total_nodes = cfg
@@ -1022,8 +1008,7 @@ impl CredentialHealthTracker {
             }
         };
         let mode = cfg.credential_health.mode_for_node_type(node_type);
-        if channel != Channel::GeminiHost
-            && mode == CredentialHealthMode::Enforce
+        if (mode == CredentialHealthMode::Enforce || channel == Channel::GeminiHost)
             && entered_quarantine
             && breaker_tripped
         {
@@ -1032,6 +1017,7 @@ impl CredentialHealthTracker {
                 verdict: self.verdict_for(node_key.as_str(), now_ms),
                 breaker_tripped: true,
                 accepted: 0,
+                quarantine_suppressed: true,
             };
         }
         let v = verdict(&tr.state, now_ms);
@@ -1066,6 +1052,7 @@ impl CredentialHealthTracker {
             verdict: Some(v),
             breaker_tripped,
             accepted,
+            quarantine_suppressed: false,
         }
     }
 
@@ -1934,7 +1921,7 @@ mod tests {
             let health = &live.health_verdict.as_ref().unwrap()["gemini"];
             assert!(!live.schedulable);
             assert_eq!(health["runtime_fault"], "gemini_proxy_unavailable");
-            assert_eq!(health["next_probe_at_ms"], now + 60_000);
+            assert_eq!(health["next_probe_at_ms"], now + 600_000);
             assert_eq!(health["last_test"]["http_status"] == 200, previously_valid);
             assert!(
                 engine
@@ -1943,7 +1930,7 @@ mod tests {
                     .credential_health_upserts
                     .is_empty()
             );
-            clock.advance_ms(50_000);
+            clock.advance_ms(590_000);
             assert!(!engine.live_snapshot().nodes[0].schedulable);
             engine.observe_health(HealthObserveRequest {
                 node_key: node.node_key.clone(),

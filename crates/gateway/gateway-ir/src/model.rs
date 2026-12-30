@@ -504,18 +504,6 @@ pub enum SealedBlob {
     },
 }
 
-impl SealedBlob {
-    pub fn vendor_proto(&self) -> VendorProto {
-        match self {
-            Self::AnthropicRedactedThinking { .. } => VendorProto::Anthropic,
-            Self::ResponsesEncryptedContent { .. } | Self::ResponsesCallbackItemAdded { .. } => {
-                VendorProto::OpenAiResponses
-            }
-            Self::Opaque { proto, .. } => *proto,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaKind {
@@ -874,11 +862,6 @@ pub fn is_pure_pasted_content_block(text: &str) -> bool {
         .is_some_and(|m| m.start() == 0 && m.end() == trimmed.len())
 }
 
-/// Checks if `text` contains one or more `<pasted_content id="xxxx">` spans.
-pub fn contains_pasted_content_span(text: &str) -> bool {
-    text.contains("<pasted_content") && PASTED_CONTENT_PAIR_RE.is_match(text)
-}
-
 /// Single linear conversation element in [`NormalizedFlatRequest::items`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct FlatItem {
@@ -1123,6 +1106,11 @@ pub struct PlatformPassthrough {
     /// toolless continuation turns.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub namespaced_tools: BTreeMap<String, (CompactString, String)>,
+    /// Inbound `function_call.encrypted_function_args` by `call_id`: the parameters whose value in
+    /// `args_json` is ciphertext only the issuing Codex account may receive. An empty list says all
+    /// of them are plain text, which a call without an entry leaves open.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sealed_tool_args: BTreeMap<String, Vec<String>>,
     /// True when an OpenAI Responses request explicitly declared a top-level `tools` array
     /// (even if empty `[]`), distinguishing full replacement from `input[].additional_tools`
     /// incremental additions during `previous_response_id` expansion.

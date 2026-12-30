@@ -5,7 +5,10 @@
 use super::{GeminiPanel, PANEL_PATH};
 use crate::answer::{PRIVATE_NO_CACHE, PanelAnswer};
 use crate::collab::{ProxyPoolView, SlotReadBatch};
-use crate::envview::{EnvViewInput, environment_view, inventory_proxy_url, sha256_hex};
+use crate::envview::{
+    EnvViewInput, environment_view, inventory_proxy_url, proxy_record_for, proxy_risk_flags_for,
+    sha256_hex, shared_slash24_env_ids,
+};
 use crate::error::PanelError;
 use crate::etag::{compute_etag, derive_etag, matches_etag};
 use crate::inventory::{inventory_key_of, normalize_owner_id};
@@ -155,6 +158,10 @@ impl ProxyPoolView for ProxySnapshot {
         self.inner.bind_limit_gemini()
     }
 
+    fn degraded_pool_ids(&self) -> Option<Vec<String>> {
+        self.inner.degraded_pool_ids()
+    }
+
     fn label_of(&self, id: &str) -> Option<Option<String>> {
         self.inner.label_of(id)
     }
@@ -174,6 +181,8 @@ pub(crate) struct InvCtx {
     /// One copy of the proxy pool per load, shared by the overlay digest, every row's view and the
     /// cache hits of that load (never one pool lock per environment).
     proxies: Option<Arc<ProxySnapshot>>,
+    /// Active environment IDs whose bound proxy shares an IPv4 `/24` subnet with another active env.
+    shared_slash24_envs: std::collections::HashSet<String>,
     slots: Option<Arc<SlotReadBatch>>,
 }
 
@@ -219,6 +228,7 @@ pub struct ToEnvOpts<'a> {
     pub credential_lifecycle: Option<Value>,
     pub credential_aggregate: Option<Value>,
     pub credential_history: Option<Value>,
+    pub shared_slash24: bool,
     /// The inventory request's snapshot (`None` = read each collaborator for this view).
     pub ctx: Option<&'a InvCtx>,
 }
@@ -255,6 +265,11 @@ struct InvLoad {
 #[derive(Default)]
 pub(crate) struct InvState {
     cache: Option<Arc<InvEntry>>,
+    /// A validated scheduler /list can supply the next panel build once. A write or a
+    /// panel read started after that /list always takes precedence.
+    host_sample: Option<(Instant, Vec<u8>)>,
+    require_after: Option<Instant>,
+    refresh_failed: bool,
     /// The one shared build in flight. Its task always clears this on exit (normal, error,
     /// timeout, cancellation and unwind) through [`InflightGuard`].
     inflight: Option<InvLoad>,
@@ -265,15 +280,30 @@ pub(crate) struct InvState {
     pub(crate) epoch: u64,
     /// `lastProjectedEntry`: views a fresh load may reuse row by row.
     last: Option<Arc<InvEntry>>,
+    /// Only a source of fingerprint-matched rows, never an answer or a last-good candidate.
+    previous: Option<Arc<InvEntry>>,
 }
 
 impl InvState {
-    /// `invalidateInventoryCache`: a write renders every row again on the next load.
-    pub(crate) fn invalidate(&mut self) {
+    fn has_fresh_sample(&self, swr_ms: i64) -> bool {
+        self.host_sample
+            .as_ref()
+            .is_some_and(|(at, _)| at.elapsed().as_millis() < swr_ms as u128)
+    }
+
+    pub(crate) fn invalidate(&mut self, reuse_rows: bool) {
         self.epoch += 1;
+        self.require_after = Some(Instant::now());
+        self.host_sample = None;
         self.cache = None;
+        self.refresh_failed = false;
         self.inflight = None;
-        self.last = None;
+        if reuse_rows {
+            self.previous = self.last.take().or_else(|| self.previous.take());
+        } else {
+            self.previous = None;
+            self.last = None;
+        }
     }
 
     /// Register a new build at the current epoch: `(epoch, seq)` are fixed here, so a write
@@ -290,6 +320,8 @@ impl InvState {
             return false;
         }
         self.published_seq = seq;
+        self.previous = None;
+        self.refresh_failed = false;
         self.last = Some(entry.clone());
         if cache {
             self.cache = Some(entry.clone());
@@ -308,6 +340,9 @@ impl Drop for InflightGuard {
     fn drop(&mut self) {
         let mut st = self.panel.inv.lock();
         if st.inflight.as_ref().is_some_and(|l| l.seq == self.seq) {
+            // Only the current registration can mark the retained snapshot as degraded.
+            // A successful load publishes before dropping its guard, including on bypass.
+            st.refresh_failed = self.seq > st.published_seq;
             st.inflight = None;
         }
     }
@@ -383,6 +418,17 @@ fn row_needs_reproject(kept: &Value, id: &str, rendered: i64, ctx: &InvCtx) -> b
 }
 
 impl GeminiPanel {
+    /// Only the topology reader for this panel's control socket supplies samples. Use the
+    /// start of its read, since a reply arriving after a mutation can still predate it.
+    pub fn observe_host_list(&self, started: Instant, body: Vec<u8>) {
+        let mut st = self.inv.lock();
+        if st.require_after.is_some_and(|at| started <= at) || st.inflight.is_some() {
+            return;
+        }
+        st.require_after = Some(started);
+        st.host_sample = Some((started, body));
+    }
+
     /// `envOwnerOf(envId)`.
     pub fn env_owner_of(&self, env_id: &str) -> Option<String> {
         self.deps.owners.as_ref().and_then(|o| o.get_owner(env_id))
@@ -398,10 +444,17 @@ impl GeminiPanel {
     /// One snapshot of every per-environment collaborator for an inventory request.
     pub(crate) fn inventory_ctx(
         &self,
+        raw_envs: &Value,
         env_ids: &[String],
         slots: Option<Arc<SlotReadBatch>>,
         proxies: Option<Arc<ProxySnapshot>>,
     ) -> InvCtx {
+        let shared_slash24_envs = match (raw_envs.as_array(), proxies.as_deref()) {
+            (Some(rows), Some(pool)) => {
+                shared_slash24_env_ids(rows, pool, |id| self.env_owner_of(id))
+            }
+            _ => std::collections::HashSet::new(),
+        };
         InvCtx {
             now: self.now(),
             prefs: self.deps.prefs.snapshot(),
@@ -413,6 +466,7 @@ impl GeminiPanel {
                 .filter_map(|id| self.deps.scheduler.inflight_of(id).map(|v| (id.clone(), v)))
                 .collect(),
             proxies,
+            shared_slash24_envs,
             slots,
         }
     }
@@ -468,6 +522,10 @@ impl GeminiPanel {
             ),
             None => None,
         };
+        let billing_restarted = match batch {
+            Some(b) => b.billing_restarted.contains(id),
+            None => self.deps.slot_sync.billing_restarted(id),
+        };
         let (stored, mut pref, global) = match ctx {
             Some(c) => (
                 c.prefs.get(id),
@@ -517,9 +575,12 @@ impl GeminiPanel {
             supplier_tag,
             slot_identity,
             credential_lifecycle,
+            billing_restarted,
             credential_aggregate: opts.credential_aggregate,
             credential_history: opts.credential_history,
             lifetime_accounts: opts.lifetime,
+            shared_slash24: opts.shared_slash24
+                || ctx.is_some_and(|c| c.shared_slash24_envs.contains(id)),
             catalog: self.deps.catalog.as_ref(),
             profiles: self.deps.profiles.as_ref(),
         };
@@ -566,18 +627,21 @@ impl GeminiPanel {
                     .cloned()
                     .unwrap_or(Value::Null)
             };
-            let proxy_digest = pool.and_then(|pool| {
-                inventory_proxy_url(
-                    Some(pool),
-                    raw.get("proxy_id").and_then(Value::as_str).unwrap_or(""),
-                    owner.as_deref(),
-                )
+            let proxy_id = raw.get("proxy_id").and_then(Value::as_str).unwrap_or("");
+            let proxy_digest =
+                pool.and_then(|pool| inventory_proxy_url(Some(pool), proxy_id, owner.as_deref()));
+            let proxy_row = pool.and_then(|pool| {
+                proxy_record_for(pool, proxy_id, owner.as_deref())
+                    .or_else(|| pool.with_auth(proxy_id))
             });
+            let risk_flags =
+                proxy_risk_flags_for(proxy_row.as_ref(), ctx.shared_slash24_envs.contains(&id));
             let row = Value::Array(vec![
                 Value::from(id.clone()),
                 owner.map_or(Value::Null, Value::from),
                 supplier,
                 proxy_digest.map_or(Value::Null, |u| Value::from(sha256_hex(&u))),
+                Value::Array(risk_flags.into_iter().map(Value::from).collect()),
                 ctx.inflight.get(&id).cloned().unwrap_or(Value::Null),
                 ctx.prefs.resolved(&id),
                 ctx.prefs.get(&id)["subscription_expires_account"].clone(),
@@ -620,6 +684,7 @@ impl GeminiPanel {
                 .and_then(|b| b.identities.get(id).cloned())
                 .unwrap_or(Value::Null),
             lifecycle.cloned().unwrap_or(Value::Null),
+            Value::Bool(batch.is_some_and(|b| b.billing_restarted.contains(id))),
             Value::Array(archive),
         ])
         .to_string()
@@ -795,10 +860,26 @@ impl GeminiPanel {
     ) -> Result<Arc<InvEntry>, PanelError> {
         let started = Instant::now();
         let crag = self.deps.crag.clone();
-        if let Some(sub) = crag.as_ref().filter(|s| s.has_sync_pending()) {
+        let sample = {
+            let mut st = self.inv.lock();
+            if load_epoch == st.epoch {
+                st.require_after = Some(Instant::now());
+                let use_sample = !force_refresh && st.has_fresh_sample(self.swr_ms());
+                st.host_sample.take().filter(|_| use_sample)
+            } else {
+                None
+            }
+        };
+        let mut sample_age = 0;
+        let mut view = if let Some(sub) = crag.as_ref().filter(|s| s.has_sync_pending()) {
             let _ = sub.recover().await;
-        }
-        let mut view = self.deps.host.call("list", empty()).await?;
+            self.deps.host.call("list", empty()).await?
+        } else if let Some((at, body)) = sample {
+            sample_age = at.elapsed().as_millis() as i64;
+            serde_json::from_slice(&body).map_err(|_| PanelError::protocol())?
+        } else {
+            self.deps.host.call("list", empty()).await?
+        };
         if !matches!(view.get("environments"), Some(Value::Array(_))) {
             return Err(PanelError::protocol());
         }
@@ -853,17 +934,23 @@ impl GeminiPanel {
         let (entry, overlay_ms, project_ms) = self
             .inventory_work(move |panel| {
                 let overlay_started = Instant::now();
-                let ctx = panel.inventory_ctx(&live_ids, slots.map(Arc::new), proxies);
+                let ctx = panel.inventory_ctx(
+                    &view["environments"],
+                    &live_ids,
+                    slots.map(Arc::new),
+                    proxies,
+                );
                 let overlay = panel.compute_overlay(&view["environments"], &ctx);
                 let overlay_ms = overlay_started.elapsed().as_millis();
                 let previous = if force_refresh {
                     None
                 } else {
-                    panel.inv.lock().last.clone()
+                    let st = panel.inv.lock();
+                    st.last.clone().or_else(|| st.previous.clone())
                 };
                 let project_started = Instant::now();
                 let entry = Arc::new(panel.project_entry(
-                    ctx.now,
+                    ctx.now - sample_age,
                     Arc::new(view),
                     subscription,
                     Arc::new(billing),
@@ -976,7 +1063,12 @@ impl GeminiPanel {
     fn refresh_overlay(&self, base: Arc<InvEntry>) -> Result<Arc<InvEntry>, PanelError> {
         let ids = env_ids_of(&base.raw_view["environments"]);
         // The load's own pool copy: a cache hit costs no pool lock at all.
-        let ctx = self.inventory_ctx(&ids, base.slots.clone(), base.proxies.clone());
+        let ctx = self.inventory_ctx(
+            &base.raw_view["environments"],
+            &ids,
+            base.slots.clone(),
+            base.proxies.clone(),
+        );
         let current = self.compute_overlay(&base.raw_view["environments"], &ctx);
         let any_row_expired = base.row_keys.iter().any(|(id, (_, rendered))| {
             base.views_by_id
@@ -1029,15 +1121,18 @@ impl GeminiPanel {
                 let mut st = self.inv.lock();
                 let now = self.now();
                 let age = st.cache.as_ref().map(|c| (now - c.at).max(0));
+                let degraded = req.integration && st.refresh_failed;
                 match (st.cache.clone(), age) {
-                    (Some(c), Some(a)) if a <= swr => Plan::Use(c, "hit"),
-                    (Some(c), Some(a)) if a <= self.stale_ms() => {
+                    (Some(c), Some(a)) if a <= swr => {
+                        Plan::Use(c, if degraded { "stale-error" } else { "hit" })
+                    }
+                    (Some(c), Some(a)) if a <= self.stale_ms() && !st.has_fresh_sample(swr) => {
                         // Stale-while-revalidate: the refresh is the same single registration a
                         // miss would share, and nobody waits on it here.
                         if st.inflight.is_none() {
                             drop(self.register_load(&mut st, false));
                         }
-                        Plan::Use(c, "stale")
+                        Plan::Use(c, if degraded { "stale-error" } else { "stale" })
                     }
                     _ => match &st.inflight {
                         Some(l) => Plan::Await(l.fut.clone(), "hit"),
@@ -1349,6 +1444,7 @@ mod tests {
                 .collect();
             Box::pin(async move {
                 Some(SlotReadBatch {
+                    billing_restarted: Default::default(),
                     identities,
                     lifecycles: HashMap::new(),
                     format_lifecycle: |_, _| None,
@@ -1408,6 +1504,34 @@ mod tests {
             .expect("inventory");
         assert_eq!(ans.status, 200, "{:?}", ans.body);
         ans
+    }
+
+    #[tokio::test]
+    async fn inventory_keeps_disabled_environments_without_a_proxy() {
+        let f = fixture();
+        let list = json!({"environments": [
+            {"id":env_id(0), "auth_state":"authorized", "proxy_id":"px-0"},
+            {"id":env_id(1), "auth_state":"disabled", "proxy_id":null},
+            {"id":env_id(2), "auth_state":"disabled"}
+        ]});
+        f.panel
+            .observe_host_list(Instant::now(), serde_json::to_vec(&list).unwrap());
+
+        let answer = get(&f.panel).await;
+        let data = &answer.body.as_ref().unwrap()["data"];
+        assert_eq!(data["available"], true);
+        let rows = data["environments"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["auth_state"], "authorized");
+        assert_eq!(rows[0]["proxy_id"], "px-0");
+        assert_eq!(rows[0]["proxy_ready"], true);
+        for row in &rows[1..] {
+            assert_eq!(row["auth_state"], "disabled");
+            assert_eq!(row["status"], "disabled");
+            assert_eq!(row["schedulable"], false);
+            assert_eq!(row.get("proxy_id"), Some(&Value::Null));
+            assert_eq!(row["proxy_ready"], false);
+        }
     }
 
     #[tokio::test]
@@ -1491,8 +1615,10 @@ mod tests {
         let f = fixture();
         let a = get(&f.panel).await;
         let first = f.panel.inv.lock().last.clone().unwrap();
-        // Force a fresh load (write invalidation keeps no rows; a background refresh does).
+        // A write fences the old response but keeps fingerprint-matched rows for the new list.
         f.clock.fetch_add(1_000, Ordering::Relaxed);
+        f.panel.invalidate_inventory_cache(Some(&env_id(0)));
+        assert!(f.panel.inv.lock().last.is_none());
         let b = f.panel.clone().load_base_inventory(false).await.unwrap();
         let reused = b
             .row_keys
@@ -1836,6 +1962,31 @@ mod tests {
             .to_owned()
     }
 
+    #[tokio::test]
+    async fn scheduler_list_is_reused_only_when_fresh_and_started_after_the_write() {
+        let clock = Arc::new(AtomicI64::new(1_790_000_000_000));
+        let (panel, host) = scripted_panel(vec![], clock.clone());
+        let raw = |name| {
+            serde_json::to_vec(&json!({
+                "environments": [{"id":env_id(0),"name":name,"auth_state":"authorized","proxy_id":"px-0"}],
+                "payload_state":"installed"
+            }))
+            .unwrap()
+        };
+        panel.observe_host_list(Instant::now(), raw("first"));
+        assert_eq!(version_of(&get(&panel).await), "first");
+        clock.fetch_add(5_000, Ordering::Relaxed);
+        panel.observe_host_list(Instant::now(), raw("second"));
+        assert_eq!(version_of(&get(&panel).await), "second");
+        assert_eq!(host.lists.load(Ordering::SeqCst), 0);
+        let before = Instant::now();
+        panel.observe_host_list(before, raw("old"));
+        panel.invalidate_inventory_cache(Some(&env_id(0)));
+        panel.observe_host_list(before, raw("late"));
+        assert_eq!(version_of(&get(&panel).await), "v99");
+        assert_eq!(host.lists.load(Ordering::SeqCst), 1);
+    }
+
     /// Round 25 P1-1: a build that panics must not leave its failed shared future registered.
     /// Before, every later caller re-awaited that dead future (permanent 503, never a host call).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2006,7 +2157,7 @@ mod tests {
         assert!(!st.publish(e_old, s_old, &entry("old"), true), "older seq");
         assert_eq!(st.cache.as_ref().unwrap().etag, "new");
         let (e3, s3) = st.next_ticket();
-        st.invalidate();
+        st.invalidate(false);
         assert!(
             !st.publish(e3, s3, &entry("pre-write"), true),
             "write since registration"

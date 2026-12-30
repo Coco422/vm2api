@@ -11,7 +11,7 @@ import {
 } from 'react'
 import type { Vm } from '@/types/panel-vm'
 import { ArrowDown, ArrowUp, ExternalLink, RotateCcw } from 'lucide-react'
-import { credEndpointLabel, credentialRegistrationOf } from '@/lib/cred-type'
+import { credEndpointLabel, credEndpointOf } from '@/lib/cred-type'
 import { expiresAtToMs, fmtResetClock } from '@/lib/fable-status'
 import { fmtAgo, fmtNum, fmtUsd } from '@/lib/format'
 import {
@@ -28,10 +28,14 @@ import {
   slotDisplayTitle,
   slotListName,
   slotListTip,
+  slotProviderOrder,
   slotRawEmail,
+  slotSeqOf,
 } from '@/lib/vm-kind'
 import {
   availabilityStateOf,
+  requestLimit,
+  requestLimitNote,
   seatTitle,
   slotNodeLabel,
   vmCredDead,
@@ -72,8 +76,13 @@ import {
 } from './gemini-account-quota'
 import { HealthScopePills } from './health-status-badges'
 import type { VmTableSort } from './list-view-state'
+import {
+  codexCreditSnapshot,
+  hasCodexQuota,
+  resetCreditsText,
+} from './openai-credits'
 import { OpenAiDegradationBadge } from './openai-degradation-badge'
-import { degradationKey } from './openai-degradation-state'
+import { degradationReason } from './openai-degradation-tooltip'
 import { SchedulableSwitch, vmSchedulableProps } from './schedulable-switch'
 import { SubscriptionExpiryBadge } from './subscription-expiry-badge'
 import { PlatformMark, SlotCodeBadge } from './vm-account-identity'
@@ -82,16 +91,21 @@ import { useVmActions } from './vm-actions-context'
 import type { VmBatchSelection } from './vm-batch-selection'
 import {
   allowedAction,
+  degradationOnly,
   quotaLevel,
   quotaReading,
+  quotaTip,
   shortWait,
   slotQuota,
   slotReason,
+  weekTimeLeft,
   type QuotaReading,
   type SlotQuota,
 } from './vm-brief-model'
 import {
+  CodexBalance,
   HealthPulse,
+  KernelTag,
   LeftTrack,
   RATE_FG,
   StateMark,
@@ -176,10 +190,26 @@ const leftOf = (key: string) => (r: RowData) =>
 
 /** 能排序的列。没有读数返回 null，排在同状态的最后。 */
 const SORT_VALUE = {
+  /** 先分厂牌再按序号，和「编号顺序」一致。 */
+  code: (r: RowData) => {
+    const seq = slotSeqOf(r.vm)
+    return seq == null ? null : slotProviderOrder(r.vm) * 1e9 + seq
+  },
   name: (r: RowData) => slotDisplayTitle(r.vm).toLowerCase(),
   health: (r: RowData) => r.health,
   '5h': leftOf('5h'),
   '7d': leftOf('7d'),
+  credits: ({ vm }: RowData) => {
+    const credits = codexCreditSnapshot(vm)
+    if (!hasCodexQuota(vm) || !credits) return null
+    const { unlimited, balance, has_credits } = credits
+    if (unlimited) return Infinity
+    if (balance == null) return has_credits === false ? 0 : null
+    const value = Number(balance)
+    return Number.isFinite(value) ? value : null
+  },
+  resetCredits: ({ vm }: RowData) =>
+    hasCodexQuota(vm) ? (vm.reset_credits?.available_count ?? null) : null,
   fable: (r: RowData) =>
     r.vm.gemini
       ? r.vm.gemini.models_discovered
@@ -207,6 +237,7 @@ const isSortKey = (key: string): key is SortKey =>
 
 /** 第一次点按升序的列：先看差的、快用完的、快到期的。其余先看大的。 */
 const ASC_FIRST: ReadonlySet<string> = new Set([
+  'code',
   'name',
   'health',
   '5h',
@@ -235,7 +266,10 @@ export function nextColSort(
   )
 }
 
-/** 可用在前、受限沉底、不可用最后（凭证失效的再往后）；排序只在同状态内生效。 */
+/**
+ * 可用在前、受限沉底、不可用最后（凭证失效的再往后）；排序只在同状态内生效。
+ * 按编号排是为了按号找槽，要整张表连号，不分状态。
+ */
 function stateRank(vm: Vm): number {
   if (availabilityStateOf(vm) !== 'unavailable')
     return vmListState(vm) === 'restricted' ? 1 : 0
@@ -247,8 +281,13 @@ function sortRows(rows: RowData[], sort: readonly VmTableSort[]): RowData[] {
     isSortKey(key) ? [{ read: SORT_VALUE[key], dir }] : []
   )
   if (!by.length) return rows
+  const byCode = sort[0].key === 'code'
   return rows
-    .map((r) => ({ r, rank: stateRank(r.vm), v: by.map((s) => s.read(r)) }))
+    .map((r) => ({
+      r,
+      rank: byCode ? 0 : stateRank(r.vm),
+      v: by.map((s) => s.read(r)),
+    }))
     .sort((a, b) => {
       if (a.rank !== b.rank) return a.rank - b.rank
       for (const [n, { dir }] of by.entries()) {
@@ -358,6 +397,11 @@ function IdentityCell({
     <>
       <StateMark state={state} />
       <span className='sr-only'>{VM_STATES[state].label}</span>
+      {showSlotCode ? (
+        <span className='code'>
+          {code ? <SlotCodeBadge code={code} /> : null}
+        </span>
+      ) : null}
       <PlatformMark vm={vm} />
       <div className='min-w-0'>
         <button
@@ -370,13 +414,16 @@ function IdentityCell({
           {slotListName(vm)}
         </button>
         <div className='sub'>
-          {showSlotCode && code ? <SlotCodeBadge code={code} /> : null}
           <TierBadge vm={vm} />
           <span className='shrink-0'>
             {credEndpointLabel(
-              vm.gemini?.auth_method === 'api_key'
-                ? 'api'
-                : credentialRegistrationOf(vm)
+              !vm.gemini
+                ? credEndpointOf(vm)
+                : vm.gemini.auth_method === 'api_key'
+                  ? 'api'
+                  : vm.has_token
+                    ? 'oauth'
+                    : 'none'
             )}
           </span>
           <ActiveVmBadge vm={vm} />
@@ -416,7 +463,7 @@ function InstanceCell({ vm }: { vm: Vm }) {
 
 function ExitCell({ vm }: { vm: Vm }) {
   const { perms } = useVmActions()
-  const egress = vm.gemini?.computer_profile?.egress
+  const egress = vm.gemini?.proxy_id ? vm.gemini.computer_profile?.egress : null
   const geo = egress?.geo ?? null
   const chip = formatGeminiGeoChip(geo)
   const source = classifyGeoSource(geo?.source)
@@ -460,7 +507,12 @@ function PriorityText({ vm }: { vm: Vm }) {
   if (!Number.isInteger(level) || level < 1 || level > 10) {
     return <span title='没有调度优先级'>P—</span>
   }
-  const mode = vm.schedule_level_mode === 'manual' ? '手动' : '自动'
+  const mode =
+    vm.schedule_level_mode === 'fixed'
+      ? '降智固定'
+      : vm.schedule_level_mode === 'manual'
+        ? '手动'
+        : '自动'
   return (
     <span title={`${mode} · 有效值 ${level}（1–10，数字越大越优先）`}>
       <b>P{level}</b> <small>{mode}</small>
@@ -468,57 +520,82 @@ function PriorityText({ vm }: { vm: Vm }) {
   )
 }
 
-function SchedCell({ vm, now }: { vm: Vm; now: number }) {
+/** 一行状态原因，颜色跟着状态走。 */
+function ReasonText({ vm, text }: { vm: Vm; text: string | null }) {
+  return (
+    <span
+      data-secondary-status=''
+      data-state={vmListState(vm)}
+      data-manual={vmManuallyOff(vm) ? '' : undefined}
+      className='ve-reason ve-ell max-w-[200px]'
+      title={text ?? undefined}
+    >
+      {text}
+    </span>
+  )
+}
+
+/** 健康诊断的提醒。 */
+function SlotHealth({ vm, now }: { vm: Vm; now: number }) {
   const actions = useVmActions()
   const perms = useVmPerms(actions.perms)
-  const state = vmListState(vm)
-  const base = slotReason(vm, now)
-  const reason =
-    state === 'unavailable' && !vmManuallyOff(vm) && !vm.gemini?.account_health
-      ? unavailableReasonDetail(vm, base)
-      : base
-  const deg = degradationKey(vm.openai_degradation ?? null)
-  const google = vm.gemini ? geminiGoogleAccountBadge(vm.gemini) : null
   const readOnly = actions.readOnly === true
-  const canRecover = !readOnly && (perms.power || perms.admin)
+  return (
+    <HealthScopePills
+      vm={vm}
+      now={now}
+      compact
+      canRecover={!readOnly && (perms.power || perms.admin)}
+      canUnban={!readOnly && perms.admin}
+    />
+  )
+}
+
+/** 自动关机的倒计时或结果。 */
+function SlotAutoStop({ vm }: { vm: Vm }) {
+  const actions = useVmActions()
+  const perms = useVmPerms(actions.perms)
+  return (
+    <AutoStopBadge
+      vmId={vm.id}
+      isGemini={Boolean(vm.gemini)}
+      autoStop={vm.auto_stop}
+      canCancel={actions.readOnly !== true && (perms.power || perms.admin)}
+      compact
+    />
+  )
+}
+
+function fullReason(vm: Vm, now: number): string | null {
+  const base = slotReason(vm, now)
+  return vmListState(vm) === 'unavailable' &&
+    !vmManuallyOff(vm) &&
+    !vm.gemini?.account_health
+    ? unavailableReasonDetail(vm, base)
+    : base
+}
+
+/** 开关、优先级和推理内核。OpenAI 的提醒和原因都在「模型降级」列，这里不重复。 */
+function SchedCell({ vm, now }: { vm: Vm; now: number }) {
+  const readOnly = useVmActions().readOnly === true
+  const codex = isCodexVm(vm)
+  const google = vm.gemini ? geminiGoogleAccountBadge(vm.gemini) : null
   return (
     <>
       <SchedulableSwitch {...vmSchedulableProps(vm)} readOnly={readOnly} />
       <div className='min-w-0'>
         <div className='flex items-center gap-1.5'>
           <PriorityText vm={vm} />
-          {/* 降级和「生图可用」放在这里，不用横向滚动就能看到。 */}
-          {deg === 'restricted' || deg === 'degraded' ? (
-            <OpenAiDegradationBadge vm={vm} compact />
-          ) : null}
-          <HealthScopePills
-            vm={vm}
-            now={now}
-            compact
-            canRecover={canRecover}
-            canUnban={!readOnly && perms.admin}
-          />
-          {vm.auto_stop?.state === 'pending' ||
-          vm.auto_stop?.state === 'completed' ? (
-            <AutoStopBadge
-              vmId={vm.id}
-              isGemini={Boolean(vm.gemini)}
-              autoStop={vm.auto_stop}
-              canCancel={canRecover}
-              compact
-            />
-          ) : null}
+          <KernelTag vm={vm} />
+          {codex ? null : (
+            <>
+              <SlotHealth vm={vm} now={now} />
+              <SlotAutoStop vm={vm} />
+            </>
+          )}
         </div>
         <div className='sub'>
-          <span
-            data-secondary-status=''
-            data-state={state}
-            data-manual={vmManuallyOff(vm) ? '' : undefined}
-            className='ve-reason ve-ell max-w-[230px]'
-            title={reason ?? undefined}
-          >
-            {reason}
-          </span>
+          {codex ? null : <ReasonText vm={vm} text={fullReason(vm, now)} />}
           {!readOnly && google?.url && google.urlLabel ? (
             <a
               href={google.url}
@@ -614,14 +691,7 @@ function QuotaCell({
   const wait =
     left != null && expiresAtToMs(reset) > now ? shortWait(reset, now) : null
   return (
-    <div
-      className='ve-mt'
-      title={
-        left == null
-          ? (note ?? undefined)
-          : `${item.label} 剩余 ${Math.round(left)}%${wait ? `，${fmtResetClock(reset)} 重置` : ''}`
-      }
-    >
+    <div className='ve-mt' title={quotaTip(item, now) ?? note ?? undefined}>
       <div className='a'>
         {left == null ? (
           <span>{note}</span>
@@ -630,27 +700,53 @@ function QuotaCell({
         )}
         <span>{item.key === window ? wait : item.label}</span>
       </div>
-      <LeftTrack left={left} />
+      <LeftTrack
+        left={left}
+        week={item.key === '7d'}
+        timeLeft={item.key === '7d' ? weekTimeLeft(reset, now) : null}
+      />
     </div>
   )
 }
 
+/**
+ * OpenAI 的所有提醒都在这一列：上面是降级、诊断和停调标记，下面写原因。
+ * 第二行只写一样：原因、自动关机倒计时或检测时间，免得把 7D 列挤到操作列底下。
+ * 检测时间在徽章的悬停提示里一直有。
+ */
 function DegradationCell({ vm, now }: { vm: Vm; now: number }) {
   const deg = vm.openai_degradation ?? null
-  const key = degradationKey(deg)
+  const state = vmListState(vm)
+  const base = fullReason(vm, now)
+  // 只因降级受限、或者一切正常时，槽位原因没有新信息。
+  const known =
+    !vm.warmup &&
+    (state === 'normal'
+      ? base === '正常'
+      : state === 'restricted' && degradationOnly(vm))
+  const reason = [known ? null : base, degradationReason(deg)]
+    .filter(Boolean)
+    .join(' · ')
+  const stopping =
+    vm.auto_stop?.state === 'pending' || vm.auto_stop?.state === 'completed'
+  const checked = deg?.last_probe_at
+    ? `${fmtAgo(deg.last_probe_at, now)}检测`
+    : '尚未检测'
   return (
     <div className='min-w-0'>
-      {deg && (key === 'restricted' || key === 'degraded') ? (
-        <span className='text-[color:var(--status-warn)]'>
-          降智信号 {deg.consecutive_degraded}/{deg.degraded_threshold ?? '—'}
-        </span>
-      ) : (
+      <div className='flex items-center gap-1.5'>
         <OpenAiDegradationBadge vm={vm} compact />
-      )}
+        <SlotHealth vm={vm} now={now} />
+        {reason ? <SlotAutoStop vm={vm} /> : null}
+      </div>
       <div className='sub'>
-        {deg?.last_probe_at
-          ? `${fmtAgo(deg.last_probe_at, now)}检测`
-          : '尚未检测'}
+        {reason ? (
+          <ReasonText vm={vm} text={reason} />
+        ) : stopping ? (
+          <SlotAutoStop vm={vm} />
+        ) : (
+          <span>{checked}</span>
+        )}
       </div>
     </div>
   )
@@ -791,6 +887,39 @@ function SupplierCell({ vm }: { vm: Vm }) {
   )
 }
 
+const OVERFLOW_LIMIT_TEXT = {
+  kernel_capacity: '本机内核放不下',
+  kernel_not_reloaded: '内核重载后生效',
+  kernel_pressure: '内核内存紧张，暂时减少',
+}
+
+function overflowShortfall(vm: Vm): string {
+  const v = vm.gemini ?? vm
+  if (!v.sticky_overflow_limit) return ''
+  const why =
+    vm.gemini && v.sticky_overflow_limit === 'kernel_not_reloaded'
+      ? '宿主未更新或上限未应用'
+      : OVERFLOW_LIMIT_TEXT[v.sticky_overflow_limit]
+  return `老会话可超出 ${v.sticky_overflow_usable ?? 0}/${v.sticky_overflow ?? 0}，${why}`
+}
+
+/** 请求中 / 现在的上限。上限变化时格子里直接能看到，差在哪里写在悬停提示里。 */
+function InflightCell({ vm, inflight }: { vm: Vm; inflight: number }) {
+  const max = requestLimit(vm) || '不限'
+  const title = [
+    `当前执行中请求 ${inflight}/${max}`,
+    requestLimitNote(vm.gemini ?? vm),
+    overflowShortfall(vm),
+  ]
+    .filter(Boolean)
+    .join('；')
+  return (
+    <span title={title}>
+      {inflight}/{max}
+    </span>
+  )
+}
+
 const zero = (n: number) => (n ? fmtNum(n) : <span className='ve-3'>0</span>)
 
 type Col = {
@@ -805,6 +934,21 @@ const COLS: Record<string, Col> = {
   health: { cell: (r) => <HealthCell vm={r.vm} /> },
   '5h': { cell: (r, now) => <QuotaCell r={r} window='5h' now={now} /> },
   '7d': { cell: (r, now) => <QuotaCell r={r} window='7d' now={now} /> },
+  credits: {
+    num: true,
+    cell: ({ vm }, now) =>
+      hasCodexQuota(vm) ? (
+        <div className='flex flex-col text-xs tabular-nums'>
+          <CodexBalance vm={vm} now={now} />
+        </div>
+      ) : (
+        NONE
+      ),
+  },
+  resetCredits: {
+    num: true,
+    cell: ({ vm }) => (hasCodexQuota(vm) ? resetCreditsText(vm) : NONE),
+  },
   fable: { cell: (r, now) => <PlatformCell r={r} now={now} /> },
   today: {
     num: true,
@@ -854,11 +998,7 @@ const COLS: Record<string, Col> = {
       r.inflight == null ? (
         NONE
       ) : (
-        <span
-          title={`当前执行中请求 ${r.inflight}/${Number(r.vm.max_concurrency) || '不限'}`}
-        >
-          {zero(r.inflight)}
-        </span>
+        <InflightCell vm={r.vm} inflight={r.inflight} />
       ),
   },
   spend: {
@@ -1135,9 +1275,9 @@ export function VmTable({
     () =>
       sortRows(
         vms.map((vm) => rowData(vm, now)),
-        sort
+        sort.filter(({ key }) => colAllowed(key, readOnly))
       ),
-    [vms, sort, now]
+    [vms, sort, now, readOnly]
   )
   const pages = Math.max(1, Math.ceil(rows.length / VM_TABLE_PAGE_SIZE))
   const current = Math.min(page, pages)
@@ -1292,9 +1432,12 @@ export function VmTable({
             ) : null}
             <div
               role='columnheader'
-              aria-sort={ariaSort('name')}
+              aria-sort={ariaSort('name') ?? ariaSort('code')}
               className='id'
             >
+              {showSlotCode ? (
+                <span className='code'>{sortLabel('code', '编号')}</span>
+              ) : null}
               {sortLabel('name', '账号')}
               <ColResizer
                 id='first'

@@ -3,7 +3,6 @@ import { create } from 'zustand'
 import { logoutRequest } from '@/lib/api'
 import {
   clearSession,
-  hasSession,
   sessionToken,
   setSession,
   storedUser,
@@ -15,7 +14,7 @@ type AuthState = {
   me: MeResponse | null
   setMe: (me: MeResponse | null) => void
   signIn: (token: string, user: string) => void
-  signOut: (options?: { localOnly?: boolean }) => void
+  signOut: () => void
 }
 
 export const useAuthStore = create<AuthState>()((set) => ({
@@ -31,13 +30,9 @@ export const useAuthStore = create<AuthState>()((set) => ({
     setSession(token, user)
     set({ token, user, me: null })
   },
-  signOut: (options) => {
-    if (!options?.localOnly) logoutRequest()
+  signOut: () => {
+    logoutRequest()
     clearSession()
     set({ token: '', user: '', me: null })
   },
 }))
-
-export function isSignedIn(): boolean {
-  return hasSession()
-}

@@ -10,7 +10,6 @@ import {
   proxyNamedLabel,
 } from '@/lib/vm-status'
 import { meQueryOptions } from '@/features/auth/queries'
-import { TenantProxyBadge } from '@/features/company/tenant-proxy-badge'
 import { proxyIsLocal } from '@/features/proxies/proxy-sort'
 import { proxySurfaceClass, vmProxyTone } from '@/features/proxies/proxy-tone'
 import { useRefreshProxies } from '@/features/proxies/queries'
@@ -106,14 +105,11 @@ export function ProxyChip({
   const runProbe = () => {
     if (canProbe && !probe.isPending) probe.mutate()
   }
-  if (!(
-    perms?.proxy ??
-    (me.data?.role === 'admin' || me.data?.role === 'super')
-  )) {
-    return <TenantProxyBadge className={className} />
-  }
   const name = vm.proxy?.label?.trim()
   const label = bound ? name || host : tone === 'danger' ? '缺代理' : '直连'
+  if (vm.gemini?.proxy_id === null) {
+    return <span className='text-xs text-muted-foreground'>未绑定</span>
+  }
   const title = blocked
     ? `${named} · IPv6 已关闭（设置 → SOCKS5 开启）`
     : nodeLocal

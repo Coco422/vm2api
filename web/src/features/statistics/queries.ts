@@ -16,17 +16,12 @@ const STATS_KEY = ['panel', 'statistics'] as const
 
 export const LEADERBOARD_DEFAULT_LIMIT = 50
 
-export function usageOverviewQueryOptions(tz: string, global = false) {
+export function usageOverviewQueryOptions(tz: string) {
   return queryOptions({
-    queryKey: [
-      ...STATS_KEY,
-      'overview',
-      tz,
-      ...(global ? ['global'] : []),
-    ] as const,
+    queryKey: [...STATS_KEY, 'overview', tz] as const,
     queryFn: ({ signal }) =>
       api<UsageLogsOverview>(
-        `/api/panel/usage-logs/overview?tz=${encodeURIComponent(tz)}${global ? '&visibility=global' : ''}`,
+        `/api/panel/usage-logs/overview?tz=${encodeURIComponent(tz)}`,
         { signal }
       ),
     staleTime: 10_000,
@@ -40,21 +35,12 @@ export function usageOverviewQueryOptions(tz: string, global = false) {
 export function statisticsQueryOptions(
   range: StatsRange,
   dimension: StatsDimension,
-  tz: string,
-  global = false
+  tz: string
 ) {
   return queryOptions({
-    queryKey: [
-      ...STATS_KEY,
-      'chart',
-      range,
-      dimension,
-      tz,
-      ...(global ? ['global'] : []),
-    ] as const,
+    queryKey: [...STATS_KEY, 'chart', range, dimension, tz] as const,
     queryFn: ({ signal }) => {
       const qs = new URLSearchParams({ range, dimension, tz })
-      if (global) qs.set('visibility', 'global')
       return api<StatisticsData>(`/api/panel/statistics?${qs}`, { signal })
     },
     staleTime: 30_000,
@@ -69,19 +55,10 @@ export function leaderboardQueryOptions(
   range: StatsRange,
   scope: LeaderboardScope,
   limit: number,
-  tz: string,
-  global = false
+  tz: string
 ) {
   return queryOptions({
-    queryKey: [
-      ...STATS_KEY,
-      'leaderboard',
-      range,
-      scope,
-      limit,
-      tz,
-      ...(global ? ['global'] : []),
-    ] as const,
+    queryKey: [...STATS_KEY, 'leaderboard', range, scope, limit, tz] as const,
     queryFn: ({ signal }) => {
       const qs = new URLSearchParams({
         range,
@@ -89,7 +66,6 @@ export function leaderboardQueryOptions(
         limit: String(limit),
         tz,
       })
-      if (global) qs.set('visibility', 'global')
       return api<LeaderboardData>(`/api/panel/statistics/leaderboard?${qs}`, {
         signal,
       })
@@ -100,7 +76,9 @@ export function leaderboardQueryOptions(
   })
 }
 
-export function activeSessionsQueryOptions(_minutes = 5, limit = 12) {
+const LIVE_SESSIONS_SHOWN = 12
+
+export function activeSessionsQueryOptions() {
   return queryOptions({
     queryKey: [...STATS_KEY, 'active-sessions'] as const,
     queryFn: ({ signal }) =>
@@ -113,8 +91,8 @@ export function activeSessionsQueryOptions(_minutes = 5, limit = 12) {
     refetchInterval: (query) =>
       query.state.fetchStatus === 'idle' ? 5000 : false,
     select: (data: ActiveSessionsData): ActiveSessionsData =>
-      data.sessions.length > limit
-        ? { ...data, sessions: data.sessions.slice(0, limit) }
+      data.sessions.length > LIVE_SESSIONS_SHOWN
+        ? { ...data, sessions: data.sessions.slice(0, LIVE_SESSIONS_SHOWN) }
         : data,
   })
 }

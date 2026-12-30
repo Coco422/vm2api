@@ -596,19 +596,20 @@ pub fn resolve_tier_policy(tiers: Option<&Value>, tier: &str) -> Value {
 
 // ----------------------------------------------------------------------- vm-quota-override.mjs
 
-const QUOTA_FIELDS: [&str; 6] = [
+const QUOTA_FIELDS: [&str; 7] = [
     "limit_5h",
     "limit_7d",
     "block_on_5h",
     "block_on_7d",
     "weekly_split",
     "daily_session_limit",
+    "daily_image_limit",
 ];
 
 fn parse_quota_field(key: &str, v: &Value) -> Option<Value> {
     match key {
         "block_on_5h" | "block_on_7d" | "weekly_split" => v.as_bool().map(Value::Bool),
-        "daily_session_limit" => match v {
+        "daily_session_limit" | "daily_image_limit" => match v {
             Value::Number(n) => {
                 let f = n.as_f64()?;
                 (f.fract() == 0.0 && (0.0..=100_000.0).contains(&f)).then(|| num(f))
@@ -669,6 +670,9 @@ pub fn apply_vm_quota_policy(policy: &Value, ov: Option<&Value>) -> Value {
     if let Some(d) = ov.get("daily_session_limit").filter(|v| !v.is_null()) {
         next.insert("daily_session_limit".into(), d.clone());
     }
+    if let Some(d) = ov.get("daily_image_limit").filter(|v| !v.is_null()) {
+        next.insert("daily_image_limit".into(), d.clone());
+    }
     Value::Object(next)
 }
 
@@ -697,6 +701,9 @@ pub fn apply_vm_quota_config(quota: Option<&Value>, ov: Option<&Value>) -> Value
     }
     if let Some(d) = ov.get("daily_session_limit").filter(|v| !v.is_null()) {
         next.insert("daily_session_limit".into(), d.clone());
+    }
+    if let Some(d) = ov.get("daily_image_limit").filter(|v| !v.is_null()) {
+        next.insert("daily_image_limit".into(), d.clone());
     }
     Value::Object(next)
 }
@@ -980,20 +987,6 @@ pub fn resolve_credential_schedule_level(
 
 // -------------------------------------------------------------------------- slot-model-gate.mjs
 
-/// Keep in sync with `teamSeat` in web/src/lib/vm-status.ts.
-fn team_premium(seat: &str) -> bool {
-    let mut parts = seat.split('_');
-    seat == "team_tier_1"
-        || (parts.next() == Some("team")
-            && parts.next_back() == Some("premium")
-            && parts.all(|part| {
-                !part.is_empty()
-                    && part
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-            }))
-}
-
 /// API keys are metered separately. Subscription slots need a qualifying plan or seat.
 pub fn fable_plan_eligible(vm: &Value) -> bool {
     let mode = vm
@@ -1012,7 +1005,7 @@ pub fn fable_plan_eligible(vm: &Value) -> bool {
         Some("team") => verified
             .and_then(|p| p.get("seat_tier"))
             .and_then(Value::as_str)
-            .is_some_and(team_premium),
+            .is_some_and(vm2_core::routing::capacity::premium_seat),
         Some("max") => true,
         Some(_) => false,
         None => scheduler_proto::AnthropicQuotaPolicy::is_max_plan(
@@ -1022,7 +1015,9 @@ pub fn fable_plan_eligible(vm: &Value) -> bool {
 }
 
 pub fn slot_denies_fable_for_plan(vm: &Value, _account: Option<&Value>, routing: &Value) -> bool {
-    routing.pointer("/pool/fable_requires_max") != Some(&Value::Bool(false))
+    vm2_core::routing::vendors::scheduler(routing, "anthropic")
+        .and_then(|policy| policy.get("fable_requires_max"))
+        != Some(&Value::Bool(false))
         && !fable_plan_eligible(vm)
 }
 

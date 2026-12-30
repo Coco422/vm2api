@@ -1,9 +1,11 @@
 //! Image generation/edit routes (`POST /v1/images/{generations,edits}`, image-model bridge),
 //! including the independent Gemini-images failover chain and Codex-images SSE/JSON dispatch.
 
+use super::image_keepalive::{self, Heartbeat};
+use super::image_only::delivery;
 use super::{
     ActionAcquireSpec, ActionBillingLogSpec, ActionRisk, CodexAccountOpSpec,
-    CodexImageStreamEvidence, ImageBridgeRendered, MAX_ACTION_RESPONSE_BYTES,
+    CodexImageStreamEvidence, ImageBridgeRendered, MAX_ACTION_RESPONSE_BYTES, QueueBudget,
     acquire_action_conc_and_recheck_quota, action_failure_report, body_has_gif_data_url,
     build_action_acquire_request, canonicalize_gemini_image_model, classify_action_failed_node,
     codex_vm_is_free_plan, desensitize_action_terminal_outcome,
@@ -13,14 +15,13 @@ use super::{
     is_gemini_routed_image_model, is_multipart_form_data, map_remote_image_materialize_error,
     materialize_images_request_body, normalize_gemini_image_outbound_body,
     normalize_image_edit_body, parse_json_object_or_400, parse_retry_after_header,
-    prepare_redacted_action_body, read_decompressed_request_parts, record_action_billing_and_log,
-    render_image_model_answer, schedule_error_to_response,
+    payload_image_count, prepare_redacted_action_body, read_decompressed_request_parts,
+    record_action_billing_and_log, render_image_model_answer, schedule_error_to_response,
 };
 use crate::handover::InflightGuard;
 use crate::proxy::{
     GatewayDataPlane, GatewayHttpState, authenticate_and_gate_quota_bounded,
-    extract_api_key_token_with_uri, is_model_allowed_by_key, localized_error_response,
-    proxy_http_streaming, rollback_rpm_bounded,
+    is_model_allowed_by_key, localized_error_response, rollback_rpm_bounded,
 };
 use axum::Json;
 use axum::body::Body;
@@ -31,6 +32,7 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use compact_str::CompactString;
 use gateway_ir::WireProtocol;
+use gateway_platform::codex_oauth::CodexKeyScope;
 use gateway_sanitize::redactor::NativeRedactor;
 use gateway_store::{ApiKeyAuthRecord, VmRuntimeRecord};
 use gateway_upstream::LeaseGuard;
@@ -200,13 +202,10 @@ pub(crate) async fn handle_image_model_bridge(
         .and_then(Value::as_bool)
         == Some(true);
 
-    let routing = dp.fleet_store.routing();
-    let eff_cfg = dp.failover.config().resolve_with_routing(&routing.raw);
-
-    let outcome = execute_images_authorized(
+    // On the heap, so that the shared text route does not carry the image chain on its stack.
+    let outcome = Box::pin(execute_images_authorized(
         dp,
-        &routing,
-        &eff_cfg,
+        dp.fleet_store.routing(),
         turn.kind,
         req_id,
         parts,
@@ -219,7 +218,8 @@ pub(crate) async fn handle_image_model_bridge(
         action_deadline,
         false,
         proto,
-    )
+        None,
+    ))
     .await;
 
     match outcome {
@@ -276,7 +276,15 @@ pub async fn handle_images(
     inflight: InflightGuard,
 ) -> Response {
     let ingress = crate::proxy::IngressIdentity::new(req.headers_mut());
-    let resp = handle_images_inner(state, dp, kind, ingress.id.clone(), req, inflight).await;
+    let resp = Box::pin(handle_images_inner(
+        state,
+        dp,
+        kind,
+        ingress.id.clone(),
+        req,
+        inflight,
+    ))
+    .await;
     ingress.finish(resp, WireProtocol::OpenAiResponses).await
 }
 
@@ -290,8 +298,9 @@ async fn handle_images_inner(
 ) -> Response {
     let started_at = Instant::now();
     let routing = dp.fleet_store.routing();
-    let eff_cfg = dp.failover.config().resolve_with_routing(&routing.raw);
-    let eff_deadline_ms = eff_cfg.total_retry_deadline_ms.max(1);
+    let eff_cfg = dp.failover.config().before_classification(&routing.raw);
+    let eff_deadline_ms =
+        gateway_upstream::effective_image_deadline_ms(eff_cfg.total_retry_deadline_ms);
     let action_deadline = tokio::time::Instant::now() + Duration::from_millis(eff_deadline_ms);
     let (parts, plain_bytes) = match read_decompressed_request_parts(
         state,
@@ -327,60 +336,6 @@ async fn handle_images_inner(
         }
     };
 
-    let raw_model = body
-        .get("model")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("")
-        .to_owned();
-    let is_gemini_image_model = !raw_model.is_empty() && is_gemini_routed_image_model(&raw_model);
-
-    // Preserve Node fallback when the target images backend platform is disabled (`KIN_RUST_DATAPLANE_PLATFORMS`),
-    // BEFORE `authenticate_and_check_quota` / `check_and_incr_rpm` so falling back to Node never double-counts RPM.
-    if !state.dataplane_platforms.gemini || !state.dataplane_platforms.codex {
-        let mut is_gemini_image_key_peek = false;
-        if raw_model.is_empty() {
-            if let Some(raw_tok) = extract_api_key_token_with_uri(&parts.headers, Some(&parts.uri))
-            {
-                match tokio::time::timeout_at(
-                    action_deadline,
-                    dp.auth_store.authenticate_api_key(&raw_tok),
-                )
-                .await
-                {
-                    Ok(Ok(Some(rec))) => {
-                        if !crate::proxy::authorize_key_operation(
-                            &rec,
-                            crate::proxy::KeyOperation::Other,
-                        ) {
-                            return crate::proxy::image_forbidden();
-                        }
-                        is_gemini_image_key_peek =
-                            !rec.is_master_session() && rec.effective_group_type() == "gemini";
-                    }
-                    Ok(_) => {}
-                    Err(_) => {
-                        return localized_error_response(
-                            WireProtocol::OpenAiResponses,
-                            504,
-                            "gateway_timeout",
-                            format!("Images pre-commit deadline ({eff_deadline_ms}ms) exceeded"),
-                        );
-                    }
-                }
-            }
-        }
-        let wants_gemini_images = is_gemini_image_key_peek || is_gemini_image_model;
-        if (wants_gemini_images && !state.dataplane_platforms.gemini)
-            || (!wants_gemini_images && !state.dataplane_platforms.codex)
-        {
-            let rebuilt = Request::from_parts(parts, Body::from(plain_bytes));
-            return crate::proxy::mark_node_proxied(
-                proxy_http_streaming(state, rebuilt, inflight).await,
-            );
-        }
-    }
-
     let (api_key, rpm_reservation) = match authenticate_and_gate_quota_bounded(
         dp,
         &state.handover,
@@ -391,6 +346,7 @@ async fn handle_images_inner(
         true,
         action_deadline,
         format!("Images pre-commit deadline ({eff_deadline_ms}ms) exceeded"),
+        None,
     )
     .await
     {
@@ -445,41 +401,55 @@ async fn handle_images_inner(
             );
         }
     };
-    match execute_images_authorized(
-        dp,
-        &routing,
-        &eff_cfg,
-        kind,
-        req_id,
-        parts,
-        body,
-        parsed_from_multipart,
-        api_key,
-        conc_permit,
-        inflight,
-        started_at,
-        action_deadline,
-        true,
-        WireProtocol::OpenAiResponses,
-    )
-    .await
-    {
-        ImagesAuthorizedOutcome::DirectResponse(resp) => resp,
-        ImagesAuthorizedOutcome::Json {
-            status,
-            headers: up_headers,
-            payload,
-        } => {
-            let mut resp = (status, Json(payload)).into_response();
-            if let Some(ra) = parse_retry_after_header(&up_headers) {
-                if let Ok(hv) = HeaderValue::from_str(&ra.to_string()) {
-                    resp.headers_mut().insert(header::RETRY_AFTER, hv);
+    let model = body["model"].as_str().map(str::trim).unwrap_or_default();
+    // A Gemini image is answered as JSON even for `stream: true`, so it cannot be kept alive.
+    let streams =
+        body["stream"] == true && !model.is_empty() && !is_gemini_routed_image_model(model);
+    let keepalive = if streams {
+        let routing = dp.fleet_store.routing_for_vendor(routing.clone(), "openai");
+        gateway_upstream::plan_image_keepalive(None, &parts.headers, &routing.raw)
+    } else {
+        None
+    };
+    let (dp, plan) = (dp.clone(), keepalive.clone());
+    let run = Box::pin(async move {
+        match Box::pin(execute_images_authorized(
+            &dp,
+            routing,
+            kind,
+            req_id,
+            parts,
+            body,
+            parsed_from_multipart,
+            api_key,
+            conc_permit,
+            inflight,
+            started_at,
+            action_deadline,
+            true,
+            WireProtocol::OpenAiResponses,
+            plan,
+        ))
+        .await
+        {
+            ImagesAuthorizedOutcome::DirectResponse(resp) => resp,
+            ImagesAuthorizedOutcome::Json {
+                status,
+                headers: up_headers,
+                payload,
+            } => {
+                let mut resp = (status, Json(payload)).into_response();
+                if let Some(ra) = parse_retry_after_header(&up_headers) {
+                    if let Ok(hv) = HeaderValue::from_str(&ra.to_string()) {
+                        resp.headers_mut().insert(header::RETRY_AFTER, hv);
+                    }
                 }
+                forward_codex_image_quota_headers(&up_headers, resp.headers_mut());
+                resp
             }
-            forward_codex_image_quota_headers(&up_headers, resp.headers_mut());
-            resp
         }
-    }
+    });
+    image_keepalive::respond(keepalive, None, String::new(), run).await
 }
 
 #[expect(
@@ -488,8 +458,7 @@ async fn handle_images_inner(
 )]
 async fn execute_images_authorized(
     dp: &GatewayDataPlane,
-    routing: &gateway_store::RoutingSnapshot,
-    eff_cfg: &gateway_upstream::FailoverConfig,
+    routing: Arc<gateway_store::RoutingSnapshot>,
     kind: &'static str,
     req_id: CompactString,
     parts: http::request::Parts,
@@ -502,6 +471,7 @@ async fn execute_images_authorized(
     action_deadline: tokio::time::Instant,
     allow_upstream_sse_passthrough: bool,
     error_proto: WireProtocol,
+    keepalive: Option<gateway_upstream::PreCommitKeepalivePlan>,
 ) -> ImagesAuthorizedOutcome {
     let raw_model = body
         .get("model")
@@ -563,6 +533,23 @@ async fn execute_images_authorized(
     let wants_gemini_images = is_gemini_image_key
         || is_gemini_image_model
         || (raw_model.is_empty() && bound_pool_gemini_only);
+    let routing = dp.fleet_store.routing_for_vendor(
+        routing,
+        if wants_gemini_images {
+            "google"
+        } else {
+            "openai"
+        },
+    );
+    let eff_cfg = dp.failover.config().resolve_with_routing(&routing.raw);
+    let action_deadline = if routing.raw.get("vendors").is_some() {
+        tokio::time::Instant::from_std(started_at)
+            + Duration::from_millis(gateway_upstream::effective_image_deadline_ms(
+                eff_cfg.total_retry_deadline_ms,
+            ))
+    } else {
+        action_deadline
+    };
     let mut conc = Some(conc_permit);
 
     if !api_key.is_master_session() && api_key.effective_category() == "api" && !has_pool_binding {
@@ -701,8 +688,10 @@ async fn execute_images_authorized(
                 Err(resp) => return ImagesAuthorizedOutcome::DirectResponse(resp),
             };
         let (fb_ms, idle_ms) = eff_cfg.resolve_gemini_timeouts_ms(&routing.raw);
-        let fb_timeout = Duration::from_millis(fb_ms.max(1));
-        let idle_timeout = Duration::from_millis(idle_ms.max(1));
+        let fb_timeout =
+            gateway_upstream::effective_image_timeout(Duration::from_millis(fb_ms.max(1)));
+        let idle_timeout =
+            gateway_upstream::effective_image_timeout(Duration::from_millis(idle_ms.max(1)));
         let max_switches = eff_cfg.resolve_gemini_max_switches(&routing.raw);
         let max_attempts = max_switches
             .saturating_add(1)
@@ -722,6 +711,7 @@ async fn execute_images_authorized(
         let mut node_attempt_counts: std::collections::HashMap<NodeKey, usize> =
             std::collections::HashMap::new();
         let mut queue_recovered = false;
+        let mut queue = QueueBudget::new("openai.images");
         let mut active_lease: Option<LeaseGuard> = None;
         let mut last_outcome: Option<(
             StatusCode,
@@ -756,14 +746,15 @@ async fn execute_images_authorized(
                     jev_downgrade_pool_id: risk.downgrade_pool_id(),
                     exclude_nodes: hard_exclude_nodes.clone(),
                     transient_tried_nodes: transient_tried_nodes.clone(),
-                    force_no_queue: queue_recovered,
+                    force_no_queue: queue_recovered || queue.spent(),
                     session_id_override: None,
-                    max_wait_ms: Some(attempt_rem_ms),
+                    max_wait_ms: Some(queue.wait_ms(attempt_rem_ms)),
                 },
             ) {
                 Ok(req) => req,
                 Err(err) => return ImagesAuthorizedOutcome::DirectResponse(err.into_response()),
             };
+            let queued = tokio::time::Instant::now();
             let acquired = if let Some(prev_guard) = active_lease.take() {
                 let (st_code, fail_code, fail_msg, ra, prev_qh) = last_outcome
                     .as_ref()
@@ -836,11 +827,14 @@ async fn execute_images_authorized(
                     .await
                 {
                     Ok(acq) => {
-                        active_lease = Some(LeaseGuard::with_node(
-                            Arc::clone(&dp.engine),
-                            acq.lease_id.clone(),
-                            acq.selected_node.node_key.clone(),
-                        ));
+                        active_lease = Some(
+                            LeaseGuard::with_node(
+                                Arc::clone(&dp.engine),
+                                acq.lease_id.clone(),
+                                acq.selected_node.node_key.clone(),
+                            )
+                            .renewing(),
+                        );
                         acq
                     }
                     Err(sched_err) if inventory_withdrawn(&dp.engine, &sched_err) => {
@@ -869,6 +863,7 @@ async fn execute_images_authorized(
                     }
                 }
             };
+            queue.charge(queued);
 
             match risk
                 .review(dp, &acquired, &mut active_lease, action_deadline)
@@ -1030,22 +1025,6 @@ async fn execute_images_authorized(
                         }
                     };
                     let raw_text = String::from_utf8_lossy(&raw).into_owned();
-                    let qh = if !resp.status.is_success() {
-                        let _ = gateway_upstream::quota_headers::apply_upstream_response_telemetry(
-                            &dp.engine,
-                            node.node_key.clone(),
-                            resp.status,
-                            &resp.headers,
-                            Some(&raw_text),
-                        );
-                        gateway_upstream::quota_headers::to_scheduler_quota_headers_with_context(
-                            &resp.headers,
-                            Some(&raw_text),
-                            dp.engine.now_ms(),
-                        )
-                    } else {
-                        None
-                    };
                     let parsed: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| {
                         json!({
                             "error": {
@@ -1055,6 +1034,28 @@ async fn execute_images_authorized(
                             }
                         })
                     });
+                    let qh = if !resp.status.is_success() {
+                        let image_blocked =
+                            gateway_upstream::quota_headers::is_craggemini_image_blocked(
+                                resp.status.as_u16(),
+                                &parsed,
+                            );
+                        let diagnostic_body = (!image_blocked).then_some(raw_text.as_str());
+                        let _ = gateway_upstream::quota_headers::apply_upstream_response_telemetry(
+                            &dp.engine,
+                            node.node_key.clone(),
+                            resp.status,
+                            &resp.headers,
+                            diagnostic_body,
+                        );
+                        gateway_upstream::quota_headers::to_scheduler_quota_headers_with_context(
+                            &resp.headers,
+                            diagnostic_body,
+                            dp.engine.now_ms(),
+                        )
+                    } else {
+                        None
+                    };
                     let can_failover = is_failoverable_gemini_image_response(
                         resp.status,
                         &resp.headers,
@@ -1225,7 +1226,11 @@ async fn execute_images_authorized(
             &mut payload,
             panel_diagnostics,
         );
-        let usage_val = payload.get("usage").filter(|v| v.is_object()).cloned();
+        let usage_val = payload
+            .get("usageMetadata")
+            .or_else(|| payload.get("usage"))
+            .filter(|v| v.is_object() && payload_image_count(&payload) > 0)
+            .cloned();
         let err_code = if status.is_success() {
             None
         } else {
@@ -1266,6 +1271,8 @@ async fn execute_images_authorized(
                 duration_ms: started_at.elapsed().as_millis() as i64,
                 usage_json: usage_val.as_ref(),
                 is_images: true,
+                codex_images: None,
+                media: None,
                 inbound_val: Some(&body),
                 outbound_val: None,
                 response_val: Some(&payload),
@@ -1478,6 +1485,9 @@ async fn execute_images_authorized(
             Ok(v) => v,
             Err(resp) => return ImagesAuthorizedOutcome::DirectResponse(resp),
         };
+    if let Some(scope) = CodexKeyScope::from_routing(&routing.raw, api_key.id.as_str()) {
+        scope.body(&mut outbound);
+    }
     let op = if kind == "edits" {
         "images_edit"
     } else {
@@ -1492,20 +1502,36 @@ async fn execute_images_authorized(
     };
     let wants_stream = allow_upstream_sse_passthrough
         && outbound.get("stream").and_then(Value::as_bool) == Some(true);
-    if wants_stream {
+    let spec = CodexAccountOpSpec {
+        request_id: &req_id,
+        op,
+        protocol: "openai.images",
+        model: &raw_model,
+        outbound_body: &outbound,
+        exclude_nodes: free_excluded_nodes,
+        action_deadline,
+    };
+    let mut json_lease = None;
+    let (mut status, mut up_headers, mut payload, vm_id, account_id, attempts) = 'dispatch: {
+        if !wants_stream {
+            break 'dispatch match execute_codex_account_op_with_failover(
+                dp,
+                &api_key,
+                &parts.headers,
+                spec,
+                &mut risk,
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(resp) => return ImagesAuthorizedOutcome::DirectResponse(resp),
+            };
+        }
         let start = match execute_codex_account_op_stream_with_failover(
             dp,
             &api_key,
             &parts.headers,
-            CodexAccountOpSpec {
-                request_id: &req_id,
-                op,
-                protocol: "openai.images",
-                model: &raw_model,
-                outbound_body: &outbound,
-                exclude_nodes: free_excluded_nodes,
-                action_deadline,
-            },
+            spec,
             &mut risk,
         )
         .await
@@ -1521,6 +1547,18 @@ async fn execute_images_authorized(
         let vm_id = start.vm_id;
         let account_id = start.account_id;
         let attempts = start.attempts;
+        if status.is_success()
+            && delivery::media_type(&up_headers).eq_ignore_ascii_case("application/json")
+        {
+            // Keep the lease until the buffered response has produced complete events.
+            json_lease = lease_opt;
+            let (status, payload) =
+                match read_image_stream_json(&mut up_body, action_deadline).await {
+                    Ok(payload) => (StatusCode::OK, payload),
+                    Err((status, code)) => (status, image_stream_error(code)),
+                };
+            break 'dispatch (status, up_headers, payload, vm_id, account_id, attempts);
+        }
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
 
         let dp_bg = dp.clone();
@@ -1541,29 +1579,47 @@ async fn execute_images_authorized(
                 gateway_proto::sse::Utf8SseFrameDecoder::new(MAX_ACTION_RESPONSE_BYTES);
             let mut evidence = CodexImageStreamEvidence::default();
             let mut transport_err: Option<String> = None;
-            while let Some(next) = up_body.next_chunk().await {
-                let chunk = match next {
-                    Ok(chunk) => chunk,
-                    Err(e) => {
+            let mut beat = Heartbeat::new(keepalive.as_ref());
+            loop {
+                let read = beat.during(up_body.next_chunk(), &tx, decoder.at_frame_boundary());
+                let chunk = match tokio::time::timeout_at(action_deadline, read).await {
+                    Ok(Some(Ok(chunk))) => chunk,
+                    Ok(Some(Err(e))) => {
                         transport_err = Some(e.to_string());
-                        let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
+                        break;
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        transport_err = Some("Image stream deadline exceeded".to_owned());
                         break;
                     }
                 };
                 let Ok(events) = decoder.push_events(&chunk) else {
                     transport_err =
                         Some("Image stream frame exceeded the response limit".to_owned());
-                    let _ = tx
-                        .send(Err(std::io::Error::other("Oversized image stream frame")))
-                        .await;
                     break;
                 };
                 for (name, data) in events {
                     evidence.observe(name.as_deref(), &data);
                 }
-                if tx.send(Ok(chunk)).await.is_err() {
+                // A client which stopped reading must not hold the account past the deadline.
+                let sent = tokio::time::timeout_at(action_deadline, tx.send(Ok(chunk))).await;
+                if !matches!(sent, Ok(Ok(()))) {
                     break;
                 }
+                beat.reset();
+            }
+            if let Some(err) = &transport_err {
+                // An event inside an unfinished frame would be read as a part of it.
+                let last = if decoder.at_frame_boundary() {
+                    Ok(image_keepalive::error_event(
+                        "image_stream_failed",
+                        "Image request could not be completed",
+                    ))
+                } else {
+                    Err(std::io::Error::other(err.clone()))
+                };
+                let _ = tokio::time::timeout_at(action_deadline, tx.send(last)).await;
             }
             if let Some((name, data)) = decoder.finish_events() {
                 evidence.observe(name.as_deref(), &data);
@@ -1573,7 +1629,7 @@ async fn execute_images_authorized(
 
             if let Some(guard) = lease_opt {
                 if success {
-                    guard.commit();
+                    guard.commit_images(evidence.completed);
                     guard.release_ok(None, None, None);
                 } else {
                     guard.release_failure(
@@ -1614,6 +1670,8 @@ async fn execute_images_authorized(
                     duration_ms: started_at.elapsed().as_millis() as i64,
                     usage_json: evidence.usage.as_ref(),
                     is_images: true,
+                    codex_images: success.then_some(evidence.completed),
+                    media: None,
                     inbound_val: Some(&inbound_bg),
                     outbound_val: Some(&outbound_bg),
                     response_val: None,
@@ -1644,29 +1702,7 @@ async fn execute_images_authorized(
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
         forward_codex_image_quota_headers(&up_headers, resp.headers_mut());
         return ImagesAuthorizedOutcome::DirectResponse(resp);
-    }
-
-    let (mut status, mut up_headers, mut payload, vm_id, account_id, attempts) =
-        match execute_codex_account_op_with_failover(
-            dp,
-            &api_key,
-            &parts.headers,
-            CodexAccountOpSpec {
-                request_id: &req_id,
-                op,
-                protocol: "openai.images",
-                model: &raw_model,
-                outbound_body: &outbound,
-                exclude_nodes: free_excluded_nodes,
-                action_deadline,
-            },
-            &mut risk,
-        )
-        .await
-        {
-            Ok(v) => v,
-            Err(resp) => return ImagesAuthorizedOutcome::DirectResponse(resp),
-        };
+    };
 
     if redaction_enabled {
         NativeRedactor::restore_json_value(&mut payload, &id_map);
@@ -1679,7 +1715,23 @@ async fn execute_images_authorized(
         &mut payload,
         panel_diagnostics,
     );
-    let usage_val = payload.get("usage").filter(|v| v.is_object()).cloned();
+    let images = payload_image_count(&payload);
+    let mut usage_val = payload
+        .get("usage")
+        .filter(|v| v.is_object() && images > 0)
+        .cloned();
+    let mut events = None;
+    if wants_stream && status.is_success() {
+        if delivery::has_completed_images(&payload)
+            && let Ok((bytes, _)) = delivery::render_json_stream(payload.take(), kind)
+        {
+            events = Some(bytes);
+        } else {
+            status = StatusCode::BAD_GATEWAY;
+            payload = image_stream_error("invalid_image_response");
+            usage_val = None;
+        }
+    }
     let err_code = if status.is_success() {
         None
     } else {
@@ -1698,6 +1750,25 @@ async fn execute_images_authorized(
             .and_then(Value::as_str)
             .map(str::to_owned)
     };
+    if let Some(guard) = json_lease {
+        if events.is_some() {
+            guard.commit_images(images);
+            guard.release_ok(None, None, None);
+        } else {
+            guard.release_failure(
+                scheduler_proto::ReleaseOutcome::Error,
+                action_failure_report(
+                    status.as_u16(),
+                    err_code.as_deref(),
+                    err_msg.as_deref(),
+                    None,
+                    None,
+                    None,
+                ),
+                None,
+            );
+        }
+    }
     record_action_billing_and_log(
         dp,
         &api_key,
@@ -1720,9 +1791,11 @@ async fn execute_images_authorized(
             duration_ms: started_at.elapsed().as_millis() as i64,
             usage_json: usage_val.as_ref(),
             is_images: true,
+            codex_images: status.is_success().then_some(images),
+            media: None,
             inbound_val: Some(&body),
             outbound_val: Some(&outbound),
-            response_val: Some(&payload),
+            response_val: events.is_none().then_some(&payload),
             response_headers: Some(&up_headers),
             error_code: err_code,
             error_message: err_msg,
@@ -1730,9 +1803,40 @@ async fn execute_images_authorized(
     )
     .await;
 
+    if let Some(bytes) = events {
+        let mut resp = Response::new(Body::from(bytes));
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream; charset=utf-8"),
+        );
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        forward_codex_image_quota_headers(&up_headers, resp.headers_mut());
+        return ImagesAuthorizedOutcome::DirectResponse(resp);
+    }
     ImagesAuthorizedOutcome::Json {
         status,
         headers: up_headers,
         payload,
     }
+}
+
+fn image_stream_error(code: &str) -> Value {
+    json!({"error": {"type": "api_error", "code": code, "message": "Image request could not be completed"}})
+}
+
+async fn read_image_stream_json(
+    body: &mut gateway_upstream::CodexBodyStream,
+    deadline: tokio::time::Instant,
+) -> Result<Value, (StatusCode, &'static str)> {
+    let timeout = (StatusCode::GATEWAY_TIMEOUT, "worker_timeout");
+    let bytes = tokio::time::timeout_at(deadline, body.collect_bounded(MAX_ACTION_RESPONSE_BYTES))
+        .await
+        .map_err(|_| timeout)?
+        .map_err(|err| match err.kind {
+            gateway_upstream::UpstreamTransportKind::Timeout
+            | gateway_upstream::UpstreamTransportKind::IdleTimeout => timeout,
+            _ => (StatusCode::BAD_GATEWAY, "upstream_transport"),
+        })?;
+    serde_json::from_slice(&bytes).map_err(|_| (StatusCode::BAD_GATEWAY, "upstream_invalid_body"))
 }

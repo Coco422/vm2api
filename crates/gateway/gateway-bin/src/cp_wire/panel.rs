@@ -341,6 +341,7 @@ pub struct SlotDetailKernel {
 struct DetailProbe<'a> {
     k: &'a SlotDetailKernel,
     vm: &'a Value,
+    routing: &'a Value,
     timeout_ms: u64,
 }
 
@@ -357,6 +358,10 @@ impl vm2_panel::handlers::slots::process_status::ProcessProbe for DetailProbe<'_
 
     async fn telemetry_apply(&self, body: Value) -> (u16, Value) {
         kernel_telemetry_apply(&self.k.project_root, self.vm, &body, self.timeout_ms).await
+    }
+
+    fn guest_identity(&self) -> vm2_slot::kernel_config::GuestIdentity {
+        self.k.host.exec_deps.guest_identity(self.vm, self.routing)
     }
 }
 
@@ -435,6 +440,7 @@ impl SlotDetailKernel {
         let probe = DetailProbe {
             k: self,
             vm,
+            routing,
             timeout_ms: 2500,
         };
         vm2_panel::handlers::slots::process_status::read_slot_process_status(
@@ -532,10 +538,12 @@ impl FileSlotData {
             }
             None => (None, None, None),
         };
+        let (lifecycles, billing_restarted) = lifecycles.unzip();
         let mut inputs = vm2_panel::handlers::slots::ListInputs {
             active_vm: active_vm_id(&self.project_root),
             routing: (self.routing)(),
             lifecycles,
+            billing_restarted: billing_restarted.unwrap_or_default(),
             slot_identities,
             phase_ms: phases,
             supplier_tags: self
@@ -562,27 +570,7 @@ impl FileSlotData {
             vm2_panel::handlers::slots::view::ipv6_enabled_of(inputs.proxy_pool.as_ref());
         let t_billing = std::time::Instant::now();
         if let Some(b) = &self.billing {
-            let now = vm2_jscompat::time::now_millis();
-            let summaries: Vec<Value> = records
-                .iter()
-                .map(|r| {
-                    vm2_panel::handlers::slots::summary::summarize_vm_with_routing(
-                        r,
-                        now,
-                        Some(&inputs.routing),
-                    )
-                })
-                .collect();
-            let accounts: Vec<Value> = inputs
-                .account_snapshot
-                .as_ref()
-                .and_then(|s| s.get("accounts"))
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let windows = vm2_panel::handlers::slots::billing::account_windows_for_billing(
-                &accounts, &summaries, now,
-            );
+            let windows = billing_windows(records, &inputs);
             inputs.billing = b.get(&windows, bypass).await.ok().map(|v| (*v).clone());
             inputs
                 .phase_ms
@@ -590,6 +578,32 @@ impl FileSlotData {
         }
         inputs
     }
+}
+
+/// The quota windows `records` are billed over.
+fn billing_windows(
+    records: &[Value],
+    inputs: &vm2_panel::handlers::slots::ListInputs,
+) -> Vec<Value> {
+    let now = vm2_jscompat::time::now_millis();
+    let summaries: Vec<Value> = records
+        .iter()
+        .map(|r| {
+            vm2_panel::handlers::slots::summary::summarize_vm_with_routing(
+                r,
+                now,
+                Some(&inputs.routing),
+            )
+        })
+        .collect();
+    let accounts: Vec<Value> = inputs
+        .account_snapshot
+        .as_ref()
+        .and_then(|s| s.get("accounts"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    vm2_panel::handlers::slots::billing::account_windows_for_billing(&accounts, &summaries, now)
 }
 
 pub(crate) fn apply_codex_samples(
@@ -846,6 +860,38 @@ impl vm2_panel::handlers::slots::SlotDataSource for FileSlotData {
     ) {
         if let Some(st) = &self.store {
             vm2_panel::slot_usage::fill_detail_usage(st, scope, facts).await;
+        }
+    }
+
+    async fn billing_since_change(
+        &self,
+        records: &[Value],
+        inputs: &vm2_panel::handlers::slots::ListInputs,
+        bypass: bool,
+    ) -> Option<Value> {
+        let billing = self.billing.as_ref()?;
+        let cuts: Vec<_> = records
+            .iter()
+            .filter_map(|r| {
+                let vm = r.get("id")?.as_str()?;
+                let since_ms = (*inputs.billing_restarted.get(vm)?)?;
+                Some(vm2_panel::billing_stats::OwnerCut {
+                    vm: vm.to_owned(),
+                    since_ms,
+                })
+            })
+            .collect();
+        if cuts.is_empty() {
+            return None;
+        }
+        let mut windows = billing_windows(records, inputs);
+        windows.retain(|w| cuts.iter().any(|c| w["vm_id"] == c.vm.as_str()));
+        match billing.get_since_owner_change(&windows, cuts, bypass).await {
+            Ok(v) => Some((*v).clone()),
+            Err(error) => {
+                tracing::warn!(%error, "[billing] usage since the change of tenant unavailable");
+                None
+            }
         }
     }
 
@@ -1167,6 +1213,7 @@ pub struct PanelInputs<'a> {
     pub credentials: Arc<HostCredentialsService>,
     pub price_catalog: Arc<PriceCatalog>,
     pub spec_registry: Arc<SpecRegistry>,
+    pub client_releases: Option<Arc<crate::cp_wire::client_releases::ClientReleaseTracker>>,
     pub host_memory: Arc<HostMemoryPressure>,
     pub risk: Arc<vm2_risk::writer::RiskWriter>,
     pub distill_factory: Option<vm2_review::distill::DistillRules>,
@@ -1186,8 +1233,9 @@ pub struct PanelInputs<'a> {
     pub panel_state_slot: Arc<std::sync::OnceLock<PanelState>>,
     pub cp_routes_state: Arc<CpRoutesState>,
     pub sched_events: Arc<vm2_panel::streams::SchedulerEventHub>,
-    pub http_client: reqwest::Client,
     pub pg_notify_active: bool,
+    pub remediation_recovery:
+        Option<Arc<dyn vm2_panel::handlers::remediation::RemediationRecoveryHook>>,
 }
 
 /// The assembled panel and companion services.
@@ -1374,6 +1422,7 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         routing: Arc::new(OutboundProfile {
             routing: i.live_routing.clone(),
             spec_registry: i.spec_registry.clone(),
+            client_releases: i.client_releases.clone(),
         }),
         proxies: Some(i.slots.proxies.clone()),
         cluster: Some(Arc::new(vm2_panel::handlers::cluster_manager::ManagerApi {
@@ -1432,7 +1481,6 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         gemini_host: gemini_inventory,
         kernel_sync: ksync.clone(),
         on_change: i.on_resync.clone(),
-        http_client: i.http_client.clone(),
     });
     p10.models = Some(Arc::new(PanelModelCatalog {
         store: i.policy_store.clone(),
@@ -1441,6 +1489,8 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         kernel_sync: Some(ksync),
         syncs: Some(catalog_syncs),
         on_change: Some(i.on_resync.clone()),
+        engine: i.engine.clone(),
+        fleet: i.gateway_store.clone(),
     }));
     p10.accounts = Arc::new(ProcessAccountQuota {
         rt: i.p6r.clone(),
@@ -1458,6 +1508,7 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         role: i.role.clone(),
         vm_store: i.slots.vm_store.clone(),
         routing: i.live_routing.clone(),
+        on_resync: i.on_resync.clone(),
     }));
     p10.pool_live = Arc::new(ProcessPoolLive::new(
         i.engine.clone(),
@@ -1631,6 +1682,10 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
     let state = match i.extension {
         Some(ext) => state.extension(ext),
         None => state,
+    };
+    let state = match i.remediation_recovery {
+        Some(hook) => state.remediation_recovery(hook),
+        None => state,
     }
     .build();
     let _ = scope_slots.state.set(state.clone());
@@ -1762,12 +1817,7 @@ mod quota_tests {
 
     #[tokio::test]
     async fn pg_codex_slot_runtime_list_by_ids_matches_per_slot_reads() {
-        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        }) else {
+        let Some(base_url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };

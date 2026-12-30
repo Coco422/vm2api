@@ -1,22 +1,21 @@
 use super::auth_quota::authenticate_and_gate_quota_inner;
 use super::{
-    GatewayDataPlane, GatewayHttpState, acquire_key_and_user_conc_or_429,
-    extract_api_key_token_with_uri, extract_client_ip, extract_device_id, proxy_http_streaming,
-    rollback_rpm_bounded, to_enabled_target_platforms,
+    GatewayDataPlane, GatewayHttpState, acquire_key_and_user_conc_or_429, answer_unhandled,
+    extract_api_key_token_with_uri, extract_client_ip, extract_device_id, rollback_rpm_bounded,
 };
 use crate::decompress::{DecompressError, decompress_request_body_if_encoded};
 use crate::handover::InflightGuard;
-use axum::body::Body;
+use axum::body::{Body, HttpBody};
 use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::http::header::{self, HeaderName, HeaderValue};
 use axum::response::{IntoResponse, Response};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use compact_str::CompactString;
 use futures_util::stream;
 use gateway_ir::{CanonicalStreamError, WireProtocol};
 use gateway_proto::wire::error_localize::write_error_as;
-use gateway_store::ApiKeyAuthRecord;
+use gateway_store::{ApiKeyAuthRecord, UsageLogRow};
 use gateway_upstream::{
     GatewayError, InboundEndpointKind, UnifiedExecutionOutcome, UnifiedRequestContext,
 };
@@ -24,7 +23,8 @@ use http_body_util::BodyExt;
 use scheduler_proto::PoolBindingMode;
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::time::Instant;
 use tracing::warn;
 
 pub(crate) fn rendered_to_axum_response(
@@ -55,14 +55,23 @@ pub(crate) fn localized_error_response(
     rendered_to_axum_response(write_error_as(proto, &canonical))
 }
 
+/// The pool-busy `429` in `proto`'s error envelope.
+pub(crate) fn pool_busy_response(proto: WireProtocol, retry_after_sec: u64) -> Response {
+    let canonical = gateway_upstream::pool_busy_canonical();
+    let mut resp = rendered_to_axum_response(write_error_as(proto, &canonical));
+    if let Ok(val) = HeaderValue::from_str(&retry_after_sec.to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, val);
+    }
+    resp
+}
+
 /// Context for one structured `warn!` per pre-commit failure in [`handle_unified_http_inner`].
-/// These 504s return before `UnifiedRequestContext` exists, so no usage/attempt row is written
-/// for them; without this log an operator cannot tell whether a request arrived or where it stalled.
+/// The original ingress clock includes time spent uploading, even when the dispatch clock pauses.
 struct PreCommitFailureLog<'a> {
     request_id: &'a str,
     path: String,
     content_length: Option<u64>,
-    bytes_read: Arc<AtomicU64>,
+    bytes_read: usize,
     ingress_started_at: std::time::Instant,
 }
 
@@ -72,12 +81,120 @@ impl PreCommitFailureLog<'_> {
             request_id = %self.request_id,
             path = %self.path,
             content_length = self.content_length,
-            bytes_read = self.bytes_read.load(Ordering::Relaxed),
+            bytes_read = self.bytes_read,
             stage = %stage,
             elapsed_ms = self.ingress_started_at.elapsed().as_millis() as u64,
             error_code = %error_code,
             "pre-commit failure before upstream dispatch"
         );
+    }
+
+    fn record_upload_failure(
+        &self,
+        dp: &GatewayDataPlane,
+        parts: &http::request::Parts,
+        endpoint: &InboundEndpointKind,
+        key: Option<&ApiKeyAuthRecord>,
+        (status, code, reason): (u16, &'static str, &'static str),
+    ) {
+        self.emit("reading_body", code);
+        // Only credential inspection can establish ownership. Never persist a presented token,
+        // partial body, query string or error text supplied by the client.
+        let Some(key) = key else { return };
+        let log = gateway_upstream::resolve_request_log(&dp.fleet_store.routing(), &parts.headers);
+        if log.is_off() {
+            return;
+        }
+        let elapsed_ms = self.ingress_started_at.elapsed().as_millis() as i64;
+        dp.log_sink.enqueue_usage(UsageLogRow {
+            id: uuid::Uuid::new_v4().to_string(),
+            request_id: self.request_id.to_owned(),
+            created_at: gateway_upstream::format_utc_rfc3339_ms(dp.engine.now_ms()),
+            log_mode: Some(log.as_str().to_owned()),
+            method: Some(parts.method.to_string()),
+            path: Some(self.path.clone()),
+            protocol: Some(endpoint.log_protocol().to_owned()),
+            api_key_kind: Some(gateway_upstream::api_key_kind_for_log(key).to_owned()),
+            api_key_id: Some(key.id.to_string()),
+            user_id: key.owner_id.as_ref().map(ToString::to_string),
+            group_id: gateway_upstream::group_id_for_log(key),
+            status: Some(status.into()),
+            duration_ms: Some(elapsed_ms),
+            attempt_count: Some(0),
+            final_state: Some("rejected".to_owned()),
+            actual_cost: Some(0.0),
+            total_cost: Some(0.0),
+            error_code: Some(code.to_owned()),
+            error_message: Some(reason.to_owned()),
+            error_details: Some(
+                serde_json::json!({
+                    "stage": "reading_body", "bytes_read": self.bytes_read,
+                    "content_length": self.content_length, "elapsed_ms": elapsed_ms,
+                })
+                .to_string(),
+            ),
+            ..UsageLogRow::default()
+        });
+    }
+}
+
+// A 10 MiB upload at 26 KiB/s needs almost seven minutes. Limit both silence and
+// total occupancy, and only grant extra time for wire bytes already received.
+const MAX_UPLOAD_TIME: Duration = Duration::from_secs(600);
+const UPLOAD_BYTES_PER_SEC: u64 = 16 * 1024;
+
+async fn read_upload(
+    mut body: Body,
+    limit: usize,
+    idle: Duration,
+    hard_deadline: Instant,
+    bytes_read: &mut usize,
+) -> Result<Bytes, (u16, &'static str, &'static str)> {
+    let grace = Instant::now() + idle;
+    let mut idle_deadline = grace;
+    let mut rate_deadline = grace;
+    let mut buf = BytesMut::new();
+    loop {
+        let deadline = idle_deadline.min(rate_deadline).min(hard_deadline);
+        let frame = tokio::time::timeout_at(deadline, body.frame()).await;
+        // timeout_at can return a ready frame after its deadline. Late data must not renew it.
+        let Some(frame) = frame.ok().filter(|_| Instant::now() < deadline) else {
+            let reason = if deadline == hard_deadline {
+                "request body upload deadline exceeded"
+            } else if deadline == idle_deadline {
+                "request body upload stalled"
+            } else {
+                "request body upload too slow"
+            };
+            return Err((504, "gateway_timeout", reason));
+        };
+        let Some(frame) = frame else {
+            return Ok(buf.freeze());
+        };
+        let frame = frame.map_err(|e| {
+            if is_body_length_limit_error(&e) {
+                (413, "payload_too_large", "request body exceeds size limit")
+            } else {
+                (400, "request_stream_error", "request body read error")
+            }
+        })?;
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        if data.is_empty() {
+            continue;
+        }
+        *bytes_read = bytes_read.saturating_add(data.len());
+        if *bytes_read > limit {
+            return Err((413, "payload_too_large", "request body exceeds size limit"));
+        }
+        if buf.is_empty() && body.is_end_stream() {
+            return Ok(data);
+        }
+        buf.extend_from_slice(&data);
+        idle_deadline = Instant::now() + idle;
+        rate_deadline =
+            grace + Duration::from_millis(*bytes_read as u64 * 1000 / UPLOAD_BYTES_PER_SEC);
     }
 }
 
@@ -116,14 +233,13 @@ pub(crate) fn body_read_error_response(
     }
 }
 
-/// Response extension set on anything streamed back from hosted Node: Node already owns that
-/// response's `x-request-id` header and `error.request_id`, so [`stamp_dataplane_response`] leaves
-/// it untouched (a Rust-generated id would disagree with Node's header).
+/// Response extension set on the fallback answer of [`answer_unhandled`]:
+/// [`stamp_dataplane_response`] adds neither `x-request-id` nor `error.request_id` to it.
 #[derive(Clone, Copy)]
-struct NodeProxiedResponse;
+struct UnstampedResponse;
 
-pub(crate) fn mark_node_proxied(mut resp: Response) -> Response {
-    resp.extensions_mut().insert(NodeProxiedResponse);
+pub(crate) fn mark_unstamped(mut resp: Response) -> Response {
+    resp.extensions_mut().insert(UnstampedResponse);
     resp
 }
 
@@ -162,7 +278,7 @@ impl IngressIdentity {
     }
 
     pub(crate) async fn finish(self, mut response: Response, proto: WireProtocol) -> Response {
-        if response.extensions().get::<NodeProxiedResponse>().is_some() {
+        if response.extensions().get::<UnstampedResponse>().is_some() {
             return response;
         }
         if let Ok(id) = HeaderValue::from_str(&self.id) {
@@ -184,17 +300,15 @@ const STAMP_MAX_ERROR_BODY_BYTES: u64 = 65_536;
 /// and backfill `error.request_id` on non-Gemini 4xx/5xx JSON error envelopes (`src/lib/core/errors.mjs` SSOT).
 ///
 /// This is the single place the id is attached: handlers render errors without knowing the
-/// request id, and the entry wrappers call this once on the way out. Responses proxied from hosted
-/// Node ([`mark_node_proxied`]) are left as Node produced them. Only bodies whose size is known up
+/// request id, and the entry wrappers call this once on the way out. Fallback answers
+/// ([`mark_unstamped`]) are left as they are. Only bodies whose size is known up
 /// front and `<= 64 KiB` are buffered; streamed or larger bodies keep the header but are never read.
 pub(crate) async fn stamp_dataplane_response(
     mut resp: Response,
     proto: Option<WireProtocol>,
     req_id: &str,
 ) -> Response {
-    use axum::body::HttpBody;
-
-    if resp.extensions().get::<NodeProxiedResponse>().is_some() {
+    if resp.extensions().get::<UnstampedResponse>().is_some() {
         return resp;
     }
     let rid = req_id.trim();
@@ -299,7 +413,14 @@ async fn handle_unified_http_inner(
             .get::<super::CredentialTiming>()
             .copied()
             .unwrap_or_default();
+        // This event runs after credential policy. Keep the router clock
+        // separate so delayed auth isn't counted as socket backlog.
+        let route_to_http_us = req
+            .extensions()
+            .get::<super::IngressStart>()
+            .map(|start| start.0.elapsed().as_micros() as u64);
         tracing::debug!(target: "gateway_dispatch::http", request_id = %req_id,
+            route_to_http_us,
             credentials_us = timing.checked_us, lookup_us = timing.lookup_us,
             presented = timing.presented, lookups = timing.lookups);
     }
@@ -307,29 +428,6 @@ async fn handle_unified_http_inner(
         req.uri().path(),
         req.headers(),
     );
-
-    // Fast pre-body check: if a Gemini wire endpoint arrives and none of `gemini`, `api`, or the
-    // URL model's target family (`#70 B2`, e.g. `/v1beta/models/claude-sonnet-4-6:generateContent`)
-    // is enabled in `KIN_RUST_DATAPLANE_PLATFORMS`, stream-proxy straight to hosted Node!
-    // Standalone / explicitly Google AI Plan requests are strictly Rust-native and never fall back to Node.
-    if !is_explicit_gap {
-        if let InboundEndpointKind::Gemini { ref path_and_query } = endpoint_kind {
-            let (parser, _, _) =
-                gateway_proto::wire::gemini::parse_gemini_endpoint_path(path_and_query);
-            let url_model = parser.default_model.unwrap_or_default();
-            let enabled = to_enabled_target_platforms(state.dataplane_platforms);
-            let can_handle = state.dataplane_platforms.gemini
-                || state.dataplane_platforms.api
-                || gateway_upstream::classify_model_family_and_virtual_pool(
-                    &endpoint_kind,
-                    &url_model,
-                )
-                .is_some_and(|(fam, _)| enabled.allows_family_or_api(fam, enabled.api));
-            if !can_handle {
-                return mark_node_proxied(proxy_http_streaming(state, req, inflight).await);
-            }
-        }
-    }
 
     let Some(dp) = state.dataplane.as_ref() else {
         return localized_error_response(
@@ -341,7 +439,10 @@ async fn handle_unified_http_inner(
     };
 
     let routing_snap = dp.fleet_store.routing();
-    let eff_cfg = dp.failover.config().resolve_with_routing(&routing_snap.raw);
+    let eff_cfg = dp
+        .failover
+        .config()
+        .before_classification(&routing_snap.raw);
     let ordinary_deadline_ms =
         gateway_upstream::effective_pre_commit_deadline_ms(eff_cfg.total_retry_deadline_ms, false);
     let diag_deadline_ms =
@@ -368,7 +469,7 @@ async fn handle_unified_http_inner(
         crate::config::resolve_inbound_body_limit_bytes(&routing_snap.raw, body_ceiling)
     };
     let (mut parts, body) = req.into_parts();
-    let failure_log = PreCommitFailureLog {
+    let mut failure_log = PreCommitFailureLog {
         request_id: req_id.as_str(),
         path: parts.uri.path().to_owned(),
         content_length: parts
@@ -376,13 +477,11 @@ async fn handle_unified_http_inner(
             .get(header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse().ok()),
-        bytes_read: Arc::new(AtomicU64::new(0)),
+        bytes_read: 0,
         ingress_started_at,
     };
 
-    // Authenticate pin-header requests before body read so verified master diagnostics requests
-    // preserve the configured diagnostics budget (>55s) across body read and quota/conc gates,
-    // while unauthenticated or non-master pin requests remain strictly capped at 55s.
+    // Only a verified master pin gets the longer diagnostics idle and pre-commit budgets.
     let mut pre_auth_deadline_ms = ordinary_deadline_ms;
     let mut pre_auth_deadline = ordinary_deadline;
     let mut pre_verified_api_key = parts.extensions.get::<ApiKeyAuthRecord>().cloned();
@@ -425,91 +524,76 @@ async fn handle_unified_http_inner(
         }
     }
 
-    // Count wire bytes as they arrive: on timeout the `to_bytes` future is dropped with its buffer.
-    let bytes_read = Arc::clone(&failure_log.bytes_read);
-    let body = Body::new(body.map_frame(move |frame| {
-        if let Some(data) = frame.data_ref() {
-            bytes_read.fetch_add(data.len() as u64, Ordering::Relaxed);
-        }
-        frame
-    }));
     tracing::debug!(target: "gateway_dispatch::read_start", request_id = %req_id);
-    let raw_bytes = match tokio::time::timeout_at(
-        pre_auth_deadline,
-        axum::body::to_bytes(body, body_limit),
+    let upload_started = Instant::now();
+    let upload_started_std = std::time::Instant::now();
+    let upload_deadline = if pre_verified_api_key.is_some() {
+        upload_started + MAX_UPLOAD_TIME
+    } else {
+        pre_auth_deadline
+    };
+    let raw_bytes = match read_upload(
+        body,
+        body_limit,
+        Duration::from_millis(pre_auth_deadline_ms),
+        upload_deadline,
+        &mut failure_log.bytes_read,
     )
     .await
     {
-        Ok(Ok(b)) => b,
-        Ok(Err(e)) => {
-            return body_read_error_response(proto, e, body_limit);
-        }
-        Err(_) => {
-            failure_log.emit("reading_body", "gateway_timeout");
-            return localized_error_response(
-                proto,
-                504,
-                "gateway_timeout",
-                format!(
-                    "pre-commit deadline ({pre_auth_deadline_ms}ms) exceeded while reading request body"
-                ),
+        Ok(bytes) => bytes,
+        Err(failure @ (status, code, reason)) => {
+            failure_log.record_upload_failure(
+                dp,
+                &parts,
+                &endpoint_kind,
+                pre_verified_api_key.as_ref(),
+                failure,
             );
+            let message = match status {
+                504 => format!("{reason} (idle limit: {pre_auth_deadline_ms}ms)"),
+                413 => format!("{reason} (limit: {body_limit} bytes)"),
+                _ => reason.to_owned(),
+            };
+            return localized_error_response(proto, status, code, message);
         }
     };
 
+    let watch =
+        crate::image_transport::GatewayConnection::defer_eof(parts.version, &parts.extensions);
+    // Pause only for wire I/O. Keep credential lookup, decoding, admission and the runner's
+    // own per-model deadline on the same budget. Image generation keeps its original total cap.
+    let upload_elapsed = upload_started.elapsed();
+    let budget_start = ingress_started_tokio + upload_elapsed;
+    let budget_start_std = ingress_started_at + upload_started_std.elapsed();
     tracing::debug!(target: "gateway_dispatch::body_read", request_id = %req_id);
     let plain_bytes =
         match decompress_request_body_if_encoded(&mut parts.headers, raw_bytes, body_limit) {
             Ok(b) => b,
-            Err(DecompressError::PayloadTooLarge(max_bytes)) => {
-                return localized_error_response(
-                    proto,
-                    413,
-                    "payload_too_large",
-                    format!("decompressed request body exceeds {max_bytes} bytes"),
-                );
-            }
-            Err(DecompressError::UnsupportedEncoding(enc)) => {
-                return localized_error_response(
-                    proto,
-                    415,
-                    "unsupported_content_encoding",
-                    format!("unsupported Content-Encoding `{enc}`"),
-                );
-            }
             Err(e) => {
-                return localized_error_response(
-                    proto,
-                    400,
-                    "invalid_compressed_body",
-                    e.to_string(),
+                let status = e.status_code().as_u16();
+                let code = match e {
+                    DecompressError::PayloadTooLarge(_) => "payload_too_large",
+                    DecompressError::UnsupportedEncoding(_) => "unsupported_content_encoding",
+                    DecompressError::CorruptPayload { .. } => "invalid_compressed_body",
+                };
+                failure_log.record_upload_failure(
+                    dp,
+                    &parts,
+                    &endpoint_kind,
+                    pre_verified_api_key.as_ref(),
+                    (status, code, "request body decoding failed"),
                 );
+                return localized_error_response(proto, status, code, e.to_string());
             }
         };
 
     tracing::debug!(target: "gateway_dispatch::decoded", request_id = %req_id);
-    // Quick pre-auth platform fallback check so disabled platforms cleanly proxy to hosted Node
-    // even before API-key/inbound-gate evaluation on non-owned families.
-    if !is_explicit_gap && !state.dataplane_platforms.all_enabled() {
-        let model_probe = gateway_proto::convert::extract_inbound_facts(
-            &endpoint_kind,
-            &plain_bytes,
-            &parts.headers,
-        )
-        .map(|f| f.requested_model)
-        .unwrap_or_default();
-        if let Some((fam, _)) =
-            gateway_upstream::classify_model_family_and_virtual_pool(&endpoint_kind, &model_probe)
-        {
-            let enabled = to_enabled_target_platforms(state.dataplane_platforms);
-            if !enabled.allows_family_or_api(fam, enabled.api) {
-                let rebuilt = Request::from_parts(parts, Body::from(plain_bytes));
-                return mark_node_proxied(proxy_http_streaming(state, rebuilt, inflight).await);
-            }
-        }
-    }
-
     tracing::debug!(target: "gateway_dispatch::auth_start", request_id = %req_id);
+    // Do not extend the lifetime of a cached credential across a long upload.
+    if Instant::now() >= pre_auth_deadline {
+        pre_verified_api_key = None;
+    }
     let consume_rpm = !endpoint_kind.is_count_tokens();
     let (api_key, rpm_reservation, ingress_permit) = match authenticate_and_gate_quota_inner(
         dp,
@@ -520,7 +604,7 @@ async fn handle_unified_http_inner(
         consume_rpm,
         Some((
             &state.handover,
-            pre_auth_deadline,
+            pre_auth_deadline + upload_elapsed,
             format!(
                 "pre-commit deadline ({pre_auth_deadline_ms}ms) exceeded during authentication"
             ),
@@ -528,6 +612,7 @@ async fn handle_unified_http_inner(
         pre_verified_api_key,
         super::KeyOperation::Other,
         Some(req_id.as_str()),
+        None,
     )
     .await
     {
@@ -553,9 +638,20 @@ async fn handle_unified_http_inner(
         api_key,
         client_ip: extract_client_ip(&parts.headers),
         device_id: extract_device_id(&parts.headers, None),
-        enabled_platforms: to_enabled_target_platforms(state.dataplane_platforms),
     });
+    let routing_snap = match ingress.routing_vendor(dp.fleet_store.as_ref()) {
+        Some(vendor) => dp.fleet_store.routing_for_vendor(routing_snap, vendor),
+        None => routing_snap,
+    };
+    let eff_cfg = dp.failover.config().resolve_with_routing(&routing_snap.raw);
     let keepalive_plan = ingress.keepalive(&routing_snap.raw, panel_diagnostics);
+    if keepalive_plan.is_some() {
+        drop(watch);
+    } else if let Some(watch) = &watch {
+        // Keep exec owned by Hyper. A transport error drops admission, the
+        // scheduler lease and ClientCancelDropGuard together, even pre-commit.
+        watch.watch_disconnect();
+    }
     // With pre-first-byte keepalive the client is never silent, so the 55s silent cap does not
     // apply; the runner narrows this outer bound per model family (Gemini first-byte budget).
     let ingress_deadline_ms = if keepalive_plan.is_some() {
@@ -566,10 +662,8 @@ async fn handle_unified_http_inner(
             panel_diagnostics,
         )
     };
-    let req_deadline =
-        ingress_started_tokio + std::time::Duration::from_millis(ingress_deadline_ms);
-    let req_deadline_std =
-        ingress_started_at + std::time::Duration::from_millis(ingress_deadline_ms);
+    let req_deadline = budget_start + std::time::Duration::from_millis(ingress_deadline_ms);
+    let req_deadline_std = budget_start_std + std::time::Duration::from_millis(ingress_deadline_ms);
 
     // `req_id` is resolved once at `handle_unified_http` entry (RFC 4122 UUID v4 fallback).
 
@@ -610,7 +704,16 @@ async fn handle_unified_http_inner(
         )
         .await
         {
-            Ok(Ok(permit)) => permit,
+            Ok(Ok(permit)) => {
+                // This permit has its own token. An earlier combined admission
+                // was refused, voided or never sent. Record which one is live.
+                if tracing::enabled!(target: "gateway_dispatch::permit_fallback", tracing::Level::DEBUG)
+                {
+                    let lease_digest = gateway_store::sha256_hex(permit.slot_token.as_bytes());
+                    tracing::debug!(target: "gateway_dispatch::permit_fallback", request_id = %req_id, %lease_digest);
+                }
+                permit
+            }
             Ok(Err(resp)) => {
                 if let Some(reservation) = rpm_reservation {
                     rollback_rpm_bounded(
@@ -670,18 +773,40 @@ async fn handle_unified_http_inner(
                 let api_key = ingress.into_context().api_key;
                 let inflight_owned =
                     Arc::try_unwrap(inflight).unwrap_or_else(|_| state.handover.track_request());
-                return crate::p2_routes::handle_image_model_bridge(
-                    dp,
-                    proto,
-                    req_id,
-                    parts,
-                    Arc::unwrap_or_clone(inbound_val),
-                    req_model,
-                    api_key,
-                    conc_permit,
-                    inflight_owned,
-                    ingress_started_at,
-                    req_deadline,
+                let deadline = ingress_started_tokio
+                    + std::time::Duration::from_millis(
+                        gateway_upstream::effective_image_deadline_ms(
+                            eff_cfg.total_retry_deadline_ms,
+                        ),
+                    );
+                let user_agent = parts
+                    .headers
+                    .get(header::USER_AGENT)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned();
+                let dp = dp.clone();
+                let run = Box::pin(async move {
+                    crate::p2_routes::handle_image_model_bridge(
+                        &dp,
+                        proto,
+                        req_id,
+                        parts,
+                        Arc::unwrap_or_clone(inbound_val),
+                        req_model,
+                        api_key,
+                        conc_permit,
+                        inflight_owned,
+                        ingress_started_at,
+                        deadline,
+                    )
+                    .await
+                });
+                return crate::p2_routes::image_keepalive::respond(
+                    keepalive_plan,
+                    Some(endpoint_kind),
+                    user_agent,
+                    run,
                 )
                 .await;
             }
@@ -710,7 +835,7 @@ async fn handle_unified_http_inner(
         failover
             .execute_unified_admitted(
                 ingress,
-                Some(ingress_started_at),
+                Some(budget_start_std),
                 Some(req_deadline_std),
                 Some(inflight_token),
                 pre_commit_keepalive,
@@ -719,6 +844,9 @@ async fn handle_unified_http_inner(
             )
             .await
     };
+    // Scope the execution future itself so the keepalive task also passes
+    // admission ownership to its board grants, even on an early disconnect.
+    let (conc_permit, exec) = crate::execution::with_admission(conc_permit, exec);
     let result = match keepalive_plan {
         None => exec.await,
         Some(plan) => {
@@ -729,6 +857,7 @@ async fn handle_unified_http_inner(
                 user_agent: keepalive_user_agent,
                 pool_binding_mode,
                 is_explicit_gap,
+                panel_diagnostics,
             };
             let finish = move |res: Result<
                 Result<UnifiedExecutionOutcome, GatewayError>,
@@ -768,7 +897,7 @@ async fn handle_unified_http_inner(
             let inflight_owned =
                 Arc::try_unwrap(inflight).unwrap_or_else(|_| state.handover.track_request());
             let rebuilt = Request::from_parts(parts, Body::from(plain_bytes));
-            mark_node_proxied(proxy_http_streaming(state, rebuilt, inflight_owned).await)
+            mark_unstamped(answer_unhandled(state, rebuilt, inflight_owned).await)
         }
         Ok(UnifiedExecutionOutcome::Immediate(rendered)) => rendered_to_axum_response(rendered),
         Ok(UnifiedExecutionOutcome::Stream(stream_resp)) => {
@@ -789,8 +918,13 @@ async fn handle_unified_http_inner(
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
         Err(e) => {
-            let (canonical, retry_after) =
-                unified_error_canonical(dp, pool_binding_mode, is_explicit_gap, e);
+            let (canonical, retry_after) = unified_error_canonical(
+                dp,
+                pool_binding_mode,
+                is_explicit_gap,
+                panel_diagnostics,
+                e,
+            );
             let mut resp = rendered_to_axum_response(write_error_as(proto, &canonical));
             if let Some(sec) = retry_after {
                 if let Ok(val) = HeaderValue::from_str(&sec.to_string()) {
@@ -807,6 +941,7 @@ fn unified_error_canonical(
     dp: &GatewayDataPlane,
     pool_binding_mode: PoolBindingMode,
     is_explicit_gap: bool,
+    panel_diagnostics: bool,
     err: GatewayError,
 ) -> (CanonicalStreamError, Option<u64>) {
     match err {
@@ -825,6 +960,20 @@ fn unified_error_canonical(
             None,
         ),
         GatewayError::Schedule(sched_err) => {
+            // Panel diagnostics keep the raw scheduler error. A strict Google AI Plan pool keeps
+            // its configuration hint below.
+            if !panel_diagnostics
+                && let Some(sec) = gateway_upstream::schedule_busy_retry_after(&sched_err)
+                && !(is_explicit_gap
+                    && crate::google_ai_plan_routes::strict_pool_google_ai_plan_exhausted_hint(
+                        dp,
+                        pool_binding_mode,
+                        &sched_err,
+                    )
+                    .is_some())
+            {
+                return (gateway_upstream::pool_busy_canonical(), Some(sec));
+            }
             let is_model_unsupported = matches!(
                 &sched_err,
                 scheduler_proto::ScheduleError::PoolExhausted { explain, .. }
@@ -842,7 +991,7 @@ fn unified_error_canonical(
             let (status, code_str, retryable) = if is_model_unsupported {
                 (404, "model_not_found", false)
             } else if is_queue_full {
-                (503, "pool_capacity_exhausted", true)
+                (429, "pool_queue_full", true)
             } else {
                 let st = sched_err.http_status_code();
                 (st, sched_err.code().as_str(), st == 429 || st >= 500)
@@ -881,18 +1030,43 @@ fn unified_error_canonical(
             },
             None,
         ),
+        other => (gateway_error_to_canonical(other), None),
+    }
+}
+
+/// Pure status/code mapping for non-scheduler `GatewayError` variants so timeouts return 504,
+/// store/queue saturation returns 503, and genuine upstream transport errors remain 502.
+pub(crate) fn gateway_error_to_canonical(err: GatewayError) -> CanonicalStreamError {
+    match err {
+        GatewayError::UpstreamTimeout(msg) => {
+            warn!(error = %msg, "unified dataplane upstream timeout");
+            CanonicalStreamError {
+                code: CompactString::const_new("gateway_timeout"),
+                message: msg,
+                status: 504,
+                retryable: true,
+                is_context_length_exceeded: false,
+            }
+        }
+        GatewayError::Store(store_err) => {
+            warn!(error = %store_err, "unified dataplane store unavailable");
+            CanonicalStreamError {
+                code: CompactString::const_new("service_unavailable"),
+                message: store_err.to_string(),
+                status: 503,
+                retryable: true,
+                is_context_length_exceeded: false,
+            }
+        }
         e => {
             warn!(error = %e, "unified dataplane execution error");
-            (
-                CanonicalStreamError {
-                    code: CompactString::const_new("upstream_error"),
-                    message: e.to_string(),
-                    status: 502,
-                    retryable: true,
-                    is_context_length_exceeded: false,
-                },
-                None,
-            )
+            CanonicalStreamError {
+                code: CompactString::const_new("upstream_error"),
+                message: e.to_string(),
+                status: 502,
+                retryable: true,
+                is_context_length_exceeded: false,
+            }
         }
     }
 }
@@ -905,6 +1079,7 @@ struct PreCommitErrorCtx {
     user_agent: String,
     pool_binding_mode: PoolBindingMode,
     is_explicit_gap: bool,
+    panel_diagnostics: bool,
 }
 
 impl PreCommitErrorCtx {
@@ -963,6 +1138,7 @@ impl PreCommitErrorCtx {
                     &self.dp,
                     self.pool_binding_mode,
                     self.is_explicit_gap,
+                    self.panel_diagnostics,
                     e,
                 );
                 self.sse_error(canonical)
@@ -983,7 +1159,7 @@ impl PreCommitErrorCtx {
 
 /// Recovers the canonical error from a rendered JSON error response so it can be re-encoded as
 /// the inbound protocol's SSE error event with the same status and code.
-pub(super) fn canonical_from_rendered(
+pub(crate) fn canonical_from_rendered(
     proto: WireProtocol,
     rendered: &gateway_proto::wire::RenderedClientResponse,
 ) -> CanonicalStreamError {
@@ -1117,4 +1293,32 @@ fn committed_sse_response<A: Send + 'static, B: Send + 'static>(
         .header(header::CACHE_CONTROL, "no-cache")
         .body(Body::from_stream(body_stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[cfg(test)]
+mod error_mapping_tests {
+    use super::gateway_error_to_canonical;
+    use gateway_upstream::GatewayError;
+
+    #[test]
+    fn gateway_error_to_canonical_splits_504_503_502() {
+        let timeout_err =
+            gateway_error_to_canonical(GatewayError::UpstreamTimeout("first-byte timeout".into()));
+        assert_eq!(timeout_err.status, 504);
+        assert_eq!(timeout_err.code.as_str(), "gateway_timeout");
+        assert!(timeout_err.retryable);
+
+        let store_err = gateway_error_to_canonical(GatewayError::Store(
+            gateway_store::StoreError::Database("pool saturated".into()),
+        ));
+        assert_eq!(store_err.status, 503);
+        assert_eq!(store_err.code.as_str(), "service_unavailable");
+        assert!(store_err.retryable);
+
+        let transport_err =
+            gateway_error_to_canonical(GatewayError::Upstream("connection reset".into()));
+        assert_eq!(transport_err.status, 502);
+        assert_eq!(transport_err.code.as_str(), "upstream_error");
+        assert!(transport_err.retryable);
+    }
 }

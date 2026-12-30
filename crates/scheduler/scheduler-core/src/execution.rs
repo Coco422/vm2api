@@ -34,17 +34,51 @@ pub type Claim<'a> = Pin<
 pub trait ExecutionWait: Send + Sync {
     fn update(&mut self, nodes: &[NodeKey]);
     fn retry_ready(&self, node: &NodeKey) -> bool;
+    /// `full` is the part of `blocked` where only the board has no unit left.
+    /// A shared line must hold no other node: a ticket there which cannot use
+    /// its turn would keep later tickets waiting.
+    fn update_full(&mut self, blocked: &[NodeKey], _full: &[NodeKey]) {
+        self.update(blocked);
+    }
+    /// Place in a line shared by all gateways. Zero without one.
+    fn ticket(&self) -> u64 {
+        0
+    }
+    /// Nodes offered to this waiter since the last call.
+    fn take_turns(&mut self) -> Vec<NodeKey> {
+        Vec::new()
+    }
 }
 
 pub trait ExecutionBoard: Send + Sync {
     fn claim<'a>(&'a self, node: &'a NodeKey, capacity: u32) -> Claim<'a>;
+    /// `overflow` lets this one request exceed `capacity`, which every gateway
+    /// must keep passing unchanged. Zero for all but returning sessions.
     fn claim_for_request<'a>(
         &'a self,
         node: &'a NodeKey,
         capacity: u32,
+        overflow: u32,
         _request_id: &'a str,
     ) -> Claim<'a> {
-        self.claim(node, capacity)
+        self.claim(node, capacity.saturating_add(overflow))
+    }
+    /// Whether full nodes keep one waiting line for all gateways.
+    fn shares_queue(&self) -> bool {
+        false
+    }
+    /// A claim by a waiting request. `offered` means the line just reached it.
+    /// The board still decides; an offer is never a permit.
+    fn claim_waiting<'a>(
+        &'a self,
+        node: &'a NodeKey,
+        capacity: u32,
+        overflow: u32,
+        request_id: &'a str,
+        _ticket: u64,
+        _offered: bool,
+    ) -> Claim<'a> {
+        self.claim_for_request(node, capacity, overflow, request_id)
     }
     /// Advisory only. Never use a hint to issue a permit, or to skip the
     /// last candidate when there is no other compatible destination.

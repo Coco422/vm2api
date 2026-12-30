@@ -186,7 +186,6 @@ export function VmRecoveryDialog({
         : 'var(--status-bad)'
   const pending = recover.isPending
   const busy = pending || diagnose.isFetching
-  const block = diagnosis?.recovery_block
 
   return (
     <Dialog
@@ -250,9 +249,7 @@ export function VmRecoveryDialog({
             </p>
           ) : null}
           <p className='text-xs text-[color:var(--status-warn)]'>
-            {block
-              ? `${block.message}${block.until ? ` · ${new Date(block.until).toLocaleString()}` : ''}`
-              : '恢复时会暂停接收新请求，等待在途请求结束后重启。'}
+            恢复服务会中断该槽位正在进行的对话。
           </p>
         </div>
         <DialogFooter>
@@ -267,7 +264,7 @@ export function VmRecoveryDialog({
             重新检查
           </Button>
           <Button
-            disabled={!vmId || busy || !diagnosis || Boolean(block)}
+            disabled={!vmId || pending}
             loading={pending}
             onClick={() => recover.mutate(vmId)}
           >

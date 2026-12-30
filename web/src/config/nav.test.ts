@@ -5,6 +5,7 @@ import {
   canOpenPath,
   canonicalPath,
   canonicalViewId,
+  consoleEntry,
   hasPanelView,
   normalizeMeViews,
   viewForPath,
@@ -49,13 +50,32 @@ const BACKEND_VIEWS: ViewId[] = [
   'machines',
 ]
 // 前端独立出来、后端还没单独下发的视图：由 normalizeMeViews 跟随 `vm` 补上。
-const FRONTEND_VIEWS: ViewId[] = []
+const FRONTEND_VIEWS: ViewId[] = ['lifecycles']
 const PANEL_VIEWS: ViewId[] = [...BACKEND_VIEWS, ...FRONTEND_VIEWS]
 // `/me` 归一之后各角色的视图（后端视图 + 跟随 `vm` 的 lifecycles）。
 const ROLE_VIEWS: Record<'admin' | 'super' | 'user', ViewId[]> = {
   admin: PANEL_VIEWS,
-  super: ['overview', 'cluster', 'logs', 'statistics', 'vm'],
-  user: ['vm', 'keys', 'logs', 'statistics'],
+  super: [
+    'overview',
+    'cluster',
+    'logs',
+    'statistics',
+    'vm',
+    'lifecycles',
+    'specs',
+    'crag-subscription',
+  ],
+  user: [
+    'vm',
+    'lifecycles',
+    'specs',
+    'proxies',
+    'keys',
+    'billing',
+    'logs',
+    'statistics',
+    'crag-subscription',
+  ],
 }
 
 const concrete = (path: string) =>
@@ -140,15 +160,19 @@ describe('pages each role can open', () => {
     expect(openPages(ROLE_VIEWS.admin)).toEqual(PAGE_PATHS)
   })
 
-  it('super opens monitoring and VM pages without tenant administration', () => {
+  it('super opens monitoring, subscriptions and the VM pages', () => {
     expect(openPages(ROLE_VIEWS.super)).toEqual([
       '/',
       '/account',
       '/cluster',
-      '/global-statistics',
+      '/crag-subscription',
+      '/lifecycles',
       '/logs',
+      '/more',
       '/overview',
+      '/specs',
       '/statistics',
+      '/todo',
       '/vm',
       '/vm/$id',
     ])
@@ -158,10 +182,16 @@ describe('pages each role can open', () => {
     expect(openPages(ROLE_VIEWS.user)).toEqual([
       '/',
       '/account',
-      '/global-statistics',
+      '/billing',
+      '/crag-subscription',
       '/keys',
+      '/lifecycles',
       '/logs',
+      '/more',
+      '/proxies',
+      '/specs',
       '/statistics',
+      '/todo',
       '/vm',
       '/vm/$id',
     ])
@@ -181,8 +211,21 @@ describe('pages each role can open', () => {
 
   it('treats a missing view list as unrestricted and an empty one as none', () => {
     expect(openPages(null)).toEqual(PAGE_PATHS)
-    expect(openPages([])).toEqual(['/', '/account'])
+    expect(openPages([])).toEqual(['/', '/account', '/more'])
     expect(hasPanelView(['/keys'], 'keys')).toBe(true)
+  })
+})
+
+describe('mobile pages', () => {
+  it('ties 待办 to the vm view and leaves 更多 open to every account', () => {
+    expect(viewForPath('/todo')).toBe('vm')
+    expect(viewForPath('/more')).toBeNull()
+    expect(canOpenPath(['keys', 'logs'], '/todo')).toBe(false)
+  })
+
+  it('enters the console on 待办 on a phone and on 总览 elsewhere', () => {
+    expect(consoleEntry(true)).toBe('/todo')
+    expect(consoleEntry(false)).toBe('/overview')
   })
 })
 

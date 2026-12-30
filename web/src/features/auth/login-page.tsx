@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useSearch } from '@tanstack/react-router'
+import { consoleEntry } from '@/config/nav'
 import { DOCS_URL } from '@/config/repo'
 import { Eye, EyeOff, LogIn, ShieldCheck } from 'lucide-react'
 import { toast } from 'sonner'
@@ -55,7 +56,6 @@ export function LoginPage() {
     // Before anything is awaited: a deep link navigates away right below, so the toast has to come first.
     toast.success('登录成功')
     // A usable `redirect` wins over the welcome guide, so it never waits for the onboarding request.
-    let tenant = false
     const destination = await resolveSignInDestination(
       search.redirect,
       async () => {
@@ -63,8 +63,7 @@ export function LoginPage() {
           const onboarding = await queryClient.fetchQuery(
             onboardingQueryOptions(true)
           )
-          tenant = onboarding.role === 'user'
-          return !tenant && Boolean(onboarding.needs_welcome)
+          return Boolean(onboarding.needs_welcome)
         } catch {
           return false
         }
@@ -74,15 +73,11 @@ export function LoginPage() {
       await navigate({ href: destination.href })
       return
     }
-    if (tenant) {
-      await navigate({ to: '/vm' })
-      return
-    }
     if (destination.kind === 'welcome') {
       await navigate({ to: '/welcome', search: { setup: true } })
       return
     }
-    await navigate({ to: '/overview' })
+    await navigate({ to: consoleEntry() })
   }
 
   async function onSubmit(event: React.FormEvent) {

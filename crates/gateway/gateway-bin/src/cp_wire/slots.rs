@@ -11,8 +11,8 @@
 //!   proxy routes and the lifecycle's [`ExitPort`] ([`ProxyExit`]) — one writer, never a silent
 //!   rebind (boots keep or refuse, only an exit-less slot gets a first exit);
 //! - lifecycle `Deps` with `cluster` = vm2-cluster `ManagerClusterPort`;
-//! - vm2-oauth single-writer refresh (`RefreshCoordinator` → `kin-worker oauth refresh
-//!   --attempt-guard`), the credential lifecycle tracker flushed into vm2-store.
+//! - vm2-oauth single-writer refresh (`RefreshCoordinator`), the credential lifecycle tracker
+//!   flushed into vm2-store.
 //!
 //! The container execution layer (`startSlotReady` / `reloadSlotReady` / destroy / diagnose) is
 //! [`crate::cp_wire::slotexec::EngineSlotRuntime`]; its host half is attached after the
@@ -28,7 +28,7 @@ use std::sync::Arc;
 use vm2_core::EnvMap;
 use vm2_core::role::RoleCell;
 use vm2_panel::handlers::proxies::{
-    EgressRunner, NodeList, PgProxyPersistence, ProxyNet, ProxyService, SharedSlots,
+    EgressRunner, NodeList, PgProxyPersistence, ProxyService, SharedSlots,
 };
 use vm2_slot::docker_engine::{Engine, UnixConnector};
 use vm2_slot::exit_control::{BootKind, ControlError, ExitAudit, SlotRecords};
@@ -62,6 +62,7 @@ pub struct SlotPlane {
     pub proxies: Arc<ProxyService>,
     pub lifecycle: Arc<SlotLifecycle>,
     pub cluster: Arc<vm2_cluster::manager::ClusterManager>,
+    _node_egress: Option<Arc<super::refresh_record::NodeEgress>>,
     /// The one node-image job table (also answers node edit's `build_running`).
     pub images: Arc<vm2_cluster::node_images::SlotImageJobs>,
     /// `manager.localStatus` for the cluster routes.
@@ -69,6 +70,8 @@ pub struct SlotPlane {
     pub allow_tcg: bool,
     pub holds: Arc<Holds>,
     pub tracker: Arc<vm2_oauth::lifecycle::LifecycleTracker>,
+    /// Restarts billing when a slot or Gemini environment goes to another tenant.
+    pub owner_changes: Arc<super::owner_change::OwnerChanges>,
     pub refresh: Arc<vm2_oauth::refresh::RefreshCoordinator>,
     /// S2b slot identity (traits reset, create body, package import, start-path preparation).
     pub identity: Arc<vm2_slot::identity::source::SlotIdentity>,
@@ -275,6 +278,55 @@ impl vm2_oauth::lifecycle::LifecycleStore for FlusherLifecycleStore {
     }
 }
 
+/// Hand the tracker's buffer to the flusher and write it to PG in one transaction, so a swapped
+/// row, its successor and their events land together.
+pub async fn flush_lifecycles(
+    tracker: &vm2_oauth::lifecycle::LifecycleTracker,
+    store: &FlusherLifecycleStore,
+) -> Result<(), String> {
+    tracker.flush(store).await?;
+    store.0.flush().await.map(drop).map_err(|e| e.to_string())
+}
+
+/// The tracker's [`vm2_oauth::lifecycle::ColdLookup`] over PG.
+pub fn stored_lifecycle(store: Store) -> vm2_oauth::lifecycle::ColdLookup {
+    Arc::new(move |c| {
+        let (store, slot) = (store.clone(), c.slot_id.clone());
+        let found = crate::cp_wire::hot::block(async move {
+            store.credential_lifecycles().take_over_active(&slot).await
+        })?;
+        let row = found
+            .inspect_err(|e| tracing::warn!(error = %e, slot = %c.slot_id, "[lifecycle] stored row unavailable"))
+            .ok()??;
+        Some(vm2_oauth::lifecycle::LifecycleRow {
+            lifecycle_id: row.lifecycle_id,
+            credential_key: row.credential_key,
+            provider: row.provider,
+            auth_method: row.auth_method,
+            slot_id: row.slot_id,
+            slot_code: row.slot_code,
+            external_account_id: row.external_account_id,
+            email: row.email,
+            owner_user_id: row.owner_user_id,
+            load_source: row.load_source,
+            end_detail: row.end_detail,
+            actor: row.actor,
+            status: row.status,
+            loaded_at: row.loaded_at,
+            ended_at: row.ended_at,
+            end_reason: row.end_reason,
+            active_since: row.active_since,
+            active_ms: row.active_ms,
+            last_state: row.last_state.unwrap_or_else(|| "ok".into()),
+            refresh_count: row.refresh_count,
+            refresh_fail_count: row.refresh_fail_count,
+            last_refreshed_at: row.last_refreshed_at,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        })
+    })
+}
+
 /// The lifecycle's scheduler side effects on the embedded [`SchedulerEngine`].
 pub struct EngineSchedulerPort {
     pub engine: Arc<SchedulerEngine>,
@@ -345,6 +397,9 @@ impl WatchdogPort for HoldsWatchdog {
     }
     fn release(&self, vm_id: &str, tag: &str) {
         self.holds.release(vm_id, tag);
+    }
+    fn is_held(&self, vm_id: &str) -> bool {
+        self.holds.is_held(vm_id)
     }
     fn reset(&self, vm_id: &str) -> bool {
         if let Some(w) = self.watch.get() {
@@ -523,6 +578,34 @@ impl EgressRunner for HostEgress {
         };
         exec.ensure_proxy(&proxy, cfg.as_ref()).await.map(|_| ())
     }
+    async fn refresh_helpers(&self) -> Value {
+        if self.mock {
+            return json!({ "ok": true, "items": [] });
+        }
+        let (Some(exec), Some(svc)) = (
+            self.exec.get(),
+            self.proxies.get().and_then(std::sync::Weak::upgrade),
+        ) else {
+            return json!({ "ok": false, "error": SLOT_RUNTIME_UNWIRED, "items": [] });
+        };
+        let ids: Vec<String> = {
+            let ctl = svc.ctl.lock().await;
+            ctl.pool
+                .rows()
+                .iter()
+                .filter_map(|r| {
+                    let id = r.get("id")?.to_js_string();
+                    let row = JsValue::Object(r.clone());
+                    (!vm2_slot::naming::is_local_egress_proxy(Some(&row))).then_some(id)
+                })
+                .collect()
+        };
+        let helpers = vm2_hostports::egress::replace::ExitHelpers {
+            exec: exec.as_ref(),
+            current: &|id: String| Box::pin(async move { self.row_and_config(&id).await }),
+        };
+        vm2_hostports::egress::replace::refresh_helpers(&helpers, &ids).await
+    }
     async fn stop(&self, proxy_id: &str) {
         if let Some(exec) = self.exec.get() {
             let (_, cfg) = self.row_and_config(proxy_id).await;
@@ -696,32 +779,6 @@ impl HostEgress {
     }
 }
 
-/// The pre-PROBE answer of the proxy network routes.
-pub struct UnwiredProxyNet;
-
-fn unwired_net() -> Value {
-    json!({ "ok": false, "error": "proxy_probe_unwired" })
-}
-
-#[async_trait::async_trait]
-impl ProxyNet for UnwiredProxyNet {
-    async fn probe(&self, _svc: &ProxyService, _id: &str) -> Value {
-        unwired_net()
-    }
-    async fn probe_all(&self, _svc: &ProxyService) -> Value {
-        unwired_net()
-    }
-    async fn anthropic(&self, _svc: &ProxyService, _id: &str) -> Value {
-        unwired_net()
-    }
-    async fn geo(&self, _svc: &ProxyService, _id: &str, _force: bool) -> Value {
-        unwired_net()
-    }
-    async fn geo_all(&self, _svc: &ProxyService, _only_enabled: bool, _force: bool) -> Value {
-        unwired_net()
-    }
-}
-
 /// Cluster nodes for the proxy views, from the manager's repository snapshot.
 pub struct ClusterNodes(pub parking_lot::RwLock<Vec<Value>>);
 
@@ -745,10 +802,9 @@ pub struct NodeSlots {
     pub local_egress: std::sync::OnceLock<Arc<LocalEgressSync>>,
 }
 
-/// `syncNodeLocalEgress()` (server.mjs:1870) at activation and on every cluster change
-/// (`onNodesChanged`, :1913): the node list is read again from PG and the proxy pool gets one
-/// local row per node (`ProxyService::bootstrap`, which also seeds `px-local` on an empty pool and
-/// never moves a slot's binding, vm2-panel P7-4).
+/// Runs at activation and on every cluster change: the node list is read again from PG and the
+/// proxy pool gets one local row per node (`ProxyService::bootstrap`, which also seeds `px-local`
+/// on an empty pool and never moves a slot's binding, vm2-panel P7-4).
 pub struct LocalEgressSync {
     pub store: vm2_store::Store,
     pub nodes: Arc<ClusterNodes>,
@@ -801,7 +857,7 @@ impl vm2_cluster::manager::ManagerHooks for NodeSlots {
             .collect()
     }
 
-    /// `onNodesChanged: () => syncNodeLocalEgress()` (server.mjs:1913), in the background.
+    /// Resyncs the scheduler, then the per-node local exits in the background.
     fn nodes_changed(&self) {
         (self.on_resync)("cluster_nodes_changed");
         let Some(sync) = self.local_egress.get().cloned() else {
@@ -830,8 +886,7 @@ impl vm2_cluster::manager::ManagerHooks for NodeSlots {
     }
 }
 
-/// The slot payload a node image is built from (`slotPayload(projectRoot, …)`,
-/// cluster/slot-image.mjs:115): vm2-hostports `slot_payload`.
+/// The slot payload a node image is built from: vm2-hostports `slot_payload`.
 pub fn slot_payload_source(
     env: &EnvMap,
     project_root: &std::path::Path,
@@ -854,7 +909,9 @@ pub fn slot_payload_source(
         package: Arc::new(vm2_crag::package::FsPackageTrust::new(pkg)),
         env: env.clone(),
         egress_bin: Arc::new(move || {
-            Ok(crate::cp_wire::egress::resolve_egress_bin(&env2, &root2, true).0)
+            Ok(crate::cp_wire::egress::resolve_egress_bin(
+                &env2, &root2, true,
+            ))
         }),
         cwd: std::env::current_dir().unwrap_or_else(|_| project_root.to_path_buf()),
     })
@@ -886,8 +943,8 @@ impl vm2_panel::handlers::cluster_manager::PreflightFacts for ClusterFacts {
     }
 }
 
-/// `hostMemoryPressureOf(node.id)`: `{ level, ratio }` once the node was sampled, else null.
-fn host_memory_pressure_of(
+/// `{ level, ratio }` once the machine was sampled, else null.
+pub(crate) fn host_memory_pressure_of(
     hm: Option<&vm2_slotjobs::host_memory::HostMemoryPressure>,
     node_id: &str,
 ) -> Value {
@@ -1025,6 +1082,8 @@ pub struct SlotAssembleInputs<'a> {
     pub data_dir: PathBuf,
     pub store: &'a Store,
     pub lifecycle_flusher: vm2_store::flushers::LifecycleFlusher,
+    /// The gateway's request costs on their way to the lifecycle rows.
+    pub costs: Arc<gateway_store::GatewayObservabilityStore>,
     pub sched: Arc<SchedulerEngine>,
     pub role: Arc<RoleCell>,
     pub on_resync: ResyncCallback,
@@ -1066,7 +1125,7 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         ),
     );
     let mirror = Arc::new(pg_mirror(store, root.clone(), clock.clone()));
-    // H11: Node's `initVmDbSync` → `setVmWriteHook` (vm-db-sync.mjs:544-548): every slot-record
+    // Every slot-record
     // write is queued for the PG `vms` row, each flush ends with `notifyDbTablesMutated(['vms'])`
     // (the store's cache routing). Installed on the plane's store and as the process hook (stores
     // built ad hoc, the S2b identity writers). The hook only queues; it never touches vm.json.
@@ -1080,6 +1139,10 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         log_trash_maintenance("startup", &trash.maintain());
         match mirror.reconcile_startup(&vm_store).await {
             Ok(r) => {
+                if let Err(e) = vm2_panel::handlers::slots::sched::recover_pending_drains(&vm_store)
+                {
+                    tracing::warn!(kind = ?e.kind(), "[slots] panel drain recovery failed");
+                }
                 tracing::info!(
                     upserted = r.upserted,
                     rebuilt = r.rebuilt,
@@ -1220,7 +1283,20 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         }),
         clock.clone(),
     ));
-    let tracker = Arc::new(vm2_oauth::lifecycle::LifecycleTracker::new());
+    let tracker = Arc::new(
+        vm2_oauth::lifecycle::LifecycleTracker::new()
+            .with_cold_lookup(stored_lifecycle(store.clone())),
+    );
+    let owner_changes = Arc::new(super::owner_change::OwnerChanges {
+        store: store.clone(),
+        tracker: tracker.clone(),
+        flusher: FlusherLifecycleStore(i.lifecycle_flusher),
+        costs: i.costs,
+    });
+    let on_owner = owner_changes.clone();
+    vm_store.on_owner_change(Box::new(move |before, after| {
+        on_owner.vm_changed(before, after)
+    }));
     let holds = Arc::new(Holds::default());
     let runtime = Arc::new(crate::cp_wire::slotexec::EngineSlotRuntime {
         probe: std::sync::OnceLock::new(),
@@ -1268,16 +1344,12 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         ))),
     });
 
-    // Credential refresh: the single writer is kin-worker with --attempt-guard.
     // RFPUB + H11: mirror the refreshed credential metadata to vm.json (triggering PG write-through)
     // and then delegate projection to HostCredentialsService::refresh_publisher() attached in
     // control_plane.rs Step 6a (preserving local UDS, cluster-node SSH 2x retry, and custom-KVM).
     let refresh_publisher: Arc<std::sync::OnceLock<Arc<dyn vm2_oauth::worker::RefreshPublisher>>> =
         Arc::new(std::sync::OnceLock::new());
     let mut executor = vm2_oauth::worker::WorkerExecutor::new(&project_root);
-    if let Some(bin) = refresh_worker_bin(|k| env.get(k)) {
-        executor.bin = bin;
-    }
     executor.publisher = Arc::new(crate::cp_wire::console::MirroringRefreshPublisher {
         on_resync: i.on_resync,
         vm_store: vm_store.clone(),
@@ -1294,8 +1366,19 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         Arc::new(executor),
     ));
     let _ = runtime.refresh.set(refresh.clone());
-    let _ = i.lifecycle_flusher;
     let _ = node_hooks.lifecycle.set(lifecycle.clone());
+    let node_egress = match super::refresh_record::NodeEgress::start(
+        &cluster,
+        env.get("KIN_NODE_EGRESS_SOCKS_MAX_CONNECTIONS"),
+    )
+    .await
+    {
+        Ok(egress) => Some(egress),
+        Err(e) => {
+            tracing::warn!(error = %e, "[slots] node credential SOCKS unavailable");
+            None
+        }
+    };
     Ok(SlotPlane {
         project_root,
         vm_store,
@@ -1305,11 +1388,13 @@ pub async fn assemble(i: SlotAssembleInputs<'_>) -> Result<SlotPlane, String> {
         proxies,
         lifecycle,
         cluster,
+        _node_egress: node_egress,
         images,
         local_status,
         allow_tcg,
         holds,
         tracker,
+        owner_changes,
         refresh,
         identity,
         reconcile,
@@ -1330,8 +1415,6 @@ pub fn slot_env(env: &EnvMap) -> vm2_slot::env::SlotEnv {
     let mut out = vm2_slot::env::SlotEnv::empty();
     for k in [
         "KIN_COMPUTER_BIN",
-        "KIN_WORKER_BIN",
-        "KIN_CLUSTER_WORKER_BIN",
         "KIN_KERNEL_BIN",
         "KIN_WRAP_CLI_ROOT",
         "PUBLIC_HOST",
@@ -1349,15 +1432,6 @@ pub fn slot_env(env: &EnvMap) -> vm2_slot::env::SlotEnv {
     out
 }
 
-/// The control plane's refresh worker, in Node's `resolvePanelWorkerBin` order:
-/// `KIN_PANEL_WORKER_BIN` first, then `KIN_WORKER_BIN`; `None` = the executor's own default.
-pub(crate) fn refresh_worker_bin<'a>(get: impl Fn(&str) -> Option<&'a str>) -> Option<PathBuf> {
-    ["KIN_PANEL_WORKER_BIN", "KIN_WORKER_BIN"]
-        .iter()
-        .find_map(|k| get(k).map(str::trim).filter(|v| !v.is_empty()))
-        .map(PathBuf::from)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1365,8 +1439,7 @@ mod tests {
     #[tokio::test]
     async fn pg_mirror_delete_and_retry_clear_slot_state_before_id_reuse() {
         use vm2_slot::lifecycle::VmPgMirror;
-        let Ok(url) = std::env::var("TEST_PG_URL").or_else(|_| std::env::var("VM2API_TEST_PG_URL"))
-        else {
+        let Some(url) = gateway_store::test_pg_url() else {
             return;
         };
         let schema = format!("mirror_{}", uuid::Uuid::new_v4().simple());
@@ -1418,6 +1491,7 @@ mod tests {
                 INSERT INTO scheduler_pool_members(pool_id,node_type,node_id,created_at,updated_at) VALUES ('p','codex_vm','v','now','now');
                 INSERT INTO scheduler_node_penalties(node_type,node_id,reason,cooldown_until_ms,updated_at) VALUES ('codex_vm','v','quota',10,'now');
                 INSERT INTO scheduler_sticky_bindings(scope_kind,pool_id,model_family,identity_id,node_type,node_id,bound_at_ms,last_seen_ms,expires_at_ms) VALUES ('machine','p','m','i','codex_vm','v',1,1,10);
+                INSERT INTO plugin_slot_states(plugin_id,vm_id,status,consecutive_degraded,restricted,restricted_reason,updated_at) VALUES ('openai-degraded','v','degraded',3,TRUE,'openai_degraded','now');
                 INSERT INTO codex_slot_runtime(vm_id,updated_at) VALUES ('v','now');").await.unwrap();
             if version == 2 {
                 mirror.delete("v").await.unwrap();
@@ -1429,6 +1503,12 @@ mod tests {
                 assert_eq!(mirror.pending_deletes(), ["v"]);
                 assert!(
                     db.query_opt("SELECT 1 FROM codex_slot_runtime WHERE vm_id='v'", &[])
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
+                assert!(
+                    db.query_opt("SELECT 1 FROM plugin_slot_states WHERE vm_id='v'", &[])
                         .await
                         .unwrap()
                         .is_some()
@@ -1447,7 +1527,17 @@ mod tests {
                     .iter()
                     .all(|(_, id, _)| id != "v")
             );
-            assert!(db.query_opt("SELECT 1 FROM vms WHERE id='v' UNION SELECT 1 FROM codex_slot_runtime WHERE vm_id='v'", &[]).await.unwrap().is_none());
+            assert!(
+                db.query_opt(
+                    "SELECT 1 FROM vms WHERE id='v' \
+                     UNION SELECT 1 FROM plugin_slot_states WHERE vm_id='v' \
+                     UNION SELECT 1 FROM codex_slot_runtime WHERE vm_id='v'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
             let row = db
                 .query_one(
                     "SELECT config_version::int FROM scheduler_pools WHERE id='p'",
@@ -1457,6 +1547,38 @@ mod tests {
                 .unwrap();
             assert_eq!(row.get::<_, i32>(0), version);
         }
+        // Orphan reconciliation (`list_d1_child_refs` + `remove_orphan_child_rows`) also clears
+        // leftover `plugin_slot_states` when `vms` has no row for the deleted slot id.
+        db.batch_execute(
+            "INSERT INTO plugin_slot_states(plugin_id,vm_id,status,consecutive_degraded,restricted,restricted_reason,updated_at) \
+             VALUES ('openai-degraded','v-orphan','degraded',3,TRUE,'openai_degraded','now');",
+        )
+        .await
+        .unwrap();
+        assert!(
+            store
+                .vms()
+                .list_d1_child_refs()
+                .await
+                .unwrap()
+                .iter()
+                .any(|(tbl, id, _)| tbl == "plugin_slot_states" && id == "v-orphan")
+        );
+        let removed = store
+            .vms()
+            .remove_orphan_child_rows("v-orphan")
+            .await
+            .unwrap();
+        assert_eq!(*removed.value(), 1);
+        assert!(
+            db.query_opt(
+                "SELECT 1 FROM plugin_slot_states WHERE vm_id='v-orphan'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
         db.batch_execute("DROP TABLE codex_slot_runtime")
             .await
             .unwrap();
@@ -1595,5 +1717,208 @@ mod tests {
         assert!(!hooks.handover_overlap());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    use vm2_hostports::egress::replace::Program;
+    use vm2_panel::handlers::proxies::{ProxyNet, ProxyPersistence};
+
+    const GO: &[u8] = b"Go buildinf:";
+
+    /// Exit executor during whose first forwarding check an operator changes the proxy.
+    struct EditingExec {
+        proxies: Arc<ProxyService>,
+        disable: bool,
+        /// `ensure_proxy` keeps the container, as when its label already names the new program.
+        reused: bool,
+        running: parking_lot::Mutex<Program>,
+        rebuilt: parking_lot::Mutex<Vec<String>>,
+    }
+
+    impl vm2_hostports::egress::VmEgress for EditingExec {
+        fn wanted_program(&self) -> Result<Program, String> {
+            Ok(Program::of(b"new"))
+        }
+        fn running_program<'a>(
+            &'a self,
+            _id: &'a str,
+        ) -> vm2_hostports::BoxFut<'a, Result<Option<Program>, String>> {
+            let running = self.running.lock().clone();
+            Box::pin(async move { Ok(Some(running)) })
+        }
+        fn restart_helper<'a>(
+            &'a self,
+            _id: &'a str,
+        ) -> vm2_hostports::BoxFut<'a, Result<(), String>> {
+            *self.running.lock() = Program::of(b"new");
+            Box::pin(async { Ok(()) })
+        }
+        fn forwards<'a>(&'a self, id: &'a str) -> vm2_hostports::BoxFut<'a, Result<(), String>> {
+            Box::pin(async move {
+                if self.rebuilt.lock().is_empty() {
+                    let mut ctl = self.proxies.ctl.lock().await;
+                    if self.disable {
+                        ctl.pool.set_enabled(id, false).unwrap();
+                    } else {
+                        let patch = JsObject::new().with("host", "10.0.0.2");
+                        ctl.pool.update(id, &patch).unwrap();
+                    }
+                }
+                Ok(())
+            })
+        }
+        fn ensure_proxy<'a>(
+            &'a self,
+            proxy: &'a JsValue,
+            _cfg: Option<&'a JsObject>,
+        ) -> vm2_hostports::BoxFut<'a, Result<Value, String>> {
+            let host = proxy.get("host").map(JsValue::to_js_string);
+            self.rebuilt.lock().push(host.unwrap_or_default());
+            if !self.reused {
+                *self.running.lock() = Program::of(b"new");
+            }
+            Box::pin(async { Ok(json!({ "ok": true })) })
+        }
+        fn ensure_for_vm<'a>(
+            &'a self,
+            _vm: &'a Value,
+            _cfg: Option<&'a JsObject>,
+        ) -> vm2_hostports::BoxFut<'a, Value> {
+            unreachable!()
+        }
+        fn stop_proxy<'a>(
+            &'a self,
+            _id: &'a str,
+            _cfg: Option<&'a JsObject>,
+        ) -> vm2_hostports::BoxFut<'a, ()> {
+            unreachable!()
+        }
+        fn network<'a>(
+            &'a self,
+            _name: &'a str,
+        ) -> vm2_hostports::BoxFut<'a, Result<Option<vm2_slot::egress::NetworkView>, String>>
+        {
+            unreachable!()
+        }
+        fn container_follows<'a>(
+            &'a self,
+            _vm: &'a str,
+            _proxy: &'a str,
+        ) -> vm2_hostports::BoxFut<'a, Value> {
+            unreachable!()
+        }
+        fn set_proxy_egress_enabled<'a>(
+            &'a self,
+            _proxy: &'a JsValue,
+            _on: bool,
+            _cfg: Option<&'a JsObject>,
+        ) -> vm2_hostports::BoxFut<'a, Value> {
+            unreachable!()
+        }
+        fn shared_routes(&self, _node: &str) -> usize {
+            unreachable!()
+        }
+        fn helper_status<'a>(
+            &'a self,
+            _id: &'a str,
+        ) -> vm2_hostports::BoxFut<'a, vm2_hostports::egress::HelperStatus> {
+            unreachable!()
+        }
+        fn repair_proxy<'a>(
+            &'a self,
+            _proxy: &'a JsValue,
+            _should_start: &'a (dyn Fn() -> bool + Send + Sync),
+            _cfg: Option<&'a JsObject>,
+        ) -> vm2_hostports::BoxFut<'a, Result<Value, String>> {
+            unreachable!()
+        }
+    }
+
+    struct NoPersistence;
+    #[async_trait::async_trait]
+    impl ProxyPersistence for NoPersistence {
+        async fn save(&self, _rows: &[JsObject], _config: &JsObject) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct NoNet;
+    #[async_trait::async_trait]
+    impl ProxyNet for NoNet {
+        async fn probe(&self, _svc: &ProxyService, _id: &str) -> Value {
+            unreachable!()
+        }
+        async fn probe_all(&self, _svc: &ProxyService) -> Value {
+            unreachable!()
+        }
+        async fn anthropic(&self, _svc: &ProxyService, _id: &str) -> Value {
+            unreachable!()
+        }
+        async fn geo(&self, _svc: &ProxyService, _id: &str, _force: bool) -> Value {
+            unreachable!()
+        }
+        async fn geo_all(&self, _svc: &ProxyService, _enabled: bool, _force: bool) -> Value {
+            unreachable!()
+        }
+    }
+
+    struct NoClusterNodes;
+    impl NodeList for NoClusterNodes {
+        fn nodes(&self) -> Vec<Value> {
+            Vec::new()
+        }
+    }
+
+    async fn switch_while_editing(
+        disable: bool,
+        running: &[u8],
+        reused: bool,
+    ) -> (Value, Vec<String>) {
+        let row = JsObject::new()
+            .with("id", "px-1")
+            .with("host", "10.0.0.1")
+            .with("port", 1080.0)
+            .with("enabled", true);
+        let runner = Arc::new(HostEgress::default());
+        let proxies = Arc::new(ProxyService::new(
+            ProxyPool::load(&[row], None, 1_700_000_000_000),
+            SharedSlots::new(
+                Box::new(vm2_slot::exit_control::MemSlots::default()),
+                Arc::new(|| 1_700_000_000_000),
+            ),
+            Arc::new(NoPersistence),
+            runner.clone(),
+            Arc::new(NoNet),
+            Arc::new(NoClusterNodes),
+        ));
+        let exec = Arc::new(EditingExec {
+            proxies: proxies.clone(),
+            disable,
+            reused,
+            running: parking_lot::Mutex::new(Program::of(running)),
+            rebuilt: parking_lot::Mutex::default(),
+        });
+        let _ = runner.exec.set(exec.clone());
+        let _ = runner.proxies.set(Arc::downgrade(&proxies));
+        let report = runner.refresh_helpers().await;
+        let rebuilt = exec.rebuilt.lock().clone();
+        (report, rebuilt)
+    }
+
+    #[tokio::test]
+    async fn a_proxy_changed_during_the_check_is_rebuilt_from_its_current_row() {
+        let (report, rebuilt) = switch_while_editing(false, GO, false).await;
+        assert_eq!(rebuilt, ["10.0.0.2"], "{report}");
+
+        let (report, rebuilt) = switch_while_editing(true, GO, false).await;
+        assert!(rebuilt.is_empty(), "{report}");
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["items"][0]["result"], "skipped", "{report}");
+    }
+
+    #[tokio::test]
+    async fn a_container_kept_by_its_label_is_restarted_onto_the_current_program() {
+        let (report, _) = switch_while_editing(false, b"old", true).await;
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["items"][0]["result"], "replaced", "{report}");
     }
 }

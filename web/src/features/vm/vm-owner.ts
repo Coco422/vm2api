@@ -51,7 +51,6 @@ export type PatchVmOwnerResponse = { vm?: Vm }
 export function patchVmOwner(
   vmId: string,
   user_id: string | null,
-  deliveryBatch?: string,
   isGemini = false
 ) {
   return api<PatchVmOwnerResponse>(
@@ -60,7 +59,7 @@ export function patchVmOwner(
       : `/api/panel/vms/${encodeURIComponent(vmId)}/owner`,
     {
       method: 'PATCH',
-      body: JSON.stringify({ user_id, delivery_batch: deliveryBatch }),
+      body: JSON.stringify({ user_id }),
     }
   )
 }

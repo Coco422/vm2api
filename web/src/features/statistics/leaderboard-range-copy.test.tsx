@@ -2,8 +2,6 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { LeaderboardSection } from './leaderboard-section'
-import { leaderboardQueryOptions } from './queries'
-import { STATS_RANGES } from './stats-format'
 
 vi.mock('@/lib/api', () => ({ api: vi.fn() }))
 
@@ -11,10 +9,10 @@ function renderBoard() {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
-  for (const { id } of STATS_RANGES) {
+  for (const range of ['today', '7days', '30days', 'thisMonth']) {
     client.setQueryData(
-      leaderboardQueryOptions(id, 'vm', 50, 'Asia/Shanghai').queryKey,
-      { scope: 'vm', range: id, tz: 'Asia/Shanghai', entries: [] }
+      ['panel', 'statistics', 'leaderboard', range, 'vm', 50, 'Asia/Shanghai'],
+      { entries: [] }
     )
   }
   return renderToStaticMarkup(

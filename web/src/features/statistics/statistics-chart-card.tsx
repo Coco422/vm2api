@@ -34,6 +34,7 @@ import {
 import {
   COARSE_TAP,
   STATS_RANGES,
+  detailSinceNote,
   formatBucketTitle,
   seriesColor,
 } from './stats-format'
@@ -43,7 +44,7 @@ const LazyChartTable = lazy(() => import('./statistics-chart-table'))
 // 模块加载时静默预热 recharts 分包，既避免阻塞 /statistics 首屏渲染，也不产生未捕获拒绝。
 void warmStatisticsAreaChart()
 
-export function ChartChunkFallback({
+function ChartChunkFallback({
   height,
   onRetry,
 }: {
@@ -157,7 +158,7 @@ class ChartChunkErrorBoundary extends Component<
 }
 
 const METRIC_TABS: { id: StatsMetric; label: string }[] = [
-  { id: 'cost', label: '总消耗金额' },
+  { id: 'actualCost', label: '实扣金额' },
   { id: 'requests', label: '总API调用次数' },
   { id: 'tokens', label: '总 Token 数' },
 ]
@@ -174,7 +175,7 @@ function seriesLabel(series: StatsSeries): string {
 }
 
 function formatMetric(metric: StatsMetric, value: number): string {
-  if (metric === 'cost') return formatCurrency(value)
+  if (metric === 'actualCost') return formatCurrency(value)
   if (metric === 'tokens') return formatTokenAmount(value)
   return value.toLocaleString()
 }
@@ -202,14 +203,12 @@ function SeriesName({
 
 export function StatisticsChartCard({
   dimensions,
-  global = false,
   tz,
   className,
   dimensionLabels,
 }: {
   /** 当前角色可用的维度，第一个为默认值。 */
   dimensions: StatsDimension[]
-  global?: boolean
   tz: string
   className?: string
   dimensionLabels?: Partial<Record<StatsDimension, string>>
@@ -217,7 +216,7 @@ export function StatisticsChartCard({
   const queryClient = useContext(QueryClientContext)
   const [range, setRange] = useState<StatsRange>('today')
   const [dimension, setDimension] = useState<StatsDimension>(dimensions[0])
-  const [metric, setMetric] = useState<StatsMetric>('cost')
+  const [metric, setMetric] = useState<StatsMetric>('actualCost')
   const [chartMode, setChartMode] = useState<'overlay' | 'stacked'>('overlay')
   const [viewMode, setViewMode] = useState<'chart' | 'table'>('chart')
   // 记被隐藏的序列 id（而非已选）：5s 轮询带来的新序列默认可见，且 id 跨刷新稳定。
@@ -226,9 +225,7 @@ export function StatisticsChartCard({
     ? dimension
     : dimensions[0]
 
-  const stats = useQuery(
-    statisticsQueryOptions(range, activeDimension, tz, global)
-  )
+  const stats = useQuery(statisticsQueryOptions(range, activeDimension, tz))
   const prefetchStats = (
     nextRange: StatsRange,
     nextDimension: StatsDimension
@@ -239,7 +236,7 @@ export function StatisticsChartCard({
     )
       return
     void queryClient.prefetchQuery(
-      statisticsQueryOptions(nextRange, nextDimension, tz, global)
+      statisticsQueryOptions(nextRange, nextDimension, tz)
     )
   }
   const data = stats.isPlaceholderData ? undefined : stats.data
@@ -249,7 +246,8 @@ export function StatisticsChartCard({
   const hasUsage = (s: StatsSeries) => {
     const totals = totalsOf(s)
     return Boolean(
-      totals && (totals.cost > 0 || totals.requests > 0 || totals.tokens > 0)
+      totals &&
+      (totals.actualCost > 0 || totals.requests > 0 || totals.tokens > 0)
     )
   }
 
@@ -326,6 +324,7 @@ export function StatisticsChartCard({
   const resolution = data?.resolution ?? 'hour'
   const chartHeight = enableFilter ? 240 : 280
   const failed = Boolean(stats.error) && !stats.isPlaceholderData && !data
+  const partialNote = detailSinceNote(data?.detailSince, tz)
   const allVisible = hidden.size === 0
   const oneVisible = visible.length <= 1
 
@@ -337,8 +336,8 @@ export function StatisticsChartCard({
       )}
     >
       <div className='flex flex-wrap items-center justify-between border-b border-border/50 dark:border-white/[0.06]'>
-        <div className='flex flex-wrap items-center gap-4 px-4 py-2'>
-          <h2 className='text-sm font-semibold'>使用统计</h2>
+        <div className='flex flex-wrap items-center gap-4 px-4 py-2 max-md:gap-2'>
+          <h2 className='text-sm font-semibold max-md:w-full'>使用统计</h2>
           {dimensions.length > 1 ? (
             <div
               role='group'
@@ -402,7 +401,7 @@ export function StatisticsChartCard({
         <div
           role='group'
           aria-label='时间范围'
-          className='flex flex-wrap items-center border-t border-border/50 sm:border-t-0 sm:border-l dark:border-white/[0.06]'
+          className='flex flex-wrap items-center border-t border-border/50 max-md:w-full sm:border-t-0 sm:border-l dark:border-white/[0.06] max-md:[&>button]:flex-auto max-md:[&>button]:px-2'
         >
           {STATS_RANGES.map((option) => (
             <button
@@ -430,7 +429,7 @@ export function StatisticsChartCard({
       <div
         role='group'
         aria-label='统计指标'
-        className='grid grid-cols-1 divide-y border-b border-border/50 sm:grid-cols-3 sm:divide-x sm:divide-y-0 dark:border-white/[0.06]'
+        className='grid grid-cols-1 divide-y border-b border-border/50 max-md:grid-cols-3 max-md:divide-x max-md:divide-y-0 sm:grid-cols-3 sm:divide-x sm:divide-y-0 dark:border-white/[0.06]'
       >
         {METRIC_TABS.map((tab) => {
           const total = visible.reduce(
@@ -445,7 +444,7 @@ export function StatisticsChartCard({
               aria-pressed={metric === tab.id}
               onClick={() => setMetric(tab.id)}
               className={cn(
-                'flex cursor-pointer flex-col items-start gap-0.5 px-4 py-2 transition-colors',
+                'flex min-w-0 cursor-pointer flex-col items-start gap-0.5 px-4 py-2 transition-colors max-md:px-2.5 max-md:text-start',
                 'hover:bg-muted/30 dark:hover:bg-white/[0.02]',
                 'data-[active=true]:bg-muted/50 dark:data-[active=true]:bg-white/[0.04]'
               )}
@@ -510,6 +509,9 @@ export function StatisticsChartCard({
             formatMetric={formatMetric}
           />
         )}
+        {partialNote ? (
+          <p className='pt-2 text-xs text-muted-foreground'>{partialNote}</p>
+        ) : null}
         {stats.error && data ? (
           <p className='pt-2 text-xs text-destructive'>获取统计数据失败</p>
         ) : null}
@@ -545,7 +547,7 @@ export function StatisticsChartCard({
               </button>
             ))}
           </div>
-          <div className='max-h-[72px] overflow-y-auto'>
+          <div className='max-h-[72px] overflow-y-auto max-md:max-h-none'>
             <div
               role='group'
               aria-label='图例系列筛选'
@@ -575,7 +577,7 @@ export function StatisticsChartCard({
                     <SeriesName
                       series={s}
                       dimension={activeDimension}
-                      className='max-w-[80px] truncate font-medium'
+                      className='max-w-[80px] truncate font-medium max-md:max-w-[40vw]'
                     />
                     <span className='text-muted-foreground'>
                       {formatMetric(metric, totalsOf(s)?.[metric] ?? 0)}

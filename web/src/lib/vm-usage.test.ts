@@ -3,7 +3,6 @@ import { describe, expect, it } from 'vitest'
 import {
   credentialLifecycleTooltip,
   formatLifecycleDuration,
-  isLeftoverUsageAccount,
   isLeftoverUsageRow,
   sumVmLifetimeUsage,
   usageAccountForVm,
@@ -68,10 +67,10 @@ describe('fleet lifetime usage', () => {
       { ...codex, id: 'codex-2' },
       { id: 'retained', total_cost: 2, total_tokens: 20 },
     ]
-    expect(sumVmLifetimeUsage(vms)).toEqual({ cost: 62, tokens: 620 })
+    expect(sumVmLifetimeUsage(vms)).toEqual({ cost: 52, tokens: 520 })
     expect(sumVmLifetimeUsage([...vms].reverse())).toEqual({
-      cost: 62,
-      tokens: 620,
+      cost: 52,
+      tokens: 520,
     })
   })
 })
@@ -93,7 +92,6 @@ describe('GPT vm-id usage rows are live when the slot has no uuid', () => {
 
   it('does not treat a GPT vm-id row as leftover', () => {
     expect(isLeftoverUsageRow(row, vm)).toBe(false)
-    expect(isLeftoverUsageAccount(row)).toBe(false)
   })
 
   it('joins the row so the VM page can show spend', () => {
@@ -120,23 +118,6 @@ describe('GPT vm-id usage rows are live when the slot has no uuid', () => {
     }
     expect(isLeftoverUsageRow(leftover, claude)).toBe(true)
     expect(usageAccountForVm(claude, [leftover])).toBeNull()
-  })
-})
-
-describe('account rotation on the same VM', () => {
-  const vm = { id: 'vm-02', account_uuid: 'new-uuid' } as Vm
-  const old = { account_id: 'old-uuid', vm_id: 'vm-02', total_cost: 193 }
-
-  it('starts the new account at zero before its first request', () => {
-    expect(usageAccountForVm(vm, [old])).toBeNull()
-    expect(vmTotalCost(vm, [old])).toBe(0)
-  })
-
-  it('uses the new account even when the old account spent more', () => {
-    const current = { account_id: 'new-uuid', vm_id: 'vm-02', total_cost: 1 }
-    expect(usageAccountForVm(vm, [old, current])).toBe(current)
-    expect(vmTotalCost(vm, [old, current])).toBe(1)
-    expect(old.total_cost).toBe(193)
   })
 })
 
@@ -170,7 +151,7 @@ describe('vm cost ledger labels', () => {
     expect(retained[2].label).not.toBe(archived[2].label)
   })
 
-  it('prefers credential_lifecycle for cost/tokens/requests and labels ledger as 凭证累计', () => {
+  it('uses the merged lifetime usage for cost/tokens/requests', () => {
     const lcVm = {
       id: 'vm-a-01',
       total_cost: 4,
@@ -191,9 +172,9 @@ describe('vm cost ledger labels', () => {
       },
     } as Vm
 
-    expect(vmTotalCost(lcVm)).toBe(18.5)
-    expect(vmTotalTokens(lcVm)).toBe(120_000)
-    expect(vmTotalRequests(lcVm)).toBe(42)
+    expect(vmTotalCost(lcVm)).toBe(12)
+    expect(vmTotalTokens(lcVm)).toBe(30)
+    expect(vmTotalRequests(lcVm)).toBe(2)
     expect(formatLifecycleDuration(90_000_000)).toBe('1天1时')
     expect(formatLifecycleDuration(45_000)).toBe('45秒')
     expect(credentialLifecycleTooltip(lcVm.credential_lifecycle)).toContain(
@@ -201,11 +182,16 @@ describe('vm cost ledger labels', () => {
     )
     const ledger = vmCostLedger(lcVm)
     expect(ledger[2]).toMatchObject({
-      label: '凭证累计',
-      cost: 18.5,
-      tokens: 120_000,
+      label: '账号总计',
+      cost: 12,
+      tokens: 30,
     })
-    expect(ledger[2].note).toContain('凭证全生命周期统计')
+    expect(ledger[2].note).toBe('账号总计')
+
+    const restarted = { ...lcVm, billing_restarted: true }
+    expect(vmTotalCost(restarted)).toBe(18.5)
+    expect(vmTotalTokens(restarted)).toBe(120_000)
+    expect(vmTotalRequests(restarted)).toBe(42)
   })
 
   it('falls back to lifetime_usage when credential_lifecycle has zero usage and merges Gemini account rows', () => {

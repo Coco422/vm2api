@@ -44,7 +44,9 @@ import {
   type SlotGroup,
 } from './vm-brief-model'
 import {
+  CodexCreditSummary,
   HealthPulse,
+  KernelTag,
   QuotaSummary,
   RATE_FG,
   SlotActionButton,
@@ -165,6 +167,7 @@ const BriefRow = memo(function BriefRow({
             {slotListName(vm)}
           </button>
           <TierBadge vm={vm} />
+          <KernelTag vm={vm} />
           <ActiveVmBadge vm={vm} />
         </div>
         <div className='l2'>
@@ -222,6 +225,7 @@ const BriefRow = memo(function BriefRow({
       </div>
       <div className='quota'>
         <QuotaSummary vm={vm} now={now} />
+        <CodexCreditSummary vm={vm} now={now} />
       </div>
       <div className='ve-health'>
         <HealthPulse raw={vm.health_24h} />

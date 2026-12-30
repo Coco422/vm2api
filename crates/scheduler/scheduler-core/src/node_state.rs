@@ -12,8 +12,8 @@ use parking_lot::Mutex;
 use scheduler_proto::codex_quota::{FutureClamp, QuotaOrigin, incoming_wins, quota_account};
 use scheduler_proto::{
     ActiveHoursWindow, BackendNodeConfig, LeaseId, ModelGroupQuotaTelemetry, NodeCapacityConfig,
-    NodeQuotaOverride, NodeTelemetryUpdate, RestrictReason, ScopedSessionKey, TelemetrySource,
-    TransientBanCause,
+    NodeQuotaOverride, NodeTelemetryUpdate, NodeType, RestrictReason, ScopedSessionKey,
+    TelemetrySource, TransientBanCause,
 };
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -35,6 +35,8 @@ pub const FLAG_SINK_RATE_LIMIT: u16 = 1 << 10;
 
 // Six default worker health intervals. PoolHealth supplies the configured window.
 const DEFAULT_KERNEL_HEALTH_WINDOW_MS: u64 = 6 * 5_000;
+/// The most requests a Gemini kernel runs for one account. The host cuts its limit to this.
+const GEMINI_KERNEL_LIMIT: u32 = 64;
 
 /// Effective `sink_seq` at `now_ms`.
 ///
@@ -91,6 +93,7 @@ pub struct RecentStickSlot {
     pub expires_at_ms: u64,
 }
 
+/// An idle conversation window of a Codex account. Other accounts never hold one.
 #[derive(Clone, Debug)]
 pub struct HeldSeatEntry {
     pub last_seen_ms: u64,
@@ -120,8 +123,11 @@ pub struct AtomicNodeFast {
     pub quota_fable_7d_bps: AtomicU32,
     pub quota_reset_5h_at_ms: AtomicU64,
     pub quota_reset_7d_at_ms: AtomicU64,
+    /// Publish the verdict and ranking clock together. Zero always ranks at tier one.
+    pub codex_weight_reset_ms: AtomicU64,
     pub daily_sessions_used: AtomicU32,
     pub last_recent_session_ms: AtomicU64,
+    pub last_success_at_ms: AtomicU64,
     pub soonest_reset_at_ms: AtomicU64,
     /// One atomic keeps the zero-capacity signal and its expiry inseparable for ranking.
     pub kernel_full_until_ms: AtomicU64,
@@ -148,8 +154,10 @@ impl Default for AtomicNodeFast {
             quota_fable_7d_bps: AtomicU32::new(0),
             quota_reset_5h_at_ms: AtomicU64::new(0),
             quota_reset_7d_at_ms: AtomicU64::new(0),
+            codex_weight_reset_ms: AtomicU64::new(0),
             daily_sessions_used: AtomicU32::new(0),
             last_recent_session_ms: AtomicU64::new(0),
+            last_success_at_ms: AtomicU64::new(0),
             soonest_reset_at_ms: AtomicU64::new(0),
             kernel_full_until_ms: AtomicU64::new(0),
         }
@@ -180,9 +188,10 @@ impl AtomicNodeFast {
 
     /// Lock-free single-word CAS reservation of 1 concurrency slot on `packed_cap`.
     /// Validates `eff_max > 0`, `in_flight + external < eff_max`, and `!kernel_busy` (unless `is_admin_pin`),
-    /// plus `in_flight + external < cap_limit`.
+    /// plus `in_flight + external < cap_limit`. `overflow` raises both limits for a session
+    /// returning to this node; the caller rechecks it under the node lock.
     #[inline]
-    pub fn try_inc_inflight_cas(&self, cap_limit: u32, is_admin_pin: bool) -> bool {
+    pub fn try_inc_inflight_cas(&self, cap_limit: u32, overflow: u32, is_admin_pin: bool) -> bool {
         let cap_u16 = cap_limit.min(u16::MAX as u32) as u16;
         loop {
             let cur = self.packed_cap.load(Ordering::Acquire);
@@ -191,7 +200,10 @@ impl AtomicNodeFast {
                 return false;
             }
             let eff_max = cached_max.min(cap_u16);
-            if eff_max == 0 || in_f.saturating_add(ext) >= eff_max || in_f == u16::MAX {
+            if eff_max == 0
+                || u32::from(in_f) + u32::from(ext) >= u32::from(eff_max).saturating_add(overflow)
+                || in_f == u16::MAX
+            {
                 return false;
             }
             let next = cur + 1;
@@ -223,10 +235,26 @@ impl AtomicNodeFast {
     /// Quick lock-free check whether this node has a free concurrency slot right now.
     #[inline]
     pub fn has_free_concurrency_fast(&self) -> bool {
+        self.has_room_fast(0)
+    }
+
+    /// The same check with the extra requests open to returning sessions.
+    #[inline]
+    pub fn has_room_fast(&self, overflow: u32) -> bool {
         let (in_f, ext, eff_max, flags) = self.load_packed();
         (flags & (HARD_UNAVAIL_FLAGS | FLAG_KERNEL_BUSY)) == 0
             && eff_max > 0
-            && in_f.saturating_add(ext) < eff_max
+            && u32::from(in_f) + u32::from(ext) < u32::from(eff_max).saturating_add(overflow)
+    }
+
+    /// Lock-free O(1) check: `true` when authoritative fast-path state (`FLAG_COLD_INSPECT` clear)
+    /// indicates this node is hard-unavailable or currently in a node-level cooldown.
+    #[inline]
+    pub fn is_fast_blocked_at(&self, now_ms: u64) -> bool {
+        let (_, _, _, flags) = self.load_packed();
+        (flags & FLAG_COLD_INSPECT) == 0
+            && ((flags & HARD_UNAVAIL_FLAGS) != 0
+                || self.node_cooldown_until_ms.load(Ordering::Acquire) > now_ms)
     }
 
     #[inline]
@@ -355,6 +383,7 @@ pub struct NodeMutable {
     pub quota_fable_7d_fallback_expires_at_ms: Option<u64>,
     pub quota_sample_account: Option<CompactString>,
     pub quota_samples: [Option<QuotaSample>; 2],
+    pub codex_5h_absent: bool,
     /// Sample time of the 5h / 7d / credits reading installed for `quota_sample_account`: a
     /// traffic reading's ingress time or an official reading's upstream sample time. An official
     /// reading sampled before it does not replace that field.
@@ -370,11 +399,18 @@ pub struct NodeMutable {
     pub codex_grant: Option<scheduler_proto::CodexGrant>,
     pub quota_passive_gen: u64,
     pub codex_seed_pending: bool,
+    /// Sample time of a spent week held across reauthorization, never a new grant's sample.
+    pub codex_held_week_sample_ms: Option<u64>,
     pub host_memory_pressure: bool,
     pub new_sessions_blocked: bool,
+    /// Epoch ms of the slot's latest OAuth credential rotation, as last reported by telemetry.
+    pub credential_rotated_at_ms: Option<u64>,
     /// OpenAI Codex degraded-model restriction set by the `openai-degraded` plugin.
     pub openai_degraded_restricted: bool,
+    pub openai_degraded: bool,
+    pub codex_weight_reset_7d_at_ms: Option<u64>,
     pub daily_sessions_used: u32,
+    pub daily_images_used: u32,
     pub proxy_ready: bool,
     pub crag_license_ok: bool,
     /// Set by version-neutral external overlays (e.g. an explicitly `google_ai_plan`-routed
@@ -409,6 +445,9 @@ pub struct NodeMutable {
     pub worker_capability_overrides_until_ms: u64,
     pub runtime_max_concurrency: Option<u32>,
     pub dataplane_reported_runtime_max_concurrency: bool,
+    pub kernel_slots: Option<scheduler_proto::ipc::KernelSlots>,
+    /// The last shortfall of `usable_overflow` written to the log.
+    pub logged_overflow: Option<(u32, scheduler_proto::ipc::StickyOverflowLimit)>,
     pub cached_cfg_max_concurrency: Option<u32>,
     pub kernel_busy: bool,
     pub dataplane_reported_kernel_busy: bool,
@@ -433,7 +472,6 @@ pub struct NodeMutable {
     // Expiry includes temporarily active roots. LRU only indexes evictable seats.
     pub held_expiry: BTreeSet<(u64, ScopedSessionKey)>,
     pub idle_lru: BTreeSet<(u64, u64, ScopedSessionKey)>,
-    pub idle_primary: u32,
     pub online_roots: u32,
     pub rpm_ring: VecDeque<u64>,
     /// Bounded top-4 most recent distinct sticky sessions on this node (for O(1) idle-first check).
@@ -453,7 +491,13 @@ pub struct NodeMutable {
     pub node_cooldown_until_ms: u64,
     pub node_cooldown_reason: Option<CompactString>,
     pub node_cooldown_step: u32,
+    pub c_class_backoff_step: u32,
+    pub first_byte_timeout_streak: u32,
     pub consecutive_failures: u32,
+    /// Consecutive `ErrorClass::AuthError` failures with no intervening confirmed HTTP 200.
+    /// At `>= CONSECUTIVE_AUTH_ERROR_LOCK_THRESHOLD` (3), the node is locked out of scheduling
+    /// (`dataplane_locked_unschedulable = true`, `schedulable = false`) instead of cycling cooldowns.
+    pub consecutive_auth_failures: u32,
     /// Consecutive 429/529 failures the pool-wide anti-avalanche guard downgraded to a soft sink
     /// because this node was the last dispatchable one in its pool. Reset on healthy recovery.
     pub anti_avalanche_soft_sinks: u32,
@@ -463,6 +507,11 @@ pub struct NodeMutable {
     pub model_group_cooldowns: HashMap<CompactString, ModelCooldownEntry>,
     pub probe_in_flight: bool,
     pub last_probe_at_ms: u64,
+    /// Last confirmed HTTP 200 success timestamp (epoch ms), used to separate realtime `auth_dead`
+    /// bans (<600s) from delayed discovery waves (>=3600s) and to arm cold-node canaries (>2h).
+    pub last_success_at_ms: u64,
+    /// While `now_ms < canary_until_ms`, effective concurrency is capped to 1 for safe wakeup.
+    pub canary_until_ms: u64,
 
     // R1/R2 transient ban (Timeout / Server5xx, design §12-1 / §13.2). In-memory only.
     /// End of the fixed ban window; `0` = not banned. Unavailable while `now < until`.
@@ -535,16 +584,22 @@ impl Default for NodeMutable {
             quota_fable_7d_fallback_expires_at_ms: None,
             quota_sample_account: None,
             quota_samples: [None; 2],
+            codex_5h_absent: false,
             quota_reading_sampled_ms: [None; 5],
             quota_future_clamps: Default::default(),
             quota_reading_origin: [QuotaOrigin::Copy; 5],
             codex_grant: None,
             quota_passive_gen: 0,
             codex_seed_pending: false,
+            codex_held_week_sample_ms: None,
             host_memory_pressure: false,
             new_sessions_blocked: false,
+            credential_rotated_at_ms: None,
             openai_degraded_restricted: false,
+            openai_degraded: false,
+            codex_weight_reset_7d_at_ms: None,
             daily_sessions_used: 0,
+            daily_images_used: 0,
             proxy_ready: true,
             crag_license_ok: true,
             bypass_crag_license_gate: false,
@@ -574,6 +629,8 @@ impl Default for NodeMutable {
             worker_capability_overrides_until_ms: 0,
             runtime_max_concurrency: None,
             dataplane_reported_runtime_max_concurrency: false,
+            kernel_slots: None,
+            logged_overflow: None,
             cached_cfg_max_concurrency: None,
             kernel_busy: false,
             dataplane_reported_kernel_busy: false,
@@ -590,7 +647,6 @@ impl Default for NodeMutable {
             held_seats: HashMap::new(),
             held_expiry: BTreeSet::new(),
             idle_lru: BTreeSet::new(),
-            idle_primary: 0,
             online_roots: 0,
             rpm_ring: VecDeque::new(),
             recent_sessions: SmallVec::new(),
@@ -603,13 +659,18 @@ impl Default for NodeMutable {
             node_cooldown_until_ms: 0,
             node_cooldown_reason: None,
             node_cooldown_step: 0,
+            c_class_backoff_step: 0,
+            first_byte_timeout_streak: 0,
             consecutive_failures: 0,
+            consecutive_auth_failures: 0,
             anti_avalanche_soft_sinks: 0,
             model_cooldowns: HashMap::new(),
             codex_audio_unsupported_until: HashMap::new(),
             model_group_cooldowns: HashMap::new(),
             probe_in_flight: false,
             last_probe_at_ms: 0,
+            last_success_at_ms: 0,
+            canary_until_ms: 0,
             transient_ban_until_ms: 0,
             transient_ban_cause: None,
             transient_ban_hold: None,
@@ -629,6 +690,7 @@ impl NodeMutable {
 
     pub(crate) fn clear_credential_lock(&mut self) {
         self.dataplane_locked_unschedulable = false;
+        self.consecutive_auth_failures = 0;
         if self.gemini_health.is_none() {
             self.schedulable = self.gemini_operator_stop.is_none();
             self.unschedulable_reason = self.gemini_operator_stop.clone();
@@ -811,10 +873,24 @@ impl NodeMutable {
             || self.quota_7d_fallback_expires_at_ms.is_some()
             || self.quota_fable_7d_fallback_expires_at_ms.is_some()
             || self.openai_degraded_restricted
+            // The canary limit depends on the clock, which the packed word cannot hold.
+            || self.canary_until_ms != 0
         {
             f |= FLAG_COLD_INSPECT;
         }
         f
+    }
+
+    pub fn codex_degraded(&self) -> bool {
+        self.openai_degraded || self.openai_degraded_restricted
+    }
+
+    pub fn codex_weight_reset_ms(&self) -> Option<u64> {
+        if self.codex_degraded() {
+            return None;
+        }
+        self.quota_reset_7d_at_ms
+            .or(self.codex_weight_reset_7d_at_ms)
     }
 
     pub fn cached_effective_max_u16(&self) -> u16 {
@@ -875,10 +951,14 @@ impl NodeMutable {
             .store(self.quota_reset_5h_at_ms.unwrap_or(0), Ordering::Release);
         fast.quota_reset_7d_at_ms
             .store(self.quota_reset_7d_at_ms.unwrap_or(0), Ordering::Release);
+        fast.codex_weight_reset_ms
+            .store(self.codex_weight_reset_ms().unwrap_or(0), Ordering::Release);
         fast.daily_sessions_used
             .store(self.daily_sessions_used, Ordering::Release);
         fast.kernel_full_until_ms
             .store(self.kernel_full_until_ms(), Ordering::Release);
+        fast.last_success_at_ms
+            .store(self.last_success_at_ms, Ordering::Release);
         let max_recent = self
             .recent_sessions
             .iter()
@@ -1103,6 +1183,7 @@ impl NodeMutable {
                     self.dataplane_locked_unschedulable = true;
                 } else if upd.schedulable == Some(true) {
                     self.dataplane_locked_unschedulable = false;
+                    self.consecutive_auth_failures = 0;
                 }
             }
             if self.dataplane_locked_unschedulable
@@ -1212,6 +1293,13 @@ impl NodeMutable {
             }
             self.host_memory_pressure = v;
         }
+        // The rotation time is a control-plane fact about the slot's credential file; the data
+        // plane never reports it.
+        if source != TelemetrySource::DataPlane
+            && let Some(v) = upd.credential_rotated_at_ms
+        {
+            self.credential_rotated_at_ms = Some(v);
+        }
         if !control_plane_only {
             if let Some(v) = upd.new_sessions_blocked {
                 if !v && self.new_sessions_blocked {
@@ -1225,6 +1313,12 @@ impl NodeMutable {
                 }
                 self.daily_sessions_used = v;
             }
+        }
+        if let Some(v) = upd.daily_images_used {
+            if v < self.daily_images_used {
+                became_freer = true;
+            }
+            self.daily_images_used = v;
         }
         if let Some(v) = upd.proxy_ready {
             if v && !self.proxy_ready {
@@ -1243,7 +1337,18 @@ impl NodeMutable {
                 .temp_unschedulable_reason
                 .as_ref()
                 .and_then(|o| o.as_deref());
+            // A kernel-local park protects itself only while it runs, and yields to a real park.
+            let kernel_park_yields = self.temp_unschedulable_reason.as_deref()
+                == Some(crate::health::KERNEL_LOCAL_COOLDOWN_SIGNATURE)
+                && (self
+                    .temp_unschedulable_until_ms
+                    .is_some_and(|until| until <= now_ms)
+                    || matches!(
+                        upd.temp_unschedulable_until_ms,
+                        Some(Some(until)) if until > now_ms
+                    ));
             let existing_is_quota_park = self.temp_unschedulable_until_ms.is_some()
+                && !kernel_park_yields
                 && is_quota_park_reason(self.temp_unschedulable_reason.as_deref());
             !is_quota_park_reason(incoming_reason) && !existing_is_quota_park
         } else {
@@ -1295,6 +1400,12 @@ impl NodeMutable {
             self.model_allowlist_live_authoritative = true;
             self.model_allowlist_live = v.clone().unwrap_or_default();
             became_freer = true;
+        }
+        if let Some(v) = upd.openai_degraded {
+            self.openai_degraded = v;
+        }
+        if let Some(ms) = upd.codex_weight_reset_7d_at_ms {
+            self.codex_weight_reset_7d_at_ms = (ms > 0).then_some(ms);
         }
         if let Some(v) = upd.openai_degraded_restricted {
             if self.openai_degraded_restricted && !v {
@@ -1436,6 +1547,12 @@ impl NodeMutable {
                 }
             }
         }
+        if let Some(slots) = upd.kernel_slots {
+            became_freer |= self
+                .kernel_slots
+                .is_some_and(|old| slots.running > old.running);
+            self.kernel_slots = Some(slots);
+        }
         if let Some(v) = upd.kernel_busy {
             if source == TelemetrySource::DataPlane {
                 self.dataplane_reported_kernel_busy = true;
@@ -1486,11 +1603,9 @@ impl NodeMutable {
         };
         let entry = (seat.last_seen_ms, seat.held_until_ms, key.clone());
         if idle {
-            if self.idle_lru.insert(entry) && seat.is_primary {
-                self.idle_primary += 1;
-            }
-        } else if self.idle_lru.remove(&entry) && seat.is_primary {
-            self.idle_primary -= 1;
+            self.idle_lru.insert(entry);
+        } else {
+            self.idle_lru.remove(&entry);
         }
     }
 
@@ -1516,13 +1631,11 @@ impl NodeMutable {
     pub(crate) fn rebuild_held_indexes(&mut self) {
         self.held_expiry.clear();
         self.idle_lru.clear();
-        self.idle_primary = 0;
         for (key, seat) in &self.held_seats {
             self.held_expiry.insert((seat.held_until_ms, key.clone()));
             if self.can_be_idle(key) {
                 self.idle_lru
                     .insert((seat.last_seen_ms, seat.held_until_ms, key.clone()));
-                self.idle_primary += u32::from(seat.is_primary);
             }
         }
     }
@@ -1597,22 +1710,16 @@ impl NodeMutable {
     }
 
     // Dry-run reads cannot prune. Only visit the expired prefix in that case.
-    fn expired_idle_count(&self, now_ms: u64, primary_only: bool) -> u32 {
+    fn expired_idle_count(&self, now_ms: u64) -> u32 {
         self.held_expiry
             .iter()
             .take_while(|(expiry, _)| *expiry <= now_ms)
-            .filter(|(_, key)| {
-                self.can_be_idle(key) && (!primary_only || self.held_seats[key].is_primary)
-            })
+            .filter(|(_, key)| self.can_be_idle(key))
             .count() as u32
     }
 
     pub fn occupied_seat_count_at(&self, now_ms: u64) -> u32 {
-        self.online_roots + self.idle_lru.len() as u32 - self.expired_idle_count(now_ms, false)
-    }
-
-    pub fn occupied_primary_seat_count_at(&self, now_ms: u64) -> u32 {
-        self.online_roots + self.idle_primary - self.expired_idle_count(now_ms, true)
+        self.online_roots + self.idle_lru.len() as u32 - self.expired_idle_count(now_ms)
     }
 
     pub fn oldest_idle_held_last_seen_ms(&self, now_ms: u64) -> u64 {
@@ -1622,25 +1729,19 @@ impl NodeMutable {
             .map_or(0, |entry| entry.0)
     }
 
-    fn oldest_idle_key(&self, now_ms: u64, primary_only: bool) -> Option<&ScopedSessionKey> {
+    fn oldest_idle_key(&self, now_ms: u64) -> Option<&ScopedSessionKey> {
         self.idle_lru
             .iter()
-            .find(|(_, end, key)| {
-                *end > now_ms && (!primary_only || self.held_seats[key].is_primary)
-            })
+            .find(|(_, end, _)| *end > now_ms)
             .map(|entry| &entry.2)
     }
 
-    pub fn has_evictable_idle_held_seat(&self, now_ms: u64, primary_only: bool) -> bool {
-        self.oldest_idle_key(now_ms, primary_only).is_some()
+    pub fn has_evictable_idle_held_seat(&self, now_ms: u64) -> bool {
+        self.oldest_idle_key(now_ms).is_some()
     }
 
-    pub fn evict_oldest_idle_held_seat(
-        &mut self,
-        now_ms: u64,
-        primary_only: bool,
-    ) -> Option<ScopedSessionKey> {
-        let victim = self.oldest_idle_key(now_ms, primary_only)?.clone();
+    pub fn evict_oldest_idle_held_seat(&mut self, now_ms: u64) -> Option<ScopedSessionKey> {
+        let victim = self.oldest_idle_key(now_ms)?.clone();
         self.remove_held_seat(&victim);
         Some(victim)
     }
@@ -1672,6 +1773,93 @@ impl NodeMutable {
         match self.runtime_max_concurrency {
             Some(rt_max) => cap.max_concurrency.min(rt_max),
             None => cap.max_concurrency,
+        }
+    }
+
+    /// `overflow` as far as the running kernel can serve it. A kernel that still
+    /// runs with the old limit would only queue the extra requests. A Gemini host that
+    /// reports no kernel limit is an older one, which gives its kernels no extra room.
+    pub fn usable_overflow(&self, node: &scheduler_proto::BackendNodeConfig) -> u32 {
+        let cap = &node.capacity;
+        self.runtime_max_concurrency
+            .into_iter()
+            .chain(self.kernel_slots.map(|k| k.running))
+            .min()
+            .or((node.node_type == NodeType::GeminiEnv).then_some(cap.max_concurrency))
+            .map_or(cap.sticky_overflow, |rt| {
+                cap.sticky_overflow
+                    .min(rt.saturating_sub(cap.max_concurrency))
+            })
+    }
+
+    /// A waking node runs one request at a time, returning sessions included.
+    pub fn usable_overflow_at(
+        &self,
+        node: &scheduler_proto::BackendNodeConfig,
+        now_ms: u64,
+    ) -> u32 {
+        if self.canary_until_ms > now_ms {
+            0
+        } else {
+            self.usable_overflow(node)
+        }
+    }
+
+    /// Why `usable_overflow` is below the configured number.
+    pub fn overflow_limit(
+        &self,
+        node: &scheduler_proto::BackendNodeConfig,
+    ) -> Option<scheduler_proto::ipc::StickyOverflowLimit> {
+        use scheduler_proto::ipc::StickyOverflowLimit as Limit;
+        let cap = &node.capacity;
+        if self.usable_overflow(node) >= cap.sticky_overflow {
+            return None;
+        }
+        let wanted = cap.max_concurrency.saturating_add(cap.sticky_overflow);
+        Some(match self.kernel_slots {
+            Some(k) if k.planned < wanted => Limit::KernelCapacity,
+            Some(k) if k.running >= wanted => Limit::KernelPressure,
+            None if node.node_type == NodeType::GeminiEnv
+                && self.runtime_max_concurrency == Some(GEMINI_KERNEL_LIMIT) =>
+            {
+                Limit::KernelCapacity
+            }
+            _ => Limit::KernelNotReloaded,
+        })
+    }
+
+    /// Log a change of `overflow_limit` once.
+    pub fn log_overflow_limit(&mut self, node: &scheduler_proto::BackendNodeConfig) {
+        let usable = self.usable_overflow(node);
+        let state = self.overflow_limit(node).map(|limit| (usable, limit));
+        if self.logged_overflow == state {
+            return;
+        }
+        self.logged_overflow = state;
+        let configured = node.capacity.sticky_overflow;
+        match state {
+            Some((_, reason)) => tracing::warn!(
+                node = %node.node_key, configured, usable, ?reason,
+                max_concurrency = node.capacity.max_concurrency,
+                kernel_slots = ?self.kernel_slots,
+                kernel_max = ?self.runtime_max_concurrency,
+                "returning sessions get fewer extra requests than configured"
+            ),
+            None => tracing::info!(
+                node = %node.node_key, configured,
+                "returning sessions can use every configured extra request"
+            ),
+        }
+    }
+
+    /// Same as `effective_max_concurrency`, additionally capping to `1` while a cold-node
+    /// canary wakeup window is active (`now_ms < canary_until_ms`).
+    pub fn effective_max_concurrency_at(&self, cap: &NodeCapacityConfig, now_ms: u64) -> u32 {
+        let base = self.effective_max_concurrency(cap);
+        if base > 1 && self.canary_until_ms > now_ms {
+            1
+        } else {
+            base
         }
     }
 
@@ -1808,7 +1996,7 @@ impl NodeMutable {
     ) -> NodeMetricsSnapshot {
         NodeMetricsSnapshot {
             in_flight: self.effective_in_flight(),
-            max_concurrency: self.effective_max_concurrency(cap),
+            max_concurrency: self.effective_max_concurrency_at(cap, now_ms),
             account_in_flight: 0,
             account_max_concurrency: 0,
             active_sessions: self.online_root_count(),
@@ -1861,6 +2049,8 @@ pub struct NodeRuntimeState {
     /// Local requests that could bring a root online while awaiting the board.
     /// No session, lease or Redis grant is issued by this counter.
     pub(crate) pending_new_roots: AtomicU32,
+    /// Ranking only. A pending choice has neither a lease nor a capacity grant.
+    pub(crate) pending_balanced: AtomicU32,
     /// A cancelled claim may never produce a Redis release event.
     pub(crate) pending_root_wake: std::sync::OnceLock<std::sync::Arc<tokio::sync::Notify>>,
 }
@@ -1911,16 +2101,37 @@ impl NodeRuntimeState {
             .unwrap_or(false)
     }
 
-    pub(crate) fn bind_codex_grant(&self, grant: scheduler_proto::CodexGrant) {
+    /// Return true only when the newly bound credential needs a weekly quota probe.
+    pub(crate) fn bind_codex_grant(
+        &self,
+        grant: &scheduler_proto::CodexGrant,
+        now: u64,
+        member_changed: bool,
+    ) -> bool {
         let mut st = self.inner.lock();
+        let mut refresh = false;
         if let Some(previous) = &st.codex_grant
             && (previous.version != grant.version
                 || (previous.account_key != grant.account_key
                     && quota_account(&previous.account_key).is_some()))
         {
+            // The slot fallback cannot prove identity. Carry only a bounded admission
+            // decision, not the old credential's samples, credits or cooldowns.
+            refresh = grant.version > previous.version
+                && !member_changed
+                && grant.account_key == previous.account_key
+                && grant.account_key.starts_with("openai:")
+                && st.quota_util_7d_pct >= 100.0
+                && st.effective_quota_7d_reset_at_ms().is_some_and(|r| r > now);
+            st.codex_held_week_sample_ms = refresh.then(|| {
+                st.codex_held_week_sample_ms
+                    .or(st.quota_reading_sampled_ms[1])
+                    .unwrap_or(0)
+            });
             // An empty seed is still a generation change. Keep the frame counter monotonic
             // so an acknowledgement in flight can never match the new occupant's first frame.
             st.quota_samples = [None; 2];
+            st.codex_5h_absent = false;
             st.quota_reading_sampled_ms = [None; 5];
             st.quota_future_clamps = Default::default();
             st.quota_reading_origin = [QuotaOrigin::Copy; 5];
@@ -1937,18 +2148,22 @@ impl NodeRuntimeState {
                 st.clear_credential_lock();
             }
             st.quota_util_5h_pct = 0.0;
-            st.quota_util_7d_pct = 0.0;
             st.quota_reset_5h_at_ms = None;
-            st.quota_reset_7d_at_ms = None;
             st.quota_5h_fallback_expires_at_ms = None;
-            st.quota_7d_fallback_expires_at_ms = None;
+            if !refresh {
+                st.quota_util_7d_pct = 0.0;
+                st.quota_reset_7d_at_ms = None;
+                st.codex_weight_reset_7d_at_ms = None;
+                st.quota_7d_fallback_expires_at_ms = None;
+            }
             st.has_spendable_credits_live = None;
             st.codex_credits_balance = None;
             st.codex_credits_expires_at_ms = None;
             st.dataplane_reported_codex_credits = false;
             st.sync_fast(&self.fast);
         }
-        st.codex_grant = Some(grant);
+        st.codex_grant = Some(grant.clone());
+        refresh
     }
 
     pub(crate) fn apply_telemetry_checked(
@@ -1984,15 +2199,18 @@ impl NodeRuntimeState {
                     .is_some();
             if switched || !codex {
                 st.quota_samples = [None; 2];
+                st.codex_5h_absent = false;
                 st.quota_reading_sampled_ms = [None; 5];
                 st.quota_future_clamps = Default::default();
                 st.quota_reading_origin = [QuotaOrigin::Copy; 5];
             }
             if switched {
+                st.codex_held_week_sample_ms = None;
                 st.quota_util_5h_pct = 0.0;
                 st.quota_util_7d_pct = 0.0;
                 st.quota_reset_5h_at_ms = None;
                 st.quota_reset_7d_at_ms = None;
+                st.codex_weight_reset_7d_at_ms = None;
                 st.quota_5h_fallback_expires_at_ms = None;
                 st.quota_7d_fallback_expires_at_ms = None;
                 st.has_spendable_credits_live = None;
@@ -2040,9 +2258,34 @@ impl NodeRuntimeState {
             }
         }
         let mut skip = [false; 5];
+        if let Some(held) = st.codex_held_week_sample_ms {
+            // A reset-only response must neither retire nor extend the old week.
+            // A fresh reading for this grant can replace it before the deadline.
+            let fresh = stamps[1]
+                .map(|at| at.min(now_ms))
+                .filter(|&at| !control_plane_only && at > held)
+                .zip(upd.quota_util_7d_pct.filter(|p| (0.0..=100.0).contains(p)));
+            let expired = st.effective_quota_7d_pct(now_ms) < 100.0;
+            if expired || fresh.is_some_and(|(_, p)| p < 100.0) {
+                if expired {
+                    st.quota_util_7d_pct = 0.0;
+                }
+                st.quota_reset_7d_at_ms = None;
+                st.codex_weight_reset_7d_at_ms = None;
+                st.quota_7d_fallback_expires_at_ms = None;
+                st.codex_held_week_sample_ms = None;
+            } else {
+                // A late response must not outrank a newer confirmation of exhaustion.
+                if let Some((at, _)) = fresh {
+                    st.codex_held_week_sample_ms = Some(at);
+                }
+                skip[1] = present[1] || upd.quota_7d_fallback_expires_at_ms.is_some();
+                skip[4] = present[4];
+            }
+        }
         let mut frame_counted = false;
         for (i, stamp) in stamps.iter_mut().enumerate() {
-            if !present[i] {
+            if !present[i] || skip[i] {
                 continue;
             }
             // Legacy probes describe a single window sample. A rejected utilization
@@ -2110,6 +2353,12 @@ impl NodeRuntimeState {
         };
         let freer =
             st.apply_telemetry_scoped_at(upd, control_plane_only, source, now_ms) || switched;
+        if codex && !control_plane_only && upd.quota_util_5h_pct.is_some() {
+            st.codex_5h_absent = upd.codex_5h_absent;
+            if upd.codex_5h_absent {
+                st.quota_samples[0] = None;
+            }
+        }
         if !skip[2]
             && let Some(at) = stamps[2]
             && upd.codex_credits_expires_at_ms.flatten().is_some()
@@ -2323,13 +2572,12 @@ impl NodeMetricsSnapshot {
         (self.in_flight as u64).saturating_mul(1_000_000) / w
     }
 
-    /// Weighted seat+concurrency load score (`max(in_flight, occupied_seats) * 1_000_000 / sub_weight`)
-    /// for `Balanced` strategy so accounts with fewer occupied execution seats receive new sessions
-    /// proportionally to `sub_weight` even between HTTP turns.
+    /// Weighted seat+concurrency load score (`max(in_flight, active_sessions) * 1_000_000 / sub_weight`)
+    /// for `Balanced` strategy. Idle sessions carry no load.
     #[inline]
     pub fn weighted_seat_load_score(&self, sub_weight: u32) -> u64 {
         let w = sub_weight.max(1) as u64;
-        let load = self.in_flight.max(self.occupied_seats) as u64;
+        let load = self.in_flight.max(self.active_sessions) as u64;
         load.saturating_mul(1_000_000) / w
     }
 

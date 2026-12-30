@@ -12,7 +12,6 @@ import { Route as rootRouteImport } from './routes/__root'
 import { Route as AuthenticatedRouteRouteImport } from './routes/_authenticated/route'
 import { Route as CragPreviewRouteImport } from './routes/crag-preview'
 import { Route as CragPurchaseRouteImport } from './routes/crag-purchase'
-import { Route as EmployeeRouteImport } from './routes/employee'
 import { Route as LoginRouteImport } from './routes/login'
 import { Route as WelcomeRouteImport } from './routes/welcome'
 import { Route as AuthenticatedIndexRouteImport } from './routes/_authenticated/index'
@@ -23,13 +22,13 @@ import { Route as AuthenticatedBillingRouteImport } from './routes/_authenticate
 import { Route as AuthenticatedClusterRouteImport } from './routes/_authenticated/cluster'
 import { Route as AuthenticatedCragSubscriptionRouteImport } from './routes/_authenticated/crag-subscription'
 import { Route as AuthenticatedDatabaseRouteImport } from './routes/_authenticated/database'
-import { Route as AuthenticatedGlobalStatisticsRouteImport } from './routes/_authenticated/global-statistics'
 import { Route as AuthenticatedImportRouteImport } from './routes/_authenticated/import'
 import { Route as AuthenticatedKeysRouteImport } from './routes/_authenticated/keys'
 import { Route as AuthenticatedLifecyclesRouteImport } from './routes/_authenticated/lifecycles'
 import { Route as AuthenticatedLogsRouteImport } from './routes/_authenticated/logs'
 import { Route as AuthenticatedMachinesRouteImport } from './routes/_authenticated/machines'
 import { Route as AuthenticatedModelsRouteImport } from './routes/_authenticated/models'
+import { Route as AuthenticatedMoreRouteImport } from './routes/_authenticated/more'
 import { Route as AuthenticatedOverviewRouteImport } from './routes/_authenticated/overview'
 import { Route as AuthenticatedPluginsRouteImport } from './routes/_authenticated/plugins'
 import { Route as AuthenticatedProxiesRouteImport } from './routes/_authenticated/proxies'
@@ -37,6 +36,7 @@ import { Route as AuthenticatedRiskRouteImport } from './routes/_authenticated/r
 import { Route as AuthenticatedSpecsRouteImport } from './routes/_authenticated/specs'
 import { Route as AuthenticatedStatisticsRouteImport } from './routes/_authenticated/statistics'
 import { Route as AuthenticatedSystemRouteImport } from './routes/_authenticated/system'
+import { Route as AuthenticatedTodoRouteImport } from './routes/_authenticated/todo'
 import { Route as AuthenticatedUsersRouteImport } from './routes/_authenticated/users'
 import { Route as AuthenticatedWrapRouteImport } from './routes/_authenticated/wrap'
 import { Route as AuthenticatedPoolsIndexRouteImport } from './routes/_authenticated/pools/index'
@@ -58,11 +58,6 @@ const CragPreviewRoute = CragPreviewRouteImport.update({
 const CragPurchaseRoute = CragPurchaseRouteImport.update({
   id: '/crag-purchase',
   path: '/crag-purchase',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const EmployeeRoute = EmployeeRouteImport.update({
-  id: '/employee',
-  path: '/employee',
   getParentRoute: () => rootRouteImport,
 } as any)
 const LoginRoute = LoginRouteImport.update({
@@ -116,12 +111,6 @@ const AuthenticatedDatabaseRoute = AuthenticatedDatabaseRouteImport.update({
   path: '/database',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
-const AuthenticatedGlobalStatisticsRoute =
-  AuthenticatedGlobalStatisticsRouteImport.update({
-    id: '/global-statistics',
-    path: '/global-statistics',
-    getParentRoute: () => AuthenticatedRouteRoute,
-  } as any)
 const AuthenticatedImportRoute = AuthenticatedImportRouteImport.update({
   id: '/import',
   path: '/import',
@@ -150,6 +139,11 @@ const AuthenticatedMachinesRoute = AuthenticatedMachinesRouteImport.update({
 const AuthenticatedModelsRoute = AuthenticatedModelsRouteImport.update({
   id: '/models',
   path: '/models',
+  getParentRoute: () => AuthenticatedRouteRoute,
+} as any)
+const AuthenticatedMoreRoute = AuthenticatedMoreRouteImport.update({
+  id: '/more',
+  path: '/more',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
 const AuthenticatedOverviewRoute = AuthenticatedOverviewRouteImport.update({
@@ -185,6 +179,11 @@ const AuthenticatedStatisticsRoute = AuthenticatedStatisticsRouteImport.update({
 const AuthenticatedSystemRoute = AuthenticatedSystemRouteImport.update({
   id: '/system',
   path: '/system',
+  getParentRoute: () => AuthenticatedRouteRoute,
+} as any)
+const AuthenticatedTodoRoute = AuthenticatedTodoRouteImport.update({
+  id: '/todo',
+  path: '/todo',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
 const AuthenticatedUsersRoute = AuthenticatedUsersRouteImport.update({
@@ -235,7 +234,6 @@ export interface FileRoutesByFullPath {
   '/': typeof AuthenticatedIndexRoute
   '/crag-preview': typeof CragPreviewRoute
   '/crag-purchase': typeof CragPurchaseRoute
-  '/employee': typeof EmployeeRoute
   '/login': typeof LoginRoute
   '/welcome': typeof WelcomeRoute
   '/account': typeof AuthenticatedAccountRoute
@@ -245,13 +243,13 @@ export interface FileRoutesByFullPath {
   '/cluster': typeof AuthenticatedClusterRoute
   '/crag-subscription': typeof AuthenticatedCragSubscriptionRoute
   '/database': typeof AuthenticatedDatabaseRoute
-  '/global-statistics': typeof AuthenticatedGlobalStatisticsRoute
   '/import': typeof AuthenticatedImportRoute
   '/keys': typeof AuthenticatedKeysRoute
   '/lifecycles': typeof AuthenticatedLifecyclesRoute
   '/logs': typeof AuthenticatedLogsRoute
   '/machines': typeof AuthenticatedMachinesRoute
   '/models': typeof AuthenticatedModelsRoute
+  '/more': typeof AuthenticatedMoreRoute
   '/overview': typeof AuthenticatedOverviewRoute
   '/plugins': typeof AuthenticatedPluginsRoute
   '/proxies': typeof AuthenticatedProxiesRoute
@@ -259,6 +257,7 @@ export interface FileRoutesByFullPath {
   '/specs': typeof AuthenticatedSpecsRoute
   '/statistics': typeof AuthenticatedStatisticsRoute
   '/system': typeof AuthenticatedSystemRoute
+  '/todo': typeof AuthenticatedTodoRoute
   '/users': typeof AuthenticatedUsersRoute
   '/wrap': typeof AuthenticatedWrapRoute
   '/pools/$poolId': typeof AuthenticatedPoolsPoolIdRoute
@@ -271,7 +270,6 @@ export interface FileRoutesByFullPath {
 export interface FileRoutesByTo {
   '/crag-preview': typeof CragPreviewRoute
   '/crag-purchase': typeof CragPurchaseRoute
-  '/employee': typeof EmployeeRoute
   '/login': typeof LoginRoute
   '/welcome': typeof WelcomeRoute
   '/account': typeof AuthenticatedAccountRoute
@@ -281,13 +279,13 @@ export interface FileRoutesByTo {
   '/cluster': typeof AuthenticatedClusterRoute
   '/crag-subscription': typeof AuthenticatedCragSubscriptionRoute
   '/database': typeof AuthenticatedDatabaseRoute
-  '/global-statistics': typeof AuthenticatedGlobalStatisticsRoute
   '/import': typeof AuthenticatedImportRoute
   '/keys': typeof AuthenticatedKeysRoute
   '/lifecycles': typeof AuthenticatedLifecyclesRoute
   '/logs': typeof AuthenticatedLogsRoute
   '/machines': typeof AuthenticatedMachinesRoute
   '/models': typeof AuthenticatedModelsRoute
+  '/more': typeof AuthenticatedMoreRoute
   '/overview': typeof AuthenticatedOverviewRoute
   '/plugins': typeof AuthenticatedPluginsRoute
   '/proxies': typeof AuthenticatedProxiesRoute
@@ -295,6 +293,7 @@ export interface FileRoutesByTo {
   '/specs': typeof AuthenticatedSpecsRoute
   '/statistics': typeof AuthenticatedStatisticsRoute
   '/system': typeof AuthenticatedSystemRoute
+  '/todo': typeof AuthenticatedTodoRoute
   '/users': typeof AuthenticatedUsersRoute
   '/wrap': typeof AuthenticatedWrapRoute
   '/': typeof AuthenticatedIndexRoute
@@ -310,7 +309,6 @@ export interface FileRoutesById {
   '/_authenticated': typeof AuthenticatedRouteRouteWithChildren
   '/crag-preview': typeof CragPreviewRoute
   '/crag-purchase': typeof CragPurchaseRoute
-  '/employee': typeof EmployeeRoute
   '/login': typeof LoginRoute
   '/welcome': typeof WelcomeRoute
   '/_authenticated/account': typeof AuthenticatedAccountRoute
@@ -320,13 +318,13 @@ export interface FileRoutesById {
   '/_authenticated/cluster': typeof AuthenticatedClusterRoute
   '/_authenticated/crag-subscription': typeof AuthenticatedCragSubscriptionRoute
   '/_authenticated/database': typeof AuthenticatedDatabaseRoute
-  '/_authenticated/global-statistics': typeof AuthenticatedGlobalStatisticsRoute
   '/_authenticated/import': typeof AuthenticatedImportRoute
   '/_authenticated/keys': typeof AuthenticatedKeysRoute
   '/_authenticated/lifecycles': typeof AuthenticatedLifecyclesRoute
   '/_authenticated/logs': typeof AuthenticatedLogsRoute
   '/_authenticated/machines': typeof AuthenticatedMachinesRoute
   '/_authenticated/models': typeof AuthenticatedModelsRoute
+  '/_authenticated/more': typeof AuthenticatedMoreRoute
   '/_authenticated/overview': typeof AuthenticatedOverviewRoute
   '/_authenticated/plugins': typeof AuthenticatedPluginsRoute
   '/_authenticated/proxies': typeof AuthenticatedProxiesRoute
@@ -334,6 +332,7 @@ export interface FileRoutesById {
   '/_authenticated/specs': typeof AuthenticatedSpecsRoute
   '/_authenticated/statistics': typeof AuthenticatedStatisticsRoute
   '/_authenticated/system': typeof AuthenticatedSystemRoute
+  '/_authenticated/todo': typeof AuthenticatedTodoRoute
   '/_authenticated/users': typeof AuthenticatedUsersRoute
   '/_authenticated/wrap': typeof AuthenticatedWrapRoute
   '/_authenticated/': typeof AuthenticatedIndexRoute
@@ -350,7 +349,6 @@ export interface FileRouteTypes {
     | '/'
     | '/crag-preview'
     | '/crag-purchase'
-    | '/employee'
     | '/login'
     | '/welcome'
     | '/account'
@@ -360,13 +358,13 @@ export interface FileRouteTypes {
     | '/cluster'
     | '/crag-subscription'
     | '/database'
-    | '/global-statistics'
     | '/import'
     | '/keys'
     | '/lifecycles'
     | '/logs'
     | '/machines'
     | '/models'
+    | '/more'
     | '/overview'
     | '/plugins'
     | '/proxies'
@@ -374,6 +372,7 @@ export interface FileRouteTypes {
     | '/specs'
     | '/statistics'
     | '/system'
+    | '/todo'
     | '/users'
     | '/wrap'
     | '/pools/$poolId'
@@ -386,7 +385,6 @@ export interface FileRouteTypes {
   to:
     | '/crag-preview'
     | '/crag-purchase'
-    | '/employee'
     | '/login'
     | '/welcome'
     | '/account'
@@ -396,13 +394,13 @@ export interface FileRouteTypes {
     | '/cluster'
     | '/crag-subscription'
     | '/database'
-    | '/global-statistics'
     | '/import'
     | '/keys'
     | '/lifecycles'
     | '/logs'
     | '/machines'
     | '/models'
+    | '/more'
     | '/overview'
     | '/plugins'
     | '/proxies'
@@ -410,6 +408,7 @@ export interface FileRouteTypes {
     | '/specs'
     | '/statistics'
     | '/system'
+    | '/todo'
     | '/users'
     | '/wrap'
     | '/'
@@ -424,7 +423,6 @@ export interface FileRouteTypes {
     | '/_authenticated'
     | '/crag-preview'
     | '/crag-purchase'
-    | '/employee'
     | '/login'
     | '/welcome'
     | '/_authenticated/account'
@@ -434,13 +432,13 @@ export interface FileRouteTypes {
     | '/_authenticated/cluster'
     | '/_authenticated/crag-subscription'
     | '/_authenticated/database'
-    | '/_authenticated/global-statistics'
     | '/_authenticated/import'
     | '/_authenticated/keys'
     | '/_authenticated/lifecycles'
     | '/_authenticated/logs'
     | '/_authenticated/machines'
     | '/_authenticated/models'
+    | '/_authenticated/more'
     | '/_authenticated/overview'
     | '/_authenticated/plugins'
     | '/_authenticated/proxies'
@@ -448,6 +446,7 @@ export interface FileRouteTypes {
     | '/_authenticated/specs'
     | '/_authenticated/statistics'
     | '/_authenticated/system'
+    | '/_authenticated/todo'
     | '/_authenticated/users'
     | '/_authenticated/wrap'
     | '/_authenticated/'
@@ -463,7 +462,6 @@ export interface RootRouteChildren {
   AuthenticatedRouteRoute: typeof AuthenticatedRouteRouteWithChildren
   CragPreviewRoute: typeof CragPreviewRoute
   CragPurchaseRoute: typeof CragPurchaseRoute
-  EmployeeRoute: typeof EmployeeRoute
   LoginRoute: typeof LoginRoute
   WelcomeRoute: typeof WelcomeRoute
 }
@@ -489,13 +487,6 @@ declare module '@tanstack/react-router' {
       path: '/crag-purchase'
       fullPath: '/crag-purchase'
       preLoaderRoute: typeof CragPurchaseRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/employee': {
-      id: '/employee'
-      path: '/employee'
-      fullPath: '/employee'
-      preLoaderRoute: typeof EmployeeRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/login': {
@@ -568,13 +559,6 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedDatabaseRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
-    '/_authenticated/global-statistics': {
-      id: '/_authenticated/global-statistics'
-      path: '/global-statistics'
-      fullPath: '/global-statistics'
-      preLoaderRoute: typeof AuthenticatedGlobalStatisticsRouteImport
-      parentRoute: typeof AuthenticatedRouteRoute
-    }
     '/_authenticated/import': {
       id: '/_authenticated/import'
       path: '/import'
@@ -615,6 +599,13 @@ declare module '@tanstack/react-router' {
       path: '/models'
       fullPath: '/models'
       preLoaderRoute: typeof AuthenticatedModelsRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/more': {
+      id: '/_authenticated/more'
+      path: '/more'
+      fullPath: '/more'
+      preLoaderRoute: typeof AuthenticatedMoreRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
     '/_authenticated/overview': {
@@ -664,6 +655,13 @@ declare module '@tanstack/react-router' {
       path: '/system'
       fullPath: '/system'
       preLoaderRoute: typeof AuthenticatedSystemRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/todo': {
+      id: '/_authenticated/todo'
+      path: '/todo'
+      fullPath: '/todo'
+      preLoaderRoute: typeof AuthenticatedTodoRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
     '/_authenticated/users': {
@@ -733,13 +731,13 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedClusterRoute: typeof AuthenticatedClusterRoute
   AuthenticatedCragSubscriptionRoute: typeof AuthenticatedCragSubscriptionRoute
   AuthenticatedDatabaseRoute: typeof AuthenticatedDatabaseRoute
-  AuthenticatedGlobalStatisticsRoute: typeof AuthenticatedGlobalStatisticsRoute
   AuthenticatedImportRoute: typeof AuthenticatedImportRoute
   AuthenticatedKeysRoute: typeof AuthenticatedKeysRoute
   AuthenticatedLifecyclesRoute: typeof AuthenticatedLifecyclesRoute
   AuthenticatedLogsRoute: typeof AuthenticatedLogsRoute
   AuthenticatedMachinesRoute: typeof AuthenticatedMachinesRoute
   AuthenticatedModelsRoute: typeof AuthenticatedModelsRoute
+  AuthenticatedMoreRoute: typeof AuthenticatedMoreRoute
   AuthenticatedOverviewRoute: typeof AuthenticatedOverviewRoute
   AuthenticatedPluginsRoute: typeof AuthenticatedPluginsRoute
   AuthenticatedProxiesRoute: typeof AuthenticatedProxiesRoute
@@ -747,6 +745,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedSpecsRoute: typeof AuthenticatedSpecsRoute
   AuthenticatedStatisticsRoute: typeof AuthenticatedStatisticsRoute
   AuthenticatedSystemRoute: typeof AuthenticatedSystemRoute
+  AuthenticatedTodoRoute: typeof AuthenticatedTodoRoute
   AuthenticatedUsersRoute: typeof AuthenticatedUsersRoute
   AuthenticatedWrapRoute: typeof AuthenticatedWrapRoute
   AuthenticatedIndexRoute: typeof AuthenticatedIndexRoute
@@ -766,13 +765,13 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedClusterRoute: AuthenticatedClusterRoute,
   AuthenticatedCragSubscriptionRoute: AuthenticatedCragSubscriptionRoute,
   AuthenticatedDatabaseRoute: AuthenticatedDatabaseRoute,
-  AuthenticatedGlobalStatisticsRoute: AuthenticatedGlobalStatisticsRoute,
   AuthenticatedImportRoute: AuthenticatedImportRoute,
   AuthenticatedKeysRoute: AuthenticatedKeysRoute,
   AuthenticatedLifecyclesRoute: AuthenticatedLifecyclesRoute,
   AuthenticatedLogsRoute: AuthenticatedLogsRoute,
   AuthenticatedMachinesRoute: AuthenticatedMachinesRoute,
   AuthenticatedModelsRoute: AuthenticatedModelsRoute,
+  AuthenticatedMoreRoute: AuthenticatedMoreRoute,
   AuthenticatedOverviewRoute: AuthenticatedOverviewRoute,
   AuthenticatedPluginsRoute: AuthenticatedPluginsRoute,
   AuthenticatedProxiesRoute: AuthenticatedProxiesRoute,
@@ -780,6 +779,7 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedSpecsRoute: AuthenticatedSpecsRoute,
   AuthenticatedStatisticsRoute: AuthenticatedStatisticsRoute,
   AuthenticatedSystemRoute: AuthenticatedSystemRoute,
+  AuthenticatedTodoRoute: AuthenticatedTodoRoute,
   AuthenticatedUsersRoute: AuthenticatedUsersRoute,
   AuthenticatedWrapRoute: AuthenticatedWrapRoute,
   AuthenticatedIndexRoute: AuthenticatedIndexRoute,
@@ -798,7 +798,6 @@ const rootRouteChildren: RootRouteChildren = {
   AuthenticatedRouteRoute: AuthenticatedRouteRouteWithChildren,
   CragPreviewRoute: CragPreviewRoute,
   CragPurchaseRoute: CragPurchaseRoute,
-  EmployeeRoute: EmployeeRoute,
   LoginRoute: LoginRoute,
   WelcomeRoute: WelcomeRoute,
 }

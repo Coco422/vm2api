@@ -12,6 +12,7 @@ import {
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { SlotIdentity } from '@/components/platform-chip'
 import { PanelCapabilitiesContext } from '@/features/auth/capabilities'
+import { MobileVmRows } from '@/features/mobile/vm-rows'
 import { restrictionTitle } from './clear-restriction'
 import { Field } from './detail-section-primitives'
 import { geminiSlot } from './gemini-slot'
@@ -44,6 +45,7 @@ import {
   DATA_COL_MIN_WIDTH,
   DATA_COL_WIDTHS_STORAGE_KEY,
   DEFAULT_COL_ORDER,
+  defaultColOrder,
   FIRST_COL_MAX_WIDTH,
   FIRST_COL_MIN_WIDTH,
   FIRST_COL_STORAGE_KEY,
@@ -64,6 +66,8 @@ import {
   writeFirstColWidth,
   writeHiddenCols,
 } from './vm-table-columns'
+import { VmTree } from './vm-tree'
+import { buildTree, parseTreePrefs } from './vm-tree-model'
 
 let mockIsMobile = false
 vi.mock('@/hooks/use-mobile', () => ({
@@ -71,7 +75,6 @@ vi.mock('@/hooks/use-mobile', () => ({
 }))
 vi.mock('./vm-actions-context', () => ({
   useVmActions: () => ({
-    perms,
     openSupplierTag: vi.fn(),
     openSubscriptionExpiry: vi.fn(),
   }),
@@ -80,7 +83,7 @@ vi.mock('./vm-action-menu', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./vm-action-menu')>()),
   VmActionMenu: () => null,
 }))
-const perms = vi.hoisted(() => ({ admin: false, proxy: true }))
+const perms = vi.hoisted(() => ({ admin: false }))
 vi.mock('./vm-perms', () => ({ useVmPerms: () => perms }))
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children?: ReactNode }) => <a>{children}</a>,
@@ -199,6 +202,129 @@ const headersOf = (markup: string) =>
     (m) => m[1]
   )
 
+describe('Codex 积分和重置券快照', () => {
+  const weekly: Vm = {
+    id: 'vm-01',
+    platform: 'openai',
+    has_token: true,
+    codex_usage: { windows: [{ id: '7d', label: '7d', used_percent: 30 }] },
+  }
+  const tree = (vm: Vm, detail: boolean) => (
+    <VmTree
+      tree={buildTree([vm], parseTreePrefs(null), false)}
+      groupBy='node'
+      detail={detail}
+      showSlotCode
+      collapsed={[]}
+      openId={null}
+      onOpen={noop}
+      onCollapse={noop}
+      onMove={noop}
+    />
+  )
+
+  it.each([
+    ['简洁方格', (vm: Vm) => tree(vm, false)],
+    ['详细方格', (vm: Vm) => tree(vm, true)],
+    ['简洁列表', (vm: Vm) => <Brief vms={[vm]} />],
+    [
+      '手机列表',
+      (vm: Vm) => (
+        <MobileVmRows vms={[vm]} showCode openId={null} onOpen={noop} />
+      ),
+    ],
+    ['详细表格', (vm: Vm) => <Table scope='gpt' vms={[vm]} />],
+  ] as const)(
+    '%s 在仅周额度时也只读展示上次余额、查询时间和零张券',
+    (_, view) => {
+      const markup = html(
+        view({
+          ...weekly,
+          codex_credits: {
+            balance: '1250.50',
+            has_credits: true,
+            fetched_at: Date.now() - 12 * 60_000,
+          },
+          reset_credits: { available_count: 0 },
+        })
+      )
+      const text = textOf(markup)
+      expect(text).toContain('70%')
+      expect(text).toContain('1,250.50 积分')
+      expect(text).toContain('待刷新')
+      expect(text).toContain('12 分钟前')
+      expect(text).toContain('0 张')
+      expect(text).not.toMatch(/使用重置券|刷新额度和积分/)
+    }
+  )
+
+  it('两项分别区分零和未查询，过期零余额不冒充实时读数', () => {
+    const zero = render({
+      ...weekly,
+      codex_credits: {
+        balance: 0,
+        has_credits: false,
+        fetched_at: Date.now() - 11 * 60_000,
+      },
+      reset_credits: {},
+    })
+    expect(textOf(cellOf(zero, 'credits'))).toMatch(/0 积分.*待刷新/)
+    expect(textOf(cellOf(zero, 'resetCredits'))).toContain('未查询')
+    const vouchers = html(
+      <Brief vms={[{ ...weekly, reset_credits: { available_count: 2 } }]} />
+    )
+    expect(textOf(vouchers)).toMatch(/积分\s+未查询.*重置券\s+2 张/)
+    const unknown = html(tree(weekly, false))
+    expect(textOf(unknown)).toMatch(/积分\s+未查询.*重置券\s+未查询/)
+    const partial = render({ ...weekly, codex_credits: {} })
+    expect(textOf(cellOf(partial, 'credits'))).toContain('未查询')
+    const fresh = render({
+      ...weekly,
+      codex_credits: { balance: '0', fetched_at: Date.now() - 60_000 },
+    })
+    expect(textOf(cellOf(fresh, 'credits'))).toMatch(/0 积分.*1 分钟前/)
+    expect(textOf(cellOf(fresh, 'credits'))).not.toContain('待刷新')
+  })
+
+  it('混合表按数值排序，缺值在后，非 Codex 显示横线，列设置可以单独隐藏', () => {
+    const vms: Vm[] = [
+      { id: 'other', platform: 'anthropic', has_token: true },
+      {
+        ...weekly,
+        id: 'a',
+        codex_credits: { balance: '9' },
+        reset_credits: { available_count: 10 },
+      },
+      {
+        ...weekly,
+        id: 'b',
+        codex_credits: { balance: '180' },
+        reset_credits: { available_count: 0 },
+      },
+    ]
+    const sorted = (key: string) =>
+      html(<Table vms={vms} sort={[{ key, dir: -1 }]} />)
+    const credits = sorted('credits')
+    expect(textOf(credits)).toContain('Codex 积分')
+    expect(textOf(credits)).toContain('可用重置券')
+    const ids = (markup: string) =>
+      [...markup.matchAll(/data-vm-row="([^"]+)"/g)].map((m) => m[1])
+    expect(ids(credits)).toEqual(['b', 'a', 'other'])
+    expect(ids(sorted('resetCredits'))).toEqual(['a', 'b', 'other'])
+    for (const id of ['credits', 'resetCredits']) {
+      expect(textOf(`<div ${cellOf(credits, id, 'other')}`).trim()).toBe('—')
+      expect(headersOf(render({}, { scope: 'claude' }))).not.toContain(id)
+      expect(headersOf(render({}, { scope: 'gemini' }))).not.toContain(id)
+    }
+    const hidden = withStorage(
+      { [COL_HIDDEN_STORAGE_KEY]: '["credits"]' },
+      () => render(weekly, { scope: 'gpt' })
+    )
+    expect(headersOf(hidden)).not.toContain('credits')
+    expect(headersOf(hidden)).toContain('resetCredits')
+  })
+})
+
 describe('顶部态势', () => {
   it('names the Shanghai-calendar spend as Beijing time and counts a shared account once', () => {
     const vms: Vm[] = [
@@ -242,7 +368,7 @@ describe('顶部态势', () => {
     }))
     expect(
       html(<VmKpiBand vms={slots} kind='all' filter='all' onFilter={noop} />)
-    ).toContain('$1973.80')
+    ).toContain('$1,973.80')
   })
 
   const mixed: Vm[] = [
@@ -473,14 +599,29 @@ describe('VM table column layout', () => {
             render()
           )
         )
-      ).toEqual(DEFAULT_COL_ORDER)
+      ).toEqual(defaultColOrder('all'))
     }
   })
 
   it('默认收起四列，平台专属列的表头跟着平台走', () => {
-    expect(headersOf(render())).toEqual(
-      DEFAULT_COL_ORDER.filter((id) => !OPTIONAL_COLS.includes(id))
-    )
+    for (const scope of ['all', 'claude', 'gpt', 'gemini']) {
+      expect(headersOf(render({}, { scope }))).toEqual(
+        defaultColOrder(scope).filter((id) => !OPTIONAL_COLS.includes(id))
+      )
+    }
+    // OpenAI 的警告都在「模型降级」列，紧跟调度列，不用横向滚动。
+    expect(headersOf(render({}, { scope: 'gpt' })).slice(0, 4)).toEqual([
+      'sched',
+      'fable',
+      '5h',
+      '7d',
+    ])
+    expect(headersOf(render({}, { scope: 'claude' })).slice(0, 4)).toEqual([
+      'sched',
+      '5h',
+      '7d',
+      'health',
+    ])
     const label = (scope: string) =>
       render({}, { scope }).match(
         /data-col-id="fable"[^>]*><button[^>]*>([^<]+)</
@@ -570,18 +711,21 @@ describe('VM scheduling priority', () => {
   )
 
   it.each(['anthropic', 'openai'] as const)(
-    'shows and edits the same %s priority throughout the panel',
+    'keeps %s priority consistent across list, detail and editor',
     (platform) => {
       const vm: Vm = {
         id: 'vm-01',
         platform,
-        schedule_level: 8,
-        schedule_level_mode: 'manual',
+        schedule_level: platform === 'openai' ? 1 : 8,
+        schedule_level_mode: platform === 'openai' ? 'fixed' : 'manual',
         weight: 42,
       }
       const list = render(vm)
       expect(list).toContain('>调度 · 优先级<div role="separator"')
-      expect(cellOf(list, 'sched')).toContain('<b>P8</b> <small>手动</small>')
+      const label = platform === 'openai' ? '降智固定' : '手动'
+      expect(cellOf(list, 'sched')).toContain(
+        `<b>P${vm.schedule_level}</b> <small>${label}</small>`
+      )
       expect(list).not.toMatch(/等级|权重/)
 
       const detail = renderToStaticMarkup(
@@ -590,15 +734,44 @@ describe('VM scheduling priority', () => {
         </QueryClientProvider>
       )
       expect(detail).toContain('>调度优先级</span>')
-      expect(detail).toContain('>8 · 手动</span>')
+      expect(detail).toContain(`>${vm.schedule_level} · ${label}</span>`)
 
       const editor = renderToStaticMarkup(
         <QueryClientProvider client={new QueryClient()}>
           <VmSchedulingEditor vm={vm} />
         </QueryClientProvider>
       )
-      expect(editor).toContain('role="radiogroup" aria-label="调度优先级"')
-      expect(editor).toMatch(/role="radio" aria-checked="true"[^>]*>8</)
+      const priority = 'role="radiogroup" aria-label="调度优先级"'
+      if (platform === 'openai') {
+        expect(editor).not.toContain(priority)
+        expect(editor).toContain('降智固定为 1')
+        const draft = draftOf(vm)
+        draft.level = 10
+        draft.weight = { own: true, value: 17 }
+        expect(patchOf(vm, draft)).toEqual({ weight: 17 })
+      } else {
+        expect(editor).toContain(priority)
+        expect(editor).toMatch(/role="radio" aria-checked="true"[^>]*>8</)
+      }
+      const limits = renderToStaticMarkup(
+        <QueryClientProvider client={new QueryClient()}>
+          <VmSchedulingEditor
+            vm={{
+              ...vm,
+              max_primary_sessions: 100,
+              max_primary_sessions_override: true,
+            }}
+          />
+        </QueryClientProvider>
+      )
+      if (platform === 'openai') {
+        const input = limits.match(/<input[^>]*aria-label="主会话上限"[^>]*>/)
+        expect(input?.[0]).toContain('max="256"')
+        expect(input?.[0]).toContain('value="100"')
+      } else {
+        expect(limits).toMatch(/<select[^>]*aria-label="主会话上限"/)
+        expect(limits).not.toContain('<option value="21">')
+      }
     }
   )
 
@@ -695,7 +868,7 @@ describe('VM row interaction and health', () => {
       </QueryClientProvider>
     )
     expect(editor).toContain('控制每台 VM 的会话占位数')
-    expect(editor).toContain('已成功对话在空闲窗口内保持粘性占座')
+    expect(editor).toContain('只有正在执行的会话占位，结束后立即释放')
     expect(editor).toContain('跟随 · 6')
     expect(editor).toMatch(/<select[^>]*aria-label="每个主会话的子代理上限"/)
     expect(editor).toContain('<option value="20">20</option>')
@@ -785,6 +958,32 @@ describe('VM account column kernel label', () => {
     expect(drawer).toContain('已完成官方 Google 授权')
     expect(drawer).toContain('尚未拉取模型')
     expect(drawer).toContain('px-011f7746')
+  })
+
+  it('shows a disabled Gemini slot without a proxy as unbound', () => {
+    const vm = geminiSlot({
+      ...unavailableGemini,
+      id: 'gemini-unbound',
+      name: 'Gemini unbound',
+      auth_state: 'disabled',
+      schedule_state: 'off',
+      operator_disabled: true,
+      auth_method: 'oauth',
+      runtime_ready: false,
+      billing_ready: false,
+      kernel_version: null,
+      created_at: null,
+      updated_at: null,
+      models: [],
+      account: null,
+      proxy_id: null,
+      proxy_ready: false,
+    })
+    expect(vm.proxy).toBeUndefined()
+    expect(vm.proxy_configured).toBe(false)
+    const exit = cellOf(html(<Table vms={[vm]} />), 'exit', vm.id)
+    expect(exit).toContain('未绑定')
+    expect(exit).not.toContain('直连')
   })
 
   it('renders a Gemini slot proxy with the same chip as a normal slot', () => {
@@ -884,7 +1083,7 @@ describe('VM account column kernel label', () => {
       name: 'Pending Gemini',
       proxy_id: 'px-011f7746',
       auth_state: 'authorized',
-      auth_method: 'api_key',
+      auth_method: 'oauth',
       runtime_ready: false,
       billing_ready: false,
       kernel_version: '0.3.0',
@@ -941,7 +1140,6 @@ describe('VM account column kernel label', () => {
 
     const table = html(<Table vms={vms} />)
     expect(table.match(/role="switch"/g)).toHaveLength(vms.length)
-    expect(table).toContain('按量计费')
     expect(table).not.toContain('无效凭证')
 
     const drawer = (vm: Vm) => textOf(html(<Drawer vm={vm} />))
@@ -951,7 +1149,7 @@ describe('VM account column kernel label', () => {
     expect(drawer(failed)).toContain('最近连通测试失败')
     expect(drawer(failed)).toContain('Google 403：地区不受支持或账号受限')
     for (const vm of vms) {
-      expect(drawer(vm)).toContain('已配置 API Key')
+      expect(drawer(vm)).toContain('已完成官方 Google 授权')
       expect(drawer(vm)).toContain('已发现 1 个模型')
     }
     expect(drawer(verified)).toContain('gemini-2.5-pro')
@@ -1024,7 +1222,9 @@ describe('VM account column kernel label', () => {
     expect(identity).toContain('>account@example.com</button>')
     expect(identity).toContain('data-slot-code="vm-01"')
     expect(identity).toContain('Max')
-    expect(identity).toContain('>OAuth</span>')
+    // Claude 的 OAuth 授权实际按 Console 形式调用，界面写 Console。
+    expect(identity).toContain('>Console</span>')
+    expect(identity).not.toContain('OAuth')
     const instance = cellOf(markup, 'account')
     expect(instance).toContain('kvm')
     expect(instance).toContain('测试集群')
@@ -1036,8 +1236,13 @@ describe('VM account column kernel label', () => {
         render({ ...vm, credential_mode: 'setup-token', oauth_registration }),
         'id'
       )
-    expect(enrollment('oauth')).toContain('>OAuth</span>')
-    expect(enrollment('console')).toContain('>Console</span>')
+    for (const registration of ['oauth', 'console'] as const) {
+      expect(enrollment(registration)).toContain('>Console</span>')
+      expect(enrollment(registration)).not.toContain('OAuth')
+    }
+    expect(textOf(html(<Drawer vm={{ id: 'vm-01', ...vm }} />))).not.toContain(
+      'OAuth'
+    )
     const openai = withStorage(ALL_COLS, () =>
       render({ platform: 'openai', has_token: true })
     )
@@ -1079,7 +1284,7 @@ describe('VM list summary', () => {
     const table = html(<Table vms={vms} />)
     expect(cellOf(table, 'spend', 'slot-a')).toContain('$21.50')
     expect(cellOf(table, 'spend', 'slot-a')).toContain(
-      '单凭证全生命周期总消耗（按官方 API 列表价估算）'
+      '单凭证全生命周期累计实扣'
     )
     expect(cellOf(table, 'spend', 'slot-c')).toContain('$4.25')
     expect(cellOf(table, 'spend', 'slot-c')).toContain('凭证全生命周期统计')
@@ -1178,11 +1383,50 @@ describe('VM list summary', () => {
         'inflight'
       )
     expect(cell({ inflight: 1, max_concurrency: 4 })).toMatch(
-      /title="当前执行中请求 1\/4">1</
+      /title="当前执行中请求 1\/4">1\/4</
     )
     expect(cell({ inflight: 0, max_concurrency: 1 })).toContain('请求 0/1')
     expect(cell({ inflight: 2 })).toContain('请求 2/不限')
-    expect(cell({ inflight: 3, max_concurrency: 2 })).toMatch(/请求 3\/2">3</)
+    expect(cell({ inflight: 3, max_concurrency: 2 })).toMatch(
+      /请求 3\/2">3\/2</
+    )
+    expect(
+      cell({
+        inflight: 2,
+        max_concurrency: 2,
+        sticky_overflow: 3,
+        sticky_overflow_usable: 0,
+        sticky_overflow_limit: 'kernel_capacity',
+      })
+    ).toContain('请求 2/2；老会话可超出 0/3，本机内核放不下')
+    expect(
+      cell({
+        inflight: 5,
+        max_concurrency: 8,
+        effective_max_concurrency: 5,
+        sticky_overflow: 3,
+        sticky_overflow_usable: 0,
+        sticky_overflow_limit: 'kernel_not_reloaded',
+      })
+    ).toContain(
+      '请求 5/5；设置为 8，运行中的内核现在最多 5；老会话可超出 0/3，内核重载后生效'
+    )
+    const google = geminiSlot({
+      id: 'gem-1',
+      name: 'gem-1',
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      models: [],
+      inflight: 2,
+      max_concurrency: 4,
+      effective_max_concurrency: 2,
+      sticky_overflow: 1,
+      sticky_overflow_usable: 0,
+      sticky_overflow_limit: 'kernel_not_reloaded',
+    } as unknown as Parameters<typeof geminiSlot>[0])
+    expect(html(<Table vms={[google]} />)).toContain(
+      '请求 2/2；设置为 4，运行中的内核现在最多 2；老会话可超出 0/1，宿主未更新或上限未应用'
+    )
   })
 })
 
@@ -1497,6 +1741,9 @@ describe('Gemini VM page full UI alignment', () => {
       expect(view).not.toMatch(/剩余 \d+%/)
       expect(view).not.toContain('class="ve-tr"')
     }
+    expect(html(<Drawer vm={apiKeySlot} />)).toContain(
+      'API Key（已停用，请改用 API 渠道）'
+    )
   })
 
   it('renders Gemini scheduling switch, priority badge, restriction, paused, and owner states', () => {
@@ -1825,6 +2072,7 @@ describe('VM table first-column resize and Gemini presentation', () => {
     )
     expect(apiKey).toContain('API Key')
     expect(apiKey).toContain('>按量计费<')
+    expect(apiKey).toContain('已停用，请改用 API 渠道')
     expect(apiKey).not.toContain('遥测')
     expect(apiKey).not.toContain('不适用')
 
@@ -3474,7 +3722,7 @@ describe('状态、额度与占位', () => {
     expect(normalTip).not.toContain('生图')
   })
 
-  it('降级徽章在调度列里，不用横向滚动就能看到，手动关掉的也不变淡', () => {
+  it('OpenAI 的降级徽章和原因都在「模型降级」列，调度列不再出现，手动关掉的也不变淡', () => {
     const vm: Vm = {
       id: 'vm-cx-sched',
       platform: 'openai',
@@ -3485,11 +3733,21 @@ describe('状态、额度与占位', () => {
         status: 'degraded',
         consecutive_degraded: 1,
         degraded_threshold: 3,
+        detection_source: 'audio_probe',
+        last_probe_detail: '400/AUDIO_REJECT (120ms)',
       },
     }
-    const cell = cellOf(html(<Table vms={[vm]} />), 'sched', vm.id)
-    expect(cell).toContain('role="switch"')
+    const table = html(<Table vms={[vm]} scope='gpt' />)
+    const sched = cellOf(table, 'sched', vm.id)
+    expect(sched).toContain('role="switch"')
+    expect(sched).toContain('data-slot-kernel="Codex Rust"')
+    expect(sched).not.toContain('data-openai-degradation')
+    expect(sched).not.toContain('data-secondary-status')
+    const cell = cellOf(table, 'fable', vm.id)
     expect(cell).toContain('data-openai-degradation="degraded"')
+    expect(textOf(cell)).toContain(
+      '仍在接单 · 音频探针 · 400/AUDIO_REJECT (120ms)'
+    )
     expect(html(<Brief vms={[vm]} />)).toContain(
       'data-openai-degradation="degraded"'
     )
@@ -3508,13 +3766,35 @@ describe('状态、额度与占位', () => {
       },
     }
     for (const view of [
-      cellOf(html(<Table vms={[off]} />), 'sched', off.id),
+      cellOf(html(<Table vms={[off]} />), 'fable', off.id),
       html(<Brief vms={[off]} />),
     ]) {
       expect(view).toContain('data-openai-degradation="restricted"')
       expect(view).toContain('生图可用')
       expect(view).not.toMatch(/class="[^"]*(?:^| )opacity-50/)
     }
+    // 和降级无关的停用、冷却原因也在这一列。
+    expect(
+      textOf(cellOf(html(<Table vms={[off]} />), 'fable', off.id))
+    ).toContain('已手动暂停调度')
+    const cooling: Vm = {
+      id: 'vm-cx-429',
+      platform: 'openai',
+      has_token: true,
+      schedulable: true,
+      availability_state: 'available',
+      restricted: true,
+      schedule_state: 'restricted',
+      restriction_reason: 'rate_limit',
+      restriction_text: '上游限流 429',
+      openai_degradation: { status: 'normal', consecutive_degraded: 0 },
+    }
+    const cooled = html(<Table vms={[cooling]} scope='gpt' />)
+    const why = cellOf(cooled, 'fable', cooling.id).match(
+      /<span data-secondary-status=""[^>]*>([^<]+)</
+    )?.[1]
+    expect(why).toBeTruthy()
+    expect(textOf(cellOf(cooled, 'sched', cooling.id))).not.toContain(why!)
     // 抽屉里写全信号数和生图密钥。
     const drawer = textOf(html(<Drawer vm={off} />))
     expect(drawer).toContain('3/3')
@@ -3611,16 +3891,24 @@ describe('状态、额度与占位', () => {
     const both = [cappedCodex, uncappedCodex]
     const table = html(<Table vms={both} />)
     const seats = (id: string) => cellOf(table, 'seats', id)
-    expect(seats('vm-cx-occ-1')).toContain('>2/6<')
-    expect(seats('vm-cx-occ-1')).toContain('会话占用 2/6 · 请求中 1/4')
+    expect(seats('vm-cx-occ-1')).toContain('>1/6<')
+    expect(seats('vm-cx-occ-1')).toContain('会话占用 1/6 · 请求中 1/4')
     expect(seats('vm-cx-occ-2')).toContain('>2/不限<')
     expect(cellOf(table, 'inflight', 'vm-cx-occ-2')).toContain(
       '当前执行中请求 3/4'
     )
 
+    expect(
+      html(
+        <VmSchedulingBlock
+          vm={{ ...cappedCodex, effective_max_concurrency: 3 }}
+        />
+      )
+    ).toContain('>1/3<')
+
     const schedHtml = html(<VmSchedulingBlock vm={cappedCodex} />)
     expect(schedHtml).toContain('会话占用')
-    expect(schedHtml).toContain('2/6')
+    expect(schedHtml).toContain('1/6')
     expect(schedHtml).toContain('sess-cod…0001')
     expect(schedHtml).toContain('sess-cod…0002')
     expect(schedHtml).toContain('在线 1 · 保留中 1')
@@ -3628,12 +3916,12 @@ describe('状态、额度与占位', () => {
     expect(schedHtml).toContain('每个主会话的子代理上限')
 
     const list = textOf(html(<Brief vms={both} />))
-    expect(list).toMatch(/会话占用\s+2\/6/)
+    expect(list).toMatch(/会话占用\s+1\/6/)
     expect(list).toMatch(/会话占用\s+2\/不限/)
     expect(list).toMatch(/排队\s+1/)
 
     expect(html(<Drawer vm={cappedCodex} />)).toContain(
-      '会话占用 2/6 · 请求中 1 · 排队 1'
+      '会话占用 1/6 · 请求中 1 · 排队 1'
     )
   })
 

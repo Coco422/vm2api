@@ -1,6 +1,7 @@
 import { CORE_ROLES, extensionForRole, extensions } from '@/extensions/registry'
 import type { WebExtension } from '@/extensions/types'
 import type { FileRoutesById } from '@/routeTree.gen'
+import { isMobileViewport } from '@/lib/mobile-viewport'
 
 export type ViewId =
   | 'overview'
@@ -43,7 +44,7 @@ export const VIEW_TITLES: Record<ViewId, string> = {
   risk: '风险审计',
   system: 'system提示词',
   keys: '密钥',
-  api: 'API',
+  api: 'API 渠道',
   anthropic: 'Anthropic',
   logs: '日志',
   statistics: '统计',
@@ -58,7 +59,7 @@ export const VIEW_TITLES: Record<ViewId, string> = {
 // 监控组四页的职责边界，避免同一块数据在多页重复出现。
 export const VIEW_DESCRIPTIONS: Partial<Record<ViewId, string>> = {
   overview: '集群健康、账号可用性与近 1 小时服务质量',
-  statistics: '今日与历史的请求、费用、Token 和缓存；租户按个人归属查看',
+  statistics: '今日与历史的请求、费用、Token 和缓存；租户可按每台可用 VM 查看',
   logs: '逐条请求记录，支持筛选、导出与查看详情',
   lifecycles: '每个账号从上号到下线的记录',
 }
@@ -80,15 +81,18 @@ export const ROUTE_VIEWS = {
   '/': null,
   // 账号安全（两步验证）对任何已登录账号开放，不受角色视图限制。
   '/account': null,
+  // 手机版的「待办」和「更多」。待办的数据全部来自虚拟机列表，权限跟着它走。
+  '/todo': 'vm',
+  '/more': null,
   '/overview': 'overview',
   '/statistics': 'statistics',
-  '/global-statistics': 'statistics',
   '/logs': 'logs',
   '/cluster': 'cluster',
   '/machines': 'machines',
   '/vm': 'vm',
-  // Lifecycle administration follows the tenant management allowlist.
-  '/lifecycles': 'users',
+  // 账号生命周期是独立视图（admin / super / user，租户后端按归属隔离）。后端还没有单独
+  // 下发它，normalizeMeViews 让它跟随 `vm`；扩展可以按自己的角色收紧。
+  '/lifecycles': 'lifecycles',
   '/import': 'import',
   '/pools': 'pools',
   '/specs': 'specs',
@@ -119,6 +123,13 @@ export function canonicalPath(path: string): string {
     .replace(/\/{2,}/g, '/')
   const trimmed = bare.replace(/\/+$/, '')
   return trimmed.startsWith('/') ? trimmed || '/' : `/${trimmed}`
+}
+
+/** 进控制台先到哪一页：手机是待办，电脑是总览。没有权限时由路由守卫改去能看的页面。 */
+export function consoleEntry(
+  mobile = isMobileViewport()
+): '/todo' | '/overview' {
+  return mobile ? '/todo' : '/overview'
 }
 
 /** `undefined` = not a console page (left to the not-found route). */

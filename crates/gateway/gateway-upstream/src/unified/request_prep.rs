@@ -1,21 +1,23 @@
 //! Request preparation, scheduler identity, model/pool routing, prompt/cache policy, sanitizer prefix caching, and channel resolution.
 
+mod agent_summary;
+
 use super::{
     AnthropicSanitizerConfig, ApiEndpointRecord, ApiKeyAuthRecord, Arc, AttemptDraft, BTreeMap,
     BuildSegmentRecordInput, Bytes, CanonicalStreamError, ClientOrigin, ClientSystemPolicy,
-    CodexKernelOptions, CodexPreSanitizer, CompactString, ConfiguredAnthropicPreSanitizer,
-    DirectiveOrigin, DirectivePos, DirectiveRole, FlatBlock, FlatItem, FlatToolDef, FlatUsage,
-    FleetSnapshotStore, GatewayStreamResponse, GeminiWafConfig, GeminiWafPreSanitizer,
-    GoogleAiPlanConfig, GoogleAiPlanDefaultTransport, GoogleAiPlanTransportMode, HeaderMap,
-    HealthProbeProtocol, InboundEndpointKind, ModelFamily, Mutex, NO_ELIGIBLE_NODE_SENTINEL,
-    NativeRedactor, NodeKey, NodeType, OfficialCcOriginTier, PersonaHideConfig,
-    PlatformPreSanitizer, PoolId, PreparePrefixRequest, PreparedSanitizerPrefix, PromptMaskMode,
-    PromptPolicySource, ProtoCacheTtl, RedactorConfig, ReminderWrapper, RenderedClientResponse,
-    ResolvedPromptPolicy, SanitizerChannel, SanitizerPrefixCommit, SchedulerEngine,
-    SessionIdentityInput, SlotContext, SystemDirective, SystemPromptMode, TargetChannel, Value,
-    WireProtocol, compute_policy_digest, compute_segment_digest, is_google_ai_plan_model,
-    is_official_auxiliary_request, is_session_side_call, materialize_cached_segment,
-    normalize_frozen_gemini_preset, parse_gemini_endpoint_path, proto_is_count_tokens_enabled,
+    CodexKernelOptions, CodexPreSanitizer, CompactString, DirectiveOrigin, DirectivePos,
+    DirectiveRole, FlatBlock, FlatItem, FlatToolDef, FlatUsage, FleetSnapshotStore,
+    GatewayStreamResponse, GeminiWafConfig, GeminiWafPreSanitizer, GoogleAiPlanConfig,
+    GoogleAiPlanDefaultTransport, GoogleAiPlanTransportMode, HeaderMap, HealthProbeProtocol,
+    InboundEndpointKind, ModelFamily, Mutex, NO_ELIGIBLE_NODE_SENTINEL, NativeRedactor, NodeKey,
+    NodeType, OfficialCcOriginTier, PersonaHideConfig, PlatformPreSanitizer, PoolId,
+    PreparePrefixRequest, PreparedSanitizerPrefix, PromptMaskMode, PromptPolicySource,
+    ProtoCacheTtl, RedactorConfig, ReminderWrapper, RenderedClientResponse, ResolvedPromptPolicy,
+    SanitizerChannel, SanitizerPrefixCommit, SchedulerEngine, SessionIdentityInput, SlotContext,
+    SystemDirective, SystemPromptMode, TargetChannel, Value, WireProtocol, compute_policy_digest,
+    compute_segment_digest, is_google_ai_plan_model, is_official_auxiliary_request,
+    is_session_side_call, materialize_cached_segment, normalize_frozen_gemini_preset,
+    parse_gemini_endpoint_path, proto_is_count_tokens_enabled,
     resolve_scheduler_session_identity_with_model, resolve_upstream_pool,
 };
 
@@ -29,6 +31,13 @@ pub(super) struct UnifiedSchedulerIdentityResolution {
     pub(super) is_ephemeral_probe: bool,
     pub(super) has_stable_session: bool,
     pub(super) is_auxiliary_or_side_call: bool,
+}
+
+/// Background prompt a verified Claude Code sends by itself; its refusal must not be written back.
+pub(super) fn is_verified_client_background(body: &Value, verified: bool) -> bool {
+    verified
+        && (agent_summary::is_action_summary(body)
+            || gateway_risk::vm2_engine::client_background_template_of_json(body).is_some())
 }
 
 pub(super) fn resolve_unified_scheduler_identity(
@@ -96,6 +105,18 @@ pub(super) fn resolve_unified_scheduler_identity(
     // `SessionGate` FIFO serialization (matching Node `handle-protocol.mjs` / `sticky-router.mjs`)
     // so concurrent title/compaction/WebFetch/summary calls never time out behind a long main turn.
     let is_explicit_cache = resolved.session_id_source.as_deref() == Some("explicit_cache");
+    if ctx.endpoint_kind == InboundEndpointKind::AnthropicMessages
+        && !is_explicit_cache
+        && agent_summary::is_progress_label(
+            &ctx.headers,
+            inbound_body_json,
+            facts.client_origin.is_verified_official_cc(),
+        )
+    {
+        // A fresh ephemeral ID keeps the label out of the parent's FIFO and
+        // off its seat. Keep the verified parent ID to follow its account.
+        resolved.session_id_source = Some(CompactString::const_new("summary_fork"));
+    }
     let has_auxiliary_class_header = facts.client_origin.is_verified_official_cc()
         && ctx
             .headers
@@ -201,63 +222,6 @@ pub(super) fn draft_has_video(draft: &AttemptDraft) -> bool {
     })
 }
 
-/// Enabled target platform mask passed from `gateway-bin` (`KIN_RUST_DATAPLANE_PLATFORMS`).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct EnabledTargetPlatforms {
-    pub anthropic: bool,
-    pub codex: bool,
-    pub gemini: bool,
-    pub api: bool,
-}
-
-impl EnabledTargetPlatforms {
-    pub const fn all() -> Self {
-        Self {
-            anthropic: true,
-            codex: true,
-            gemini: true,
-            api: true,
-        }
-    }
-
-    pub fn allows_family_or_api(&self, family: ModelFamily, has_api_candidate: bool) -> bool {
-        let oauth_ok = match family {
-            ModelFamily::Claude => self.anthropic,
-            ModelFamily::Openai => self.codex,
-            ModelFamily::Gemini => self.gemini,
-            ModelFamily::Other => self.anthropic || self.codex || self.gemini || self.api,
-        };
-        oauth_ok || (has_api_candidate && self.api)
-    }
-
-    pub fn allows_node_type(&self, nt: NodeType) -> bool {
-        match nt {
-            NodeType::ClaudeVm => self.anthropic,
-            NodeType::CodexVm => self.codex,
-            NodeType::GeminiEnv => self.gemini,
-            NodeType::ApiEndpoint => self.api,
-        }
-    }
-
-    /// Evaluates whether the concrete target channel is enabled in `KIN_RUST_DATAPLANE_PLATFORMS`.
-    /// Enabling `anthropic` automatically covers `ApiDirect(Anthropic)`, `codex` covers
-    /// `ApiDirect(OpenAiChat | OpenAiResponses)`, `gemini` covers `ApiDirect(Gemini)`, and
-    /// `api` explicitly covers all three `ApiDirect` protocols.
-    pub fn allows_target_channel(&self, channel: TargetChannel) -> bool {
-        match channel {
-            TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm => self.anthropic,
-            TargetChannel::CodexOAuth => self.codex,
-            TargetChannel::GeminiCrag => self.gemini,
-            TargetChannel::GoogleAiPlan => true,
-            TargetChannel::ApiDirect(WireProtocol::Anthropic) => self.api || self.anthropic,
-            TargetChannel::ApiDirect(WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses) => {
-                self.api || self.codex
-            }
-            TargetChannel::ApiDirect(WireProtocol::Gemini) => self.api || self.gemini,
-        }
-    }
-}
-
 /// Explicit request-level override for Gemini transport selection (standalone access point
 /// `/v1/google-ai-plan/*` or optional `x-vm2api-gemini-transport` header).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -306,7 +270,6 @@ pub struct UnifiedRequestContext {
     pub api_key: ApiKeyAuthRecord,
     pub client_ip: Option<CompactString>,
     pub device_id: Option<CompactString>,
-    pub enabled_platforms: EnabledTargetPlatforms,
 }
 
 impl UnifiedRequestContext {
@@ -323,7 +286,7 @@ impl UnifiedRequestContext {
 /// Outcome of `FailoverRunner::execute_unified`.
 #[derive(Debug)]
 pub enum UnifiedExecutionOutcome {
-    /// Target platform is disabled in `KIN_RUST_DATAPLANE_PLATFORMS`; caller should proxy to Node.
+    /// An extension handed this request to another node (`KeyScopeOverlay::delegate_to_node`).
     FallbackToNode,
     /// Immediate HTTP JSON response (e.g. non-streaming completion, count_tokens, or localized error).
     Immediate(RenderedClientResponse),
@@ -532,6 +495,40 @@ pub(super) fn pool_chain_supports_model_family(
         }
         cur = next_pool;
     }
+}
+
+/// Which kinds of node the origin pool and its fallbacks hold for a Gemini request:
+/// `(Google accounts, anything else)`. `allowed` empty = no restriction.
+pub(super) fn pool_chain_gemini_backends(
+    snap: &scheduler_core::snapshot::IndexedSnapshot,
+    origin_pool_id: &str,
+    scope: &scheduler_proto::ApiKeyScope,
+    allowed: &[NodeKey],
+    serves: &dyn Fn(&NodeKey) -> bool,
+) -> (bool, bool) {
+    let (mut accounts, mut others) = (false, false);
+    let mut visited: Vec<&str> = Vec::with_capacity(3);
+    let mut next = snap.resolve_authorized_pool(origin_pool_id, scope).ok();
+    while let Some(pool) = next {
+        visited.push(pool.id.as_str());
+        for m in pool.members.iter().filter(|m| m.enabled) {
+            if !allowed.is_empty() && !allowed.contains(&m.node_key) {
+                continue;
+            }
+            if m.node_type == NodeType::GeminiEnv {
+                accounts = true;
+            } else {
+                others = others || serves(&m.node_key);
+            }
+        }
+        next = pool
+            .fallback_pool_id
+            .as_deref()
+            .filter(|id| visited.len() < 3 && !visited.contains(id))
+            .and_then(|id| snap.resolve_authorized_pool(id, scope).ok())
+            .filter(|to| snap.fallback_prompt_allowed(pool, to));
+    }
+    (accounts, others)
 }
 
 pub(super) fn api_endpoint_matches_request(
@@ -833,14 +830,10 @@ pub(crate) fn session_affinity_first_enabled(routing_raw: &Value) -> bool {
 }
 
 pub(super) fn eager_tool_streaming_enabled(routing_raw: &Value) -> bool {
-    ["failover", "compatibility"]
-        .into_iter()
-        .find_map(|section| {
-            routing_raw
-                .get(section)?
-                .get("eager_tool_streaming")?
-                .as_bool()
-        })
+    routing_raw
+        .get("failover")
+        .and_then(|f| f.get("eager_tool_streaming"))
+        .and_then(Value::as_bool)
         .unwrap_or(true)
 }
 
@@ -982,6 +975,9 @@ pub(crate) fn resolve_gemini_model_group(
 }
 
 pub(super) fn estimate_str_tokens_cjk_aware(s: &str) -> u64 {
+    if s.is_ascii() {
+        return (s.len() as u64).div_ceil(3);
+    }
     let mut cjk = 0u64;
     let mut non_cjk_bytes = 0u64;
     for ch in s.chars() {
@@ -997,6 +993,19 @@ pub(super) fn estimate_str_tokens_cjk_aware(s: &str) -> u64 {
         }
     }
     cjk + non_cjk_bytes.div_ceil(3)
+}
+
+#[test]
+fn large_prompt_estimate_preserves_rounding_and_mixed_text() {
+    for n in [0, 1, 2, 3, 399_999, 400_000, 400_001] {
+        let mut text = "a".repeat(n);
+        assert_eq!(estimate_str_tokens_cjk_aware(&text), (n as u64).div_ceil(3));
+        text.push_str("中あ한🦀");
+        assert_eq!(
+            estimate_str_tokens_cjk_aware(&text),
+            3 + (n as u64 + 4).div_ceil(3)
+        );
+    }
 }
 
 pub(super) fn estimate_value_tokens(v: &Value) -> u64 {
@@ -1129,6 +1138,40 @@ pub fn classify_model_family_for_request(
     _routing_raw: &Value,
 ) -> Option<(ModelFamily, &'static str)> {
     classify_model_family_and_virtual_pool(endpoint_kind, model)
+}
+
+pub fn request_vendor(
+    endpoint: &InboundEndpointKind,
+    model: &str,
+    key: &ApiKeyAuthRecord,
+    fleet: &dyn FleetSnapshotStore,
+) -> &'static str {
+    let bound = bound_api_family(key, fleet);
+    let family = bound
+        .or_else(|| classify_model_family_and_virtual_pool(endpoint, model).map(|p| p.0))
+        .unwrap_or(ModelFamily::Other);
+    vendor_for_family(family, endpoint.wire_protocol())
+}
+
+pub(super) fn bound_api_family(
+    key: &ApiKeyAuthRecord,
+    fleet: &dyn FleetSnapshotStore,
+) -> Option<ModelFamily> {
+    if key.effective_category() != "api" {
+        return None;
+    }
+    let ids = key.constrained_endpoint_pins()?;
+    let [id] = ids.as_slice() else { return None };
+    let ep = fleet.get_api_endpoint(id.strip_prefix("api_endpoint:").unwrap_or(id))?;
+    api_endpoint_protocol_family(&ep.protocol)
+}
+
+pub(super) fn vendor_for_family(family: ModelFamily, protocol: WireProtocol) -> &'static str {
+    match effective_target_model_family(family, Some(protocol)) {
+        Some(ModelFamily::Gemini) => "google",
+        Some(ModelFamily::Openai) => "openai",
+        _ => "anthropic",
+    }
 }
 
 pub fn build_redactor_from_routing(routing: &Value) -> (bool, NativeRedactor) {
@@ -1307,25 +1350,8 @@ pub(crate) fn codex_kernel_options_from_routing(routing_raw: &Value) -> CodexKer
         .filter(|v| v.is_object())
         .unwrap_or(routing_raw);
     let codex = root.get("codex");
-    let ws_off = root
-        .get("websocket")
-        .and_then(|w| w.get("enabled"))
-        .and_then(Value::as_bool)
-        == Some(false);
-    let codex_ws_off = codex
-        .and_then(|c| c.get("websocket"))
-        .and_then(|w| w.get("enabled"))
-        .and_then(Value::as_bool)
-        == Some(false);
-    let explicit_http = codex
-        .and_then(|c| c.get("upstream_transport"))
-        .and_then(Value::as_str)
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case("http"));
-    let upstream_transport = if ws_off || codex_ws_off || explicit_http {
-        "http".to_owned()
-    } else {
-        "prefer_websocket".to_owned()
-    };
+    let upstream_transport =
+        gateway_proto::resolve_codex_upstream_transport(routing_raw).to_owned();
     let user_agent = codex
         .and_then(|c| c.get("user_agent"))
         .and_then(Value::as_str)
@@ -1416,25 +1442,16 @@ pub(super) fn resolve_risk_session_id(
     if let Some(s) = facts_session.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(CompactString::from(s));
     }
-    [
-        "x-claude-code-session-id",
-        "x-session-id",
-        "x-conversation-id",
-        "x-opencode-session",
-        "x-opencode-session-id",
-        "session-id",
-        "session_id",
-        "thread-id",
-    ]
-    .iter()
-    .find_map(|hdr| {
-        headers
-            .get(*hdr)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(CompactString::from)
-    })
+    gateway_proto::session_identity::CALLER_SESSION_HEADER_KEYS
+        .iter()
+        .find_map(|hdr| {
+            headers
+                .get(*hdr)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(CompactString::from)
+        })
 }
 
 pub fn is_panel_diagnostics_request(api_key: &ApiKeyAuthRecord, headers: &HeaderMap) -> bool {
@@ -1926,8 +1943,9 @@ pub(super) fn make_pool_custom_directive(text: &str) -> SystemDirective {
     }
 }
 
-/// Propagate `acp_policy` and `acp_admission_v1` / `acp_custom_agent_v1` /
-/// `target_protocol_capabilities` into `AttemptDraft.passthrough().extra_fields` for
+/// Propagate `acp_policy` and `acp_admission_v1` / `acp_custom_agent_v1` / `native_pdf_v1` /
+/// `native_pdf_runtime_ready` / `target_protocol_capabilities` into
+/// `AttemptDraft.passthrough().extra_fields` for
 /// `GeminiCrag` / WAF.
 ///
 /// Precedence per flag: explicit `routing.json` value (including an explicit `false`) wins,
@@ -2057,6 +2075,44 @@ pub(super) fn populate_acp_extra_fields(
         .or_else(|| cap_list_has_custom_agent.then_some(true))
         .or_else(|| worker_caps.and_then(|c| c.acp_custom_agent_v1));
 
+    let cap_list_has_native_pdf = routing_raw
+        .get("capabilities")
+        .or_else(|| gemini_obj.and_then(|g| g.get("capabilities")))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .any(|s| s.trim() == "native_pdf_v1")
+        });
+    let native_pdf = caps_obj
+        .as_ref()
+        .and_then(|c| c.get("native_pdf_v1"))
+        .and_then(Value::as_bool)
+        .or_else(|| routing_raw.get("native_pdf_v1").and_then(Value::as_bool))
+        .or_else(|| cap_list_has_native_pdf.then_some(true))
+        .or_else(|| worker_caps.and_then(|c| c.native_pdf_v1));
+
+    let cap_list_has_native_pdf_runtime_ready = routing_raw
+        .get("capabilities")
+        .or_else(|| gemini_obj.and_then(|g| g.get("capabilities")))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .any(|s| s.trim() == "native_pdf_runtime_ready")
+        });
+    let native_pdf_runtime_ready = caps_obj
+        .as_ref()
+        .and_then(|c| c.get("native_pdf_runtime_ready"))
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            routing_raw
+                .get("native_pdf_runtime_ready")
+                .and_then(Value::as_bool)
+        })
+        .or_else(|| cap_list_has_native_pdf_runtime_ready.then_some(true))
+        .or_else(|| worker_caps.and_then(|c| c.native_pdf_runtime_ready));
+
     let mut merged_caps = caps_obj;
     if let Some(supported) = acp_admission {
         extra.insert("acp_admission_v1".to_owned(), Value::Bool(supported));
@@ -2067,6 +2123,16 @@ pub(super) fn populate_acp_extra_fields(
         extra.insert("acp_custom_agent_v1".to_owned(), Value::Bool(supported));
         let map = merged_caps.get_or_insert_with(Default::default);
         map.insert("acp_custom_agent_v1".to_owned(), Value::Bool(supported));
+    }
+    if let Some(supported) = native_pdf {
+        extra.insert("native_pdf_v1".to_owned(), Value::Bool(supported));
+        let map = merged_caps.get_or_insert_with(Default::default);
+        map.insert("native_pdf_v1".to_owned(), Value::Bool(supported));
+    }
+    if let Some(ready) = native_pdf_runtime_ready {
+        extra.insert("native_pdf_runtime_ready".to_owned(), Value::Bool(ready));
+        let map = merged_caps.get_or_insert_with(Default::default);
+        map.insert("native_pdf_runtime_ready".to_owned(), Value::Bool(ready));
     }
     if let Some(caps) = merged_caps {
         extra.insert(
@@ -2251,10 +2317,7 @@ pub(super) fn resolve_proto_cache_ttl(draft: &AttemptDraft, routing_raw: &Value)
     }
 }
 
-pub(super) fn effective_api_direct_cache_ttl(
-    payload: &gateway_platform::api_direct::AnthropicApiDirectPayload,
-    fallback: ProtoCacheTtl,
-) -> ProtoCacheTtl {
+pub(super) fn effective_api_direct_cache_ttl(payload: &Value) -> ProtoCacheTtl {
     let mut saw_1h = false;
     let mut saw_5m = false;
     let mut inspect = |cc: Option<&Value>| {
@@ -2263,35 +2326,36 @@ pub(super) fn effective_api_direct_cache_ttl(
         };
         match obj.get("ttl").and_then(Value::as_str).map(str::trim) {
             Some("1h") => saw_1h = true,
-            Some("5m") => saw_5m = true,
-            _ => {}
+            _ => saw_5m = true,
         }
     };
-    if let Some(tools) = &payload.tools {
+    if let Some(tools) = payload.get("tools").and_then(Value::as_array) {
         for t in tools {
             inspect(t.get("cache_control"));
         }
     }
-    if let Some(system) = &payload.system {
+    if let Some(system) = payload.get("system").and_then(Value::as_array) {
         for s in system {
             inspect(s.get("cache_control"));
         }
     }
-    for msg in &payload.messages {
-        inspect(msg.get("cache_control"));
-        if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
-            for b in blocks {
-                inspect(b.get("cache_control"));
+    if let Some(messages) = payload.get("messages").and_then(Value::as_array) {
+        for msg in messages {
+            inspect(msg.get("cache_control"));
+            if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+                for b in blocks {
+                    inspect(b.get("cache_control"));
+                }
             }
         }
     }
-    inspect(payload.cache_control.as_ref());
-    if saw_1h {
+    inspect(payload.get("cache_control"));
+    if saw_1h && !saw_5m {
         ProtoCacheTtl::OneHour
-    } else if saw_5m {
-        ProtoCacheTtl::FiveMin
     } else {
-        fallback
+        // A missing or mixed TTL cannot be charged as 1h when upstream only returns
+        // aggregate cache-creation tokens. Anthropic's documented default is 5m.
+        ProtoCacheTtl::FiveMin
     }
 }
 
@@ -2375,20 +2439,53 @@ pub(super) fn run_sanitizer_with_prefix_cache(
                     } else {
                         String::new()
                     };
-                    let signature_tag = if anthropic_cfg.preserve_thinking_signatures {
-                        ":keep-sig"
+                    let signature_tag = match anthropic_cfg.thinking_signature_policy(slot_ctx) {
+                        gateway_sanitize::anthropic::ThinkingSignaturePolicy::PreserveAll => {
+                            ":keep-sig"
+                        }
+                        gateway_sanitize::anthropic::ThinkingSignaturePolicy::PreserveTargetAccountOnly => {
+                            ":own-sig"
+                        }
+                        gateway_sanitize::anthropic::ThinkingSignaturePolicy::StripAll => {
+                            ":strip-sig"
+                        }
+                    };
+                    let replace_tag = if anthropic_cfg.should_replace_thinking_signatures(slot_ctx)
+                    {
+                        ":replace-sig"
                     } else {
-                        ":strip-sig"
+                        ""
                     };
                     format!(
-                        "{key_scope}:{}:{}:{seed}{pur_tag}{rg_tag}{signature_tag}",
+                        "{key_scope}:{}:{}:{seed}{pur_tag}{rg_tag}{signature_tag}{replace_tag}",
                         slot_ctx.slot_id, slot_ctx.account_id
                     )
                 })
                 .unwrap_or_default();
-            let pol_digest = serde_json::to_value(anthropic_cfg)
-                .map(|v| compute_policy_digest(&v))
-                .unwrap_or_default();
+            let mut pol_val = anthropic_cfg.prefix_cache_policy_value();
+            if let Some(obj) = pol_val.as_object_mut() {
+                let brand_scrub_eligible =
+                    gateway_sanitize::anthropic::is_anthropic_managed_slot(slot_ctx)
+                        && gateway_sanitize::anthropic::draft_targets_anthropic_model(draft)
+                        && !slot_ctx.is_exempt_official_cc_passthrough();
+                obj.insert(
+                    "anthropic_brand_scrub_eligible".to_owned(),
+                    Value::Bool(brand_scrub_eligible),
+                );
+                obj.insert(
+                    "home_path_unify".to_owned(),
+                    Value::Bool(slot_ctx.home_path_unify),
+                );
+                if slot_ctx.home_path_unify {
+                    let target =
+                        gateway_sanitize::home_path_unify::SlotHomeTarget::resolve(slot_ctx);
+                    obj.insert(
+                        "home_path_slot_target".to_owned(),
+                        Value::String(target.native),
+                    );
+                }
+            }
+            let pol_digest = compute_policy_digest(&pol_val);
             Some((ch, "anthropic", scoped_key, pol_digest))
         }
         TargetChannel::GeminiCrag | TargetChannel::ApiDirect(WireProtocol::Gemini) => {
@@ -2430,14 +2527,27 @@ pub(super) fn run_sanitizer_with_prefix_cache(
             // WAF output (host-tag deconfliction / custom agent), so they must key the policy digest.
             let pol_digest = serde_json::to_value(gemini_cfg)
                 .map(|mut v| {
-                    if let (Some(obj), Some(caps)) = (
-                        v.as_object_mut(),
-                        draft
+                    if let Some(obj) = v.as_object_mut() {
+                        if let Some(caps) = draft
                             .passthrough()
                             .extra_fields
-                            .get("target_protocol_capabilities"),
-                    ) {
-                        obj.insert("__target_protocol_capabilities".to_owned(), caps.clone());
+                            .get("target_protocol_capabilities")
+                        {
+                            obj.insert("__target_protocol_capabilities".to_owned(), caps.clone());
+                        }
+                        obj.insert(
+                            "__home_path_unify".to_owned(),
+                            Value::Bool(slot_ctx.home_path_unify),
+                        );
+                        if slot_ctx.home_path_unify {
+                            let target = gateway_sanitize::home_path_unify::SlotHomeTarget::resolve(
+                                slot_ctx,
+                            );
+                            obj.insert(
+                                "__home_path_slot_target".to_owned(),
+                                Value::String(target.native),
+                            );
+                        }
                     }
                     compute_policy_digest(&v)
                 })
@@ -2458,7 +2568,7 @@ pub(super) fn run_sanitizer_with_prefix_cache(
     };
 
     // Snapshot raw segments before sanitization when eligible for `#3106` prefix caching.
-    let raw_snapshot: Option<(
+    let mut raw_snapshot: Option<(
         SanitizerChannel,
         Option<Value>,
         Option<String>,
@@ -2468,9 +2578,42 @@ pub(super) fn run_sanitizer_with_prefix_cache(
         Vec<String>,
         PreparedSanitizerPrefix,
     )> = prefix_meta.as_ref().and_then(|(ch, ns, skey, pdigest)| {
-        if ch.is_exempt() || skey.is_empty() {
+        // Snapshots carry text, not the live attempt's reverse mappings.
+        if slot_ctx.redaction_enabled || ch.is_exempt() || skey.is_empty() {
             return None;
         }
+        // Session hits deliberately freeze prompt/placement across reloads, unlike
+        // shared hits which already check pdigest. Never freeze a privacy setting.
+        // Dynamic per-attempt WAF overrides are merged inside the sanitizer.
+        let privacy_digest = if target_channel == TargetChannel::GeminiCrag {
+            let extra = &draft.passthrough().extra_fields;
+            if extra.contains_key("gemini_inbound_policy")
+                || extra.contains_key("gemini_routing_config")
+            {
+                return None;
+            }
+            let home_path_target = slot_ctx.home_path_unify.then(|| {
+                gateway_sanitize::home_path_unify::SlotHomeTarget::resolve(slot_ctx).native
+            });
+            compute_policy_digest(&serde_json::json!([
+                gemini_cfg.waf_enabled,
+                gemini_cfg.prompt_normalization,
+                gemini_cfg.strip_billing_headers,
+                gemini_cfg.strip_sdk_intro,
+                gemini_cfg.strip_ctf_policy,
+                gemini_cfg.rewrite_agent_guidelines,
+                gemini_cfg.rewrite_codemode,
+                gemini_cfg.sanitize_tools_description,
+                gemini_cfg.data_url_mode,
+                gemini_cfg.min_data_url_bytes,
+                gemini_cfg.waf_custom_rules,
+                slot_ctx.home_path_unify,
+                home_path_target,
+            ]))
+        } else {
+            pdigest.clone()
+        };
+        let scoped_session = format!("{skey}:privacy:{privacy_digest}");
         let raw_sys = (!draft.directives().is_empty())
             .then(|| serde_json::to_value(draft.directives()).ok())
             .flatten();
@@ -2506,7 +2649,7 @@ pub(super) fn run_sanitizer_with_prefix_cache(
         let prepared = cache_mutex.lock().unwrap().prepare_for_channel(
             *ch,
             ns,
-            skey,
+            &scoped_session,
             PreparePrefixRequest {
                 system_digest: sys_digest.as_deref(),
                 tools_digest: tools_digest.as_deref(),
@@ -2529,13 +2672,295 @@ pub(super) fn run_sanitizer_with_prefix_cache(
         ))
     });
 
+    // Defer ephemeral thinking-signature pool replacement until after prefix-cache staging &
+    // materialization so cached assistant turns stay diff-only `Passthrough` records (never
+    // storing random pool picks or blowing past the 512 KiB override cap) and replacement runs
+    // once per inbound request against the live pool.
+    let defer_anthropic_sig_replace = raw_snapshot.is_some()
+        && matches!(
+            target_channel,
+            TargetChannel::CcNativeCrag
+                | TargetChannel::CcNativeShm
+                | TargetChannel::ApiDirect(WireProtocol::Anthropic)
+        )
+        && anthropic_cfg.should_replace_thinking_signatures(slot_ctx);
+
+    let brand_reversible_active = matches!(
+        target_channel,
+        TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+    ) && (anthropic_cfg.enabled
+        || anthropic_cfg.scrub_third_party_agent_headers)
+        && anthropic_cfg.replacement_mode
+            == gateway_sanitize::anthropic::BrandReplacementMode::Claude
+        && !slot_ctx.is_exempt_official_cc_passthrough();
+    let shareable_prefix = !slot_ctx.home_path_unify && !brand_reversible_active;
+
+    // Fast incremental prefix-cache path for Anthropic managed slots (`O(delta)` per turn):
+    // When `SanitizerPrefixCache` already holds confirmed `system` / `tools` / `0..reused` turns
+    // AND the session stores (`home_path_seed` / `brand_seed`) are present to mount reverse
+    // mappings into `draft.id_map`, materialize the cached prefix upfront and run the sanitizer
+    // ONLY on the newly appended tail turn(s) instead of re-scanning the entire conversation.
+    if let Some((
+        ch,
+        raw_sys,
+        sys_digest,
+        raw_tools,
+        tools_digest,
+        raw_turns,
+        turn_digests,
+        mut prepared,
+    )) = raw_snapshot.take()
+    {
+        let fast_skip_eligible = matches!(
+            target_channel,
+            TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+        ) && slot_ctx.home_path_unify
+            && draft.home_path_seed.is_some()
+            && !slot_ctx.slot_switched
+            && !slot_ctx.session_purified
+            && !slot_ctx.slot_rewrite_required
+            && slot_ctx.tool_id_seed.is_none()
+            && (!brand_reversible_active || draft.brand_seed.is_some())
+            && draft
+                .directives()
+                .iter()
+                .all(|d| matches!(d.position, DirectivePos::Leading));
+
+        let fast_skip_plan =
+            if fast_skip_eligible {
+                let pre_turn_match = prepared.resolve_turn_prefix(None, &turn_digests);
+                let pre_reused = pre_turn_match.matched_turn_count.min(raw_turns.len());
+                let pre_frozen_sys: Option<(Vec<SystemDirective>, Vec<usize>)> =
+                    if let (Some(raw_s), Some(hit)) =
+                        (raw_sys.as_ref(), prepared.system_hit.as_ref())
+                    {
+                        let mat = materialize_cached_segment(Some(hit), raw_s);
+                        serde_json::from_value::<Vec<SystemDirective>>(mat)
+                            .ok()
+                            .map(|dirs| (dirs, hit.gateway_injected_system_indices.to_vec()))
+                    } else {
+                        None
+                    };
+                let pre_frozen_tools: Option<Vec<FlatToolDef>> = if let (Some(raw_t), Some(hit)) =
+                    (raw_tools.as_ref(), prepared.tools_hit.as_ref())
+                {
+                    let mat = materialize_cached_segment(Some(hit), raw_t);
+                    serde_json::from_value::<Vec<FlatToolDef>>(mat).ok()
+                } else {
+                    None
+                };
+                let mut pre_frozen_prefix_items: Vec<FlatItem> = Vec::new();
+                let mut prefix_items_ok = true;
+                let mut prefix_raw_item_count = 0usize;
+                for (hit, raw_turn) in pre_turn_match
+                    .matched_turns
+                    .iter()
+                    .zip(raw_turns.iter())
+                    .take(pre_reused)
+                {
+                    let mat = materialize_cached_segment(Some(hit), &raw_turn.1);
+                    match serde_json::from_value::<Vec<FlatItem>>(mat) {
+                        Ok(mut frozen_turn) => {
+                            for (it, ttl) in frozen_turn.iter_mut().zip(raw_turn.2.iter()) {
+                                it.cache_ttl = *ttl;
+                            }
+                            prefix_raw_item_count += raw_turn.2.len();
+                            pre_frozen_prefix_items.append(&mut frozen_turn);
+                        }
+                        Err(_) => {
+                            prefix_items_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if prefix_items_ok
+                    && prefix_raw_item_count <= draft.items().len()
+                    && (pre_frozen_sys.is_some() || pre_frozen_tools.is_some() || pre_reused > 0)
+                {
+                    Some((
+                        pre_turn_match,
+                        pre_reused,
+                        pre_frozen_sys,
+                        pre_frozen_tools,
+                        pre_frozen_prefix_items,
+                        prefix_raw_item_count,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+        if let Some((
+            pre_turn_match,
+            pre_reused,
+            pre_frozen_sys,
+            pre_frozen_tools,
+            mut pre_frozen_prefix_items,
+            prefix_raw_item_count,
+        )) = fast_skip_plan
+        {
+            // Capture caller CWD and `# Memory` dir from the full draft BEFORE temporarily parking cached system/turns.
+            if draft.detected_caller_cwd.is_none() {
+                draft.detected_caller_cwd = gateway_ir::extract_caller_cwd_from_draft(draft);
+            }
+            if draft.detected_client_memory_dir.is_none() {
+                draft.detected_client_memory_dir =
+                    gateway_sanitize::anthropic::detect_client_memory_dir(draft);
+            }
+            let tool_name_pairs: Vec<(String, String)> = pre_frozen_tools
+                .as_ref()
+                .map(|frozen| {
+                    draft
+                        .tools()
+                        .iter()
+                        .zip(frozen.iter())
+                        .filter(|(orig, cached)| orig.name != cached.name)
+                        .map(|(orig, cached)| (orig.name.clone(), cached.name.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            if pre_frozen_sys.is_some() {
+                draft.directives_mut().clear();
+            }
+            if pre_frozen_tools.is_some() {
+                draft.tools_mut().clear();
+            }
+            if pre_reused > 0 {
+                draft.items_mut().drain(0..prefix_raw_item_count);
+            }
+
+            if defer_anthropic_sig_replace {
+                gateway_sanitize::anthropic::AnthropicPreSanitizer
+                    .sanitize_with_config_deferring_signature_replacement(
+                        draft,
+                        slot_ctx,
+                        anthropic_cfg,
+                    )?;
+            } else {
+                gateway_sanitize::anthropic::AnthropicPreSanitizer.sanitize_with_config(
+                    draft,
+                    slot_ctx,
+                    anthropic_cfg,
+                )?;
+            }
+            gateway_sanitize::anthropic::strip_translation_marks_outbound(draft);
+
+            // Reattach cached prefix segments and mount tool-name reverse mappings.
+            let mut cache = cache_mutex.lock().unwrap();
+            if let Some((frozen_dirs, origins)) = pre_frozen_sys {
+                *draft.directives_mut() = frozen_dirs;
+                draft.gateway_injected_system_indices = origins;
+            } else if let (Some(raw_s), Some(s_dig)) = (raw_sys.as_ref(), sys_digest.as_deref())
+                && let Ok(san_sys) = serde_json::to_value(draft.directives())
+            {
+                let mut input = BuildSegmentRecordInput::new(s_dig, &san_sys);
+                input.raw_value = Some(raw_s);
+                input.max_entry_bytes = prepared.commit_builder.max_entry_bytes();
+                let rec = cache.build_segment_record_with_origins(
+                    input,
+                    &draft.gateway_injected_system_indices,
+                );
+                prepared.commit_builder.set_system(rec, shareable_prefix);
+            }
+
+            if let Some(frozen_tools) = pre_frozen_tools {
+                *draft.tools_mut() = frozen_tools;
+                for (orig_name, cached_name) in tool_name_pairs {
+                    draft.id_map.record_tool_name(orig_name, cached_name);
+                }
+            } else if let (Some(raw_t), Some(t_dig)) = (raw_tools.as_ref(), tools_digest.as_deref())
+                && let Ok(san_tools) = serde_json::to_value(draft.tools())
+            {
+                let mut input = BuildSegmentRecordInput::new(t_dig, &san_tools);
+                input.raw_value = Some(raw_t);
+                input.max_entry_bytes = prepared.commit_builder.max_entry_bytes();
+                let rec = cache.build_segment_record(input);
+                prepared.commit_builder.set_tools(rec, shareable_prefix);
+            }
+
+            let san_tail_turns = group_draft_items_by_turn(draft.items());
+            let expected_tail_count = raw_turns.len().saturating_sub(pre_reused);
+            if san_tail_turns.len() == expected_tail_count {
+                for i in 0..pre_reused {
+                    prepared
+                        .commit_builder
+                        .add_turn(Some(Arc::clone(&pre_turn_match.matched_turns[i])));
+                }
+                for (offset, (_, san_val, _)) in san_tail_turns.iter().enumerate() {
+                    let turn_idx = pre_reused + offset;
+                    let mut input = BuildSegmentRecordInput::new(&turn_digests[turn_idx], san_val);
+                    input.raw_value = Some(&raw_turns[turn_idx].1);
+                    input.max_entry_bytes = prepared.commit_builder.max_entry_bytes();
+                    let rec = cache.build_segment_record(input);
+                    prepared.commit_builder.add_turn(rec);
+                }
+                prepared.commit_builder.record_turn_metrics(
+                    &mut cache,
+                    pre_reused,
+                    expected_tail_count,
+                );
+            } else {
+                prepared.commit_builder.stop_turns();
+            }
+
+            if pre_reused > 0 {
+                let mut combined =
+                    Vec::with_capacity(pre_frozen_prefix_items.len() + draft.items().len());
+                combined.append(&mut pre_frozen_prefix_items);
+                combined.append(draft.items_mut());
+                *draft.items_mut() = combined;
+            }
+
+            let commit = prepared.commit_builder.build();
+            drop(cache);
+            if defer_anthropic_sig_replace {
+                gateway_sanitize::anthropic::AnthropicPreSanitizer::replace_thinking_signatures_in_draft(
+                    draft,
+                    slot_ctx,
+                    &anthropic_cfg.thinking_signature_pool,
+                );
+            }
+            return Ok(Some((ch, commit)));
+        }
+
+        // Not eligible for fast skip: restore `raw_snapshot` for the full sanitize path below.
+        raw_snapshot = Some((
+            ch,
+            raw_sys,
+            sys_digest,
+            raw_tools,
+            tools_digest,
+            raw_turns,
+            turn_digests,
+            prepared,
+        ));
+    }
+
     // Run live platform pre-sanitizer (populating `draft.id_map` and sanitizing tail turns).
     match target_channel {
         TargetChannel::CcNativeCrag
         | TargetChannel::CcNativeShm
         | TargetChannel::ApiDirect(WireProtocol::Anthropic) => {
-            ConfiguredAnthropicPreSanitizer::new(anthropic_cfg.clone())
-                .sanitize(draft, slot_ctx)?;
+            if defer_anthropic_sig_replace {
+                gateway_sanitize::anthropic::AnthropicPreSanitizer
+                    .sanitize_with_config_deferring_signature_replacement(
+                        draft,
+                        slot_ctx,
+                        anthropic_cfg,
+                    )?;
+            } else {
+                gateway_sanitize::anthropic::AnthropicPreSanitizer.sanitize_with_config(
+                    draft,
+                    slot_ctx,
+                    anthropic_cfg,
+                )?;
+            }
+            // 出站兜底：剥离残留的双语转录注记段（project 剥段失败的回放形态，
+            // 如 OpenAI chat 端点单字符串合并回放），置于 prefix-cache staging 之前。
+            gateway_sanitize::anthropic::strip_translation_marks_outbound(draft);
         }
         TargetChannel::CodexOAuth
         | TargetChannel::ApiDirect(WireProtocol::OpenAiChat)
@@ -2584,7 +3009,7 @@ pub(super) fn run_sanitizer_with_prefix_cache(
             input.max_entry_bytes = prepared.commit_builder.max_entry_bytes();
             let rec = cache
                 .build_segment_record_with_origins(input, &draft.gateway_injected_system_indices);
-            prepared.commit_builder.set_system(rec, true);
+            prepared.commit_builder.set_system(rec, shareable_prefix);
         }
     }
 
@@ -2600,7 +3025,7 @@ pub(super) fn run_sanitizer_with_prefix_cache(
             input.raw_value = Some(raw_t);
             input.max_entry_bytes = prepared.commit_builder.max_entry_bytes();
             let rec = cache.build_segment_record(input);
-            prepared.commit_builder.set_tools(rec, true);
+            prepared.commit_builder.set_tools(rec, shareable_prefix);
         }
     }
 
@@ -2666,7 +3091,17 @@ pub(super) fn run_sanitizer_with_prefix_cache(
         prepared.commit_builder.stop_turns();
     }
 
-    Ok(Some((ch, prepared.commit_builder.build())))
+    let commit = prepared.commit_builder.build();
+    drop(cache);
+    if defer_anthropic_sig_replace {
+        gateway_sanitize::anthropic::AnthropicPreSanitizer::replace_thinking_signatures_in_draft(
+            draft,
+            slot_ctx,
+            &anthropic_cfg.thinking_signature_pool,
+        );
+    }
+
+    Ok(Some((ch, commit)))
 }
 
 // ============================================================================
@@ -2964,5 +3399,60 @@ pub(super) fn resolve_continuing_node_keys_for_family(
         )
     } else {
         lookup(session_id)
+    }
+}
+
+#[cfg(test)]
+mod effective_api_direct_cache_ttl_tests {
+    use super::{ProtoCacheTtl, Value, effective_api_direct_cache_ttl};
+
+    fn payload(cache_control: Value) -> Value {
+        serde_json::json!({
+            "model": "claude-sonnet-4-5",
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_tokens": 128,
+            "stream": false,
+            "cache_control": cache_control,
+        })
+    }
+
+    #[test]
+    fn final_payload_ttl_overrides_routing_fallback_and_missing_ttl_uses_five_minutes() {
+        assert_eq!(
+            effective_api_direct_cache_ttl(&payload(serde_json::json!({"type": "ephemeral"}))),
+            ProtoCacheTtl::FiveMin,
+            "an outbound breakpoint without ttl uses Anthropic's 5-minute default"
+        );
+        assert_eq!(
+            effective_api_direct_cache_ttl(&payload(
+                serde_json::json!({"type": "ephemeral", "ttl": "1h"})
+            )),
+            ProtoCacheTtl::OneHour,
+        );
+        assert_eq!(
+            effective_api_direct_cache_ttl(&payload(
+                serde_json::json!({"type": "ephemeral", "ttl": "5m"})
+            )),
+            ProtoCacheTtl::FiveMin,
+        );
+    }
+
+    #[test]
+    fn mixed_outbound_breakpoint_ttls_use_the_conservative_five_minute_bucket() {
+        let payload = serde_json::json!({
+            "model": "claude-sonnet-4-5",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "five", "cache_control": {"type": "ephemeral", "ttl": "5m"}},
+                {"type": "text", "text": "one", "cache_control": {"type": "ephemeral", "ttl": "1h"}}
+            ]}],
+            "max_tokens": 128,
+            "stream": false,
+        });
+
+        assert_eq!(
+            effective_api_direct_cache_ttl(&payload),
+            ProtoCacheTtl::FiveMin,
+            "aggregate-only upstream usage cannot attribute mixed TTLs, so it must not overcharge"
+        );
     }
 }

@@ -4,8 +4,7 @@
 //! inside `kin-gateway` behind `RouteOwnership` and blue-green `HandoverCoordinator`.
 //!
 //! Architectural invariants:
-//! - Instantiated **only** when `route_ownership.any_rust_mounted()` is `true` (default
-//!   deployments keep 0 control-plane overhead and 100% unchanged behavior).
+//! - Instantiated whenever `gateway-store` is available.
 //! - Shares the **single `Arc<SchedulerEngine>`**, the **single `GatewayStore` PostgreSQL pool**
 //!   via `vm2_store::Store::from_gateway(&wired.store)`, the **single `PriceCatalog`**, the
 //!   **single `SpecRegistry`**, and the **single `Vm2RiskEngine`** (`RiskWriter` + `RiskIndex`).
@@ -24,7 +23,7 @@ use crate::codex_supervisor::{
     CodexKernelSupervisor, recycle_and_recover_codex_kernels, spawn_startup_shared_reconcile,
     startup_per_slot_recovery,
 };
-use crate::config::{DataplanePlatforms, GatewayConfig};
+use crate::config::GatewayConfig;
 use crate::cp_routes::CpRoutesState;
 use crate::cp_routes::codex_cred_runtime::{GatewaySlotCredRuntime, GptPolicyCache};
 use crate::cp_routes::integration_v1::IntegrationRuntime;
@@ -78,6 +77,7 @@ use vm2_jobs::{JobOutcome, JobRunner, JobSpec, job};
 use vm2_notify::monitor::Monitor as NotifyMonitor;
 use vm2_notify::noise::PgAudit;
 use vm2_panel::PanelState;
+use vm2_panel::handlers::proxies::EgressRunner as _;
 use vm2_panel::handlers::slots::cache::ListCache;
 use vm2_panel::handlers::slots::list::prewarm_admin_list;
 use vm2_panel::lifecycle::HandoverRole;
@@ -325,22 +325,17 @@ pub(crate) async fn seed_scheduler_codex_quota_when_topology_ready(
 }
 
 /// Blue-green promotion: re-enter the persisted quota readings the old leader left behind into
-/// this node's scheduler gate (#4016) for every platform the Rust dataplane owns. `book` must
+/// this node's scheduler gate (#4016) for Claude and Codex. `book` must
 /// already be re-hydrated from PG. Readings this node sampled later itself are kept (the
 /// scheduler drops an official reading older than its passive sample).
 pub(crate) async fn reseed_scheduler_quota_on_promotion(
     engine: &SchedulerEngine,
-    dataplane: DataplanePlatforms,
     book: &AccountQuotaBook,
     store: &gateway_store::SchedulerPersistenceStore,
     vms_dir: &str,
 ) {
-    if dataplane.anthropic {
-        seed_scheduler_quota(engine, book);
-    }
-    if dataplane.codex {
-        let _ = seed_scheduler_codex_quota(engine, store, vms_dir).await;
-    }
+    seed_scheduler_quota(engine, book);
+    let _ = seed_scheduler_codex_quota(engine, store, vms_dir).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -364,7 +359,6 @@ pub struct ControlPlaneRuntime {
     account_quota_book: Arc<AccountQuotaBook>,
     scheduler_store: Arc<gateway_store::SchedulerPersistenceStore>,
     engine: Arc<SchedulerEngine>,
-    dataplane: DataplanePlatforms,
     lifecycle_flusher: LifecycleFlusher,
     cluster: Arc<ClusterManager>,
     credentials: Arc<HostCredentialsService>,
@@ -413,18 +407,12 @@ impl ControlPlaneRuntime {
         // Internal dataplane-only Axum router for in-process loopback (Claude test-chat,
         // count-tokens, health-probe, and Gemini test-chat). Keeps `control_plane: None` to
         // eliminate any circular `Arc` reference while executing the full Rust dataplane stack.
-        let node_addr = format!("{}:{}", cfg.node_host, cfg.node_port);
-        let loopback_state = GatewayHttpState::new(
-            Arc::clone(&handover),
-            cfg.dataplane_mode,
-            node_addr,
-            Some(wired.dataplane.clone()),
-        )
-        .with_dataplane_platforms(cfg.dataplane_platforms)
-        .with_max_body_bytes(cfg.max_body_bytes)
-        .with_restoring(Arc::clone(&restoring))
-        .with_runtime_meta(runtime_meta)
-        .with_route_ownership(Arc::clone(&route_ownership));
+        let loopback_state =
+            GatewayHttpState::new(Arc::clone(&handover), Some(wired.dataplane.clone()))
+                .with_max_body_bytes(cfg.max_body_bytes)
+                .with_restoring(Arc::clone(&restoring))
+                .with_runtime_meta(runtime_meta)
+                .with_route_ownership(Arc::clone(&route_ownership));
         let loopback_router = build_gateway_router(loopback_state);
 
         // 1. Single shared PG pool via `vm2_store::Store::from_gateway(&wired.store)`.
@@ -462,6 +450,18 @@ impl ControlPlaneRuntime {
             cat_settings,
             Arc::new(|| vm2_store::jscompat_local::iso_from_ms(now_ms())),
         ));
+        let gemini_policy = Arc::clone(&policy_store.gemini);
+        let _ = wired
+            .dataplane
+            .failover
+            .gemini_model_disabled
+            .set(Arc::new(move |model| {
+                vm2_catalog::gemini_policy::catalog::gemini_model_switch(
+                    &gemini_policy.load(),
+                    model,
+                    None,
+                ) == Some(false)
+            }));
         let gpt_policy =
             GptPolicyCache::load(vm2_store.clone(), tokio::runtime::Handle::current()).await;
         let codex_supervisor = Arc::new(CodexKernelSupervisor::for_gateway(cfg));
@@ -528,9 +528,25 @@ impl ControlPlaneRuntime {
         //    kernel persona/idle reload, tier concurrency/RPM/session-slots, monitors, usage
         //    probe, Codex cooldown revalidation, retention, and Gemini apply-policy).
         let routing_path = cfg.routing_file.clone();
-        let mut routing_doc =
-            vm2_core::routing::load_routing_config(&routing_path).unwrap_or_else(|_| json!({}));
+        let mut routing_doc = vm2_panel::routing::config::load_vendor_routing(&routing_path)
+            .unwrap_or_else(|err| {
+                tracing::error!(error=%err,"failed to load vendor routing");
+                wired.store.runtime_view.routing().raw.clone()
+            });
+        wired.store.runtime_view.refresh_files_now();
+        if is_leader
+            && let Err(err) = vm2_store
+                .scheduler_pools()
+                .freeze_mixed_defaults(&routing_doc["mixed_pool_defaults"])
+                .await
+        {
+            tracing::warn!(error=%err,"mixed pools still use the recorded migration defaults");
+        }
         apply_boot_routing_defaults(&mut routing_doc);
+        wired
+            .dataplane
+            .failover
+            .configure_tool_history(&routing_doc);
         let cooldown_revalidator = Arc::new(CodexCooldownRevalidator::new(Some(&routing_doc)));
         let notify_backend = ProcessNotify::new(&env_map);
         let notify_svc = Arc::new(
@@ -538,6 +554,28 @@ impl ControlPlaneRuntime {
                 Arc::clone(&notify_backend) as Arc<dyn vm2_panel::notify::NotifyBackend>,
             ),
         );
+        #[cfg(unix)]
+        if let Ok(limit) = crate::fd_limit::raise_nofile_limit() {
+            let svc = Arc::clone(&notify_svc);
+            crate::fd_limit::spawn_fd_monitor(limit, move |open, limit| {
+                let svc = Arc::clone(&svc);
+                tokio::spawn(async move {
+                    let cfg = svc.config();
+                    if cfg.get("enabled") != Some(&Value::Bool(true)) {
+                        return;
+                    }
+                    let message = vm2_panel::notify::NotifyMessage {
+                        kind: "fd_limit".into(),
+                        title: "网关打开文件数接近上限".into(),
+                        text: format!("当前 {open}，上限 {limit}。耗尽后会出现大面积失败。"),
+                    };
+                    let result = svc.dispatch(&cfg, &message).await;
+                    if result.get("ok") != Some(&Value::Bool(true)) {
+                        warn!(result = %result, "fd limit alert not delivered");
+                    }
+                });
+            });
+        }
         let routing_hooks = Arc::new(ProcessRoutingHooks::new(
             Arc::clone(&engine),
             Arc::clone(&wired.store),
@@ -562,7 +600,12 @@ impl ControlPlaneRuntime {
             Arc::new(move || (*routing_for_live.current()).clone());
 
         // 4b. Request-log retention & lifetime account usage archive (`cp_wire::retention`).
-        let retention = Arc::new(Retention::new(&env_map, vm2_store.clone(), &cfg.data_dir));
+        let retention = Arc::new(Retention::new(
+            &env_map,
+            vm2_store.clone(),
+            &cfg.data_dir,
+            cfg.routing_file.clone(),
+        ));
         retention.set_config(&RetentionConfig::logging_patch(routing_doc.get("logging")));
         {
             let runtime = Arc::clone(&wired.store.runtime_view);
@@ -594,6 +637,7 @@ impl ControlPlaneRuntime {
                 data_dir: cfg.data_dir.clone(),
                 store: &vm2_store,
                 lifecycle_flusher: lifecycle_flusher.clone(),
+                costs: Arc::clone(&wired.store.observability),
                 sched: Arc::clone(&engine),
                 role: Arc::clone(&role),
                 on_resync: Arc::clone(&on_resync),
@@ -731,7 +775,7 @@ impl ControlPlaneRuntime {
             quota: Arc::clone(&account_quota_book),
             quota_flusher: quota_flusher.clone(),
             credentials: Arc::clone(&credentials),
-            codex_cred,
+            codex_cred: Arc::clone(&codex_cred),
             gpt_policy: Arc::clone(&gpt_policy),
             crs_mock,
         });
@@ -774,13 +818,11 @@ impl ControlPlaneRuntime {
                 crate::cp_wire::quota_feed::ingest_passive(&rt, &ev);
             }));
         }
-        if cfg.dataplane_platforms.anthropic {
-            seed_scheduler_quota(&engine, &account_quota_book);
-        }
+        seed_scheduler_quota(&engine, &account_quota_book);
         // The Rust topology owner seeds Codex nodes as they become configured (including
         // retries, late imports, and account switches). Keep the deferred startup seed when
         // running without the in-process Rust topology controller.
-        if cfg.dataplane_platforms.codex && wired.topology_resync_wake().is_none() {
+        if wired.topology_resync_wake().is_none() {
             let seed = seed_scheduler_codex_quota_when_topology_ready(
                 Arc::clone(&engine),
                 Arc::clone(&wired.store.scheduler_store),
@@ -862,6 +904,8 @@ impl ControlPlaneRuntime {
             .await,
         );
         gemini_plane.panel.set_model_test_leader(is_leader);
+        #[cfg(unix)]
+        wired.attach_gemini_panel(&gemini_plane);
         ports
             .gemini
             .get_or_init(|| Arc::downgrade(&gemini_plane.host));
@@ -901,6 +945,7 @@ impl ControlPlaneRuntime {
             supplier_tags: Arc::clone(&host_plane.tags),
             slots_list_cache: Some(Arc::clone(&slots_cache_slot)),
         });
+        CodexCooldownRevalidator::attach(&cp_routes_state);
         // `buildProbeOne`'s GPT branch (panel probe, probe-all, usage-probe monitor) runs the
         // same `queryOpenaiQuota(rotate)` hop as `openai-quota/refresh`.
         {
@@ -948,15 +993,34 @@ impl ControlPlaneRuntime {
             .unwrap_or_default();
         let pg_notify_active = !database_url.is_empty();
 
+        let remediation_rt = crate::cp_wire::remediation::RemediationRuntime::new(
+            vm2_store.clone(),
+            Arc::clone(&engine),
+            Arc::clone(&gemini_plane),
+            Arc::clone(&notify_svc),
+            Arc::clone(&notify_backend),
+            Arc::clone(&on_resync),
+            public_base_url.clone(),
+            {
+                let runtime = Arc::clone(&wired.store.runtime_view);
+                Arc::new(move || runtime.routing().raw.clone())
+            },
+        );
+
+        let client_release_tracker =
+            Arc::new(crate::cp_wire::client_releases::ClientReleaseTracker::new(
+                wired.vm2_risk_engine().client_releases(),
+            ));
+        let _ = routing_hooks
+            .client_releases
+            .set(Arc::clone(&client_release_tracker));
+
         let panel_parts = crate::cp_wire::panel::build(PanelInputs {
             extension: extensions.panel.take(),
             // A process can verify local route ownership, but only the operator can
             // attest that legacy ingress has been drained across the entire fleet.
             image_keys: (env_map.get("KIN_IMAGE_KEY_FLEET_VERSION") == Some("1")
-                && !route_ownership.needs_node()
-                && cfg.topology_owner == crate::config::TopologyOwner::Rust
-                && cfg.dataplane_platforms.codex
-                && cfg.dataplane_platforms.gemini)
+                && !cfg.external_topology)
                 .then(|| wired.dataplane.clone()),
             env: &env_map,
             project_root: cfg.project_root.clone(),
@@ -984,6 +1048,7 @@ impl ControlPlaneRuntime {
             credentials: Arc::clone(&credentials),
             price_catalog: Arc::clone(&wired.price_catalog),
             spec_registry: Arc::clone(&wired.spec_registry),
+            client_releases: Some(Arc::clone(&client_release_tracker)),
             host_memory: Arc::clone(&host_memory),
             risk: Arc::clone(wired.vm2_risk_engine().writer()),
             distill_factory: Some(wired.vm2_risk_engine().distill_factory().clone()),
@@ -1003,8 +1068,9 @@ impl ControlPlaneRuntime {
             panel_state_slot,
             cp_routes_state: Arc::clone(&cp_routes_state),
             sched_events: Arc::clone(&sched_hub),
-            http_client: http_direct.clone(),
             pg_notify_active,
+            remediation_recovery: Some(Arc::clone(&remediation_rt)
+                as Arc<dyn vm2_panel::handlers::remediation::RemediationRecoveryHook>),
         });
 
         // 9b. Build monitors (`WarmupMonitor`, `VmTestScheduleRunner`, `HealthProbeMonitor`,
@@ -1028,7 +1094,139 @@ impl ControlPlaneRuntime {
             .await,
         );
         let _ = p6_runtime.test_chat.set(monitors.shared.clone());
+        let health = Arc::downgrade(&monitors.health);
+        let _ = wired.dataplane.failover.live_probe.set(Arc::new(
+            move |headers, body, protocol, official, model| {
+                let Some(monitor) = health.upgrade() else {
+                    return Ok(None);
+                };
+                let decision = monitor.decide_protocol(headers, body, official, protocol, model);
+                if decision.action == "fail" {
+                    return Err(());
+                }
+                if decision.source != Some("snapshot") {
+                    return Ok(None);
+                }
+                let Some(snapshot) = decision.snapshot else {
+                    return Ok(None);
+                };
+                let Some(text) = snapshot["text"].as_str().filter(|s| !s.is_empty()) else {
+                    return Ok(None);
+                };
+                Ok(Some(gateway_proto::health_probe::HealthProbeDecision {
+                    platform: vm2_monitors::health_probe::health_platform(model),
+                    model: model.to_owned(),
+                    reply_text: text.to_owned(),
+                    input_tokens: snapshot["usage"]["input_tokens"]
+                        .as_u64()
+                        .unwrap_or_default(),
+                    output_tokens: snapshot["usage"]["output_tokens"]
+                        .as_u64()
+                        .unwrap_or_default(),
+                }))
+            },
+        ));
         let _ = p6_runtime.monitors.set(Arc::clone(&late_monitors));
+        // Wire Claude auth_dead / ban observations into same-/24 subnet cascade alerting & pausing.
+        {
+            let proxies_weak = Arc::downgrade(&slot_plane.proxies);
+            let engine_weak = Arc::downgrade(&engine);
+            let cascade_cfg = scheduler_core::SubnetCascadeConfig::from_env();
+            let _ = wired.dataplane.failover.claude_auth_dead_hook.set(Arc::new(
+                move |node_key, reason| {
+                    let Some(dead_vm_id) = node_key.as_str().strip_prefix("claude_vm:") else {
+                        return;
+                    };
+                    let (Some(proxies), Some(eng)) =
+                        (proxies_weak.upgrade(), engine_weak.upgrade())
+                    else {
+                        return;
+                    };
+                    let copy = proxies.cached_copy();
+                    let snap = eng.config_snapshot();
+                    let mut dead_proxy_id: Option<String> = None;
+                    let mut dead_subnet: Option<String> = None;
+                    let mut live_peers: Vec<(String, String)> = Vec::new();
+                    for row in &copy.rows {
+                        let pid = row
+                            .get("id")
+                            .map(vm2_slot::jscompat_local::json::JsValue::to_js_string);
+                        let rv =
+                            serde_json::Value::Object(vm2_slot::json_bridge::obj_to_serde(row));
+                        let Some(subnet) = vm2_slot::proxy_risk::proxy_slash24(&rv) else {
+                            continue;
+                        };
+                        for vm_id in vm2_slot::exit::bound_vm_ids_of(row) {
+                            if vm_id == dead_vm_id {
+                                dead_proxy_id = pid.clone();
+                                dead_subnet = Some(subnet.clone());
+                            } else if snap.get_node(&format!("claude_vm:{vm_id}")).is_some() {
+                                // Only track Claude slots as cascade peers; never pollute with Codex/Gemini slots.
+                                live_peers.push((vm_id, subnet.clone()));
+                            }
+                        }
+                    }
+                    let Some(subnet) = dead_subnet else {
+                        return;
+                    };
+                    let now_ms = eng.now_ms();
+                    let breaker_tripped = eng.is_claude_fleet_breaker_tripped();
+                    let alert = vm2_slot::proxy_risk::build_subnet_cascade_alert(
+                        dead_vm_id,
+                        dead_proxy_id.as_deref(),
+                        &subnet,
+                        &live_peers,
+                        !cascade_cfg.dry_run && !breaker_tripped,
+                    );
+                    let peer_node_keys: Vec<String> = alert
+                        .as_ref()
+                        .map(|a| {
+                            a.affected_vm_ids
+                                .iter()
+                                .map(|id| format!("claude_vm:{id}"))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    // Always record the ban first even when there are currently 0 live peers so
+                    // 24h subnet ban counts are never lost.
+                    let outcome = eng.handle_claude_subnet_cascade(
+                        node_key.as_str(),
+                        &subnet,
+                        &peer_node_keys,
+                        now_ms,
+                        &cascade_cfg,
+                    );
+                    if let Some(alert) = alert {
+                        tracing::warn!(
+                            target: "subnet_cascade",
+                            event_type = alert.event_type,
+                            severity = alert.severity,
+                            reason,
+                            dead_vm_id = %alert.dead_vm_id,
+                            dead_proxy_id = ?alert.dead_proxy_id,
+                            subnet = %alert.subnet,
+                            affected_vm_ids = ?alert.affected_vm_ids,
+                            ban_count_24h = outcome.ban_count_24h,
+                            fleet_breaker_tripped = outcome.fleet_breaker_tripped,
+                            dry_run = outcome.dry_run,
+                            paused_node_keys = ?outcome.paused_node_keys,
+                            "evaluated Claude same-/24 subnet cascade"
+                        );
+                    } else {
+                        tracing::info!(
+                            target: "subnet_cascade",
+                            reason,
+                            dead_vm_id,
+                            dead_proxy_id = ?dead_proxy_id,
+                            subnet = %subnet,
+                            ban_count_24h = outcome.ban_count_24h,
+                            fleet_breaker_tripped = outcome.fleet_breaker_tripped,
+                            "recorded Claude /24 ban with no surviving Claude peers"
+                        );
+                    }
+                },
+            ));
+        }
         late_monitors.attach(Arc::new(PanelMonitors {
             monitors: Arc::clone(&monitors),
             routing: Arc::clone(&live_routing),
@@ -1037,6 +1235,7 @@ impl ControlPlaneRuntime {
         }));
         let _ = routing_hooks.monitors.set(Arc::clone(&late_monitors));
         let _ = routing_hooks.deps.set(HotDeps {
+            failover: Arc::downgrade(&wired.dataplane.failover),
             slots: Arc::clone(&slot_plane),
             host: Arc::clone(&host_plane),
             p6r: Arc::clone(&p6_runtime),
@@ -1132,6 +1331,7 @@ impl ControlPlaneRuntime {
                 panel_state: &panel_state,
                 usage_deps: Arc::clone(&usage_deps),
                 usage_plane,
+                codex_cred,
                 backup: Arc::clone(&panel_parts.backup),
                 shop: panel_parts.shop.clone(),
                 gemini_plane: &gemini_plane,
@@ -1155,6 +1355,8 @@ impl ControlPlaneRuntime {
                 crag_cache: parking_lot::Mutex::new(None),
                 notify: Arc::clone(&notify_backend),
                 started: std::time::Instant::now(),
+                data_dir: cfg.data_dir.to_string_lossy().into_owned(),
+                cpu: parking_lot::Mutex::new(None),
             }),
             Some(Arc::new(PgAudit {
                 repo: vm2_store.notify_audit(),
@@ -1185,6 +1387,29 @@ impl ControlPlaneRuntime {
         // Built-in panel plugins (`plugin-openai-degraded`).
         crate::cp_wire::plugins::register_jobs(&jobs, Arc::clone(&gateway_plugins));
 
+        // Client release tracker (`routing.compatibility.client_version_gate`):
+        // polls official Claude CLI & Desktop latest releases off the request hot path.
+        let cr_tracker = Arc::clone(&client_release_tracker);
+        let cr_routing = Arc::clone(&routing);
+        jobs.register(
+            JobSpec::leader("client-release-tracker", Duration::from_secs(30))
+                .initial_delay(Duration::from_secs(2))
+                .timeout(Duration::from_secs(30)),
+            job(move |_ctx| {
+                let tracker = Arc::clone(&cr_tracker);
+                let rt = Arc::clone(&cr_routing);
+                async move {
+                    let doc = rt.current();
+                    let _ = tracker.maybe_refresh(&doc).await;
+                    Ok(JobOutcome::Done)
+                }
+            }),
+        );
+
+        // Account remediation reconciler (30s), AFO sync outbox dispatcher (5s),
+        // and safe resource reaper (hourly) — all Leader-only.
+        crate::cp_wire::remediation::register_jobs(&jobs, Arc::clone(&remediation_rt));
+
         let all_job_names = jobs.names();
         jobs.start();
 
@@ -1210,6 +1435,11 @@ impl ControlPlaneRuntime {
             public_base_url.clone(),
         );
         extensions.attach_integration(&mut integration);
+        integration.extension = Some(Arc::new(
+            crate::cp_wire::remediation::RemediationIntegrationExt {
+                inner: integration.extension.take(),
+            },
+        ));
         let clear_lists = integration.read_cache_invalidator();
         gemini_plane
             .panel
@@ -1247,7 +1477,6 @@ impl ControlPlaneRuntime {
             account_quota_book,
             scheduler_store: Arc::clone(&wired.store.scheduler_store),
             engine: Arc::clone(&engine),
-            dataplane: cfg.dataplane_platforms,
             lifecycle_flusher,
             cluster,
             credentials,
@@ -1270,9 +1499,28 @@ impl ControlPlaneRuntime {
         //     `restore_slot_relays`, `crag` `subscription.recover(false)`, `panel-vms-prewarm`).
         if is_leader {
             rt.spawn_leader_activation_tasks(true);
+            // A blue/green install has no post-upgrade `fleet-services` run; a colour that
+            // boots as leader (`bg-deploy.sh --restart`) refreshes its helpers here.
+            if rt.handover.bluegreen_enabled() {
+                rt.spawn_egress_refresh();
+            }
         }
 
         rt
+    }
+
+    /// Not an activation task: a demotion must not abort a rebuild halfway.
+    fn spawn_egress_refresh(&self) {
+        let egress = Arc::clone(&self.slots.egress_runner);
+        tokio::spawn(async move {
+            let report = egress.refresh_helpers().await;
+            // `bg-deploy.sh` waits for this message and copies the line into its deploy log.
+            if report["ok"] == true {
+                info!(report = %report, "[egress] exit helper refresh finished");
+            } else {
+                warn!(report = %report, "[egress] exit helper refresh finished with a failure");
+            }
+        });
     }
 
     fn spawn_leader_activation_tasks(&self, start_cluster: bool) {
@@ -1283,7 +1531,13 @@ impl ControlPlaneRuntime {
 
         let boot_store = self.vm2_store.clone();
         let boot_state = self.panel_state.clone();
+        let boot_slots = Arc::clone(&self.slots);
         handles.push(tokio::spawn(async move {
+            // Before the owner backfill, which goes by the slot's current owner.
+            boot_slots
+                .owner_changes
+                .reconcile(&boot_slots.records())
+                .await;
             crate::cp_wire::panelwb::boot(&boot_store, &boot_state).await;
         }));
 
@@ -1428,8 +1682,12 @@ impl ControlPlaneRuntime {
     pub async fn finish_handover_demote(&self) {
         self.role.set_role(Vm2Role::Draining);
         self.cluster.demote(false).await;
-        let _ = self.quota_flusher.flush().await;
-        let _ = self.lifecycle_flusher.flush().await;
+        crate::cp_wire::jobs::flush_quota_on_demote(&self.quota_flusher).await;
+        let _ = crate::cp_wire::slots::flush_lifecycles(
+            &self.slots.tracker,
+            &crate::cp_wire::slots::FlusherLifecycleStore(self.lifecycle_flusher.clone()),
+        )
+        .await;
         self.host.flush_stores().await;
         self.gemini_plane.flush_stores().await;
         self.panel_state.streams.close_all();
@@ -1437,12 +1695,6 @@ impl ControlPlaneRuntime {
         info!(
             "Rust control plane demoted for blue-green handover (SSE + terminal WS closed 1001, stores flushed, relays demoted)"
         );
-    }
-
-    pub async fn begin_handover_demote(&self, timeout: Duration) {
-        let _ = self.stop_leader_jobs_for_handover();
-        let _ = self.wait_must_finish_jobs(timeout).await;
-        self.finish_handover_demote().await;
     }
 
     pub async fn promote_to_leader(&self) -> Result<(), String> {
@@ -1461,7 +1713,6 @@ impl ControlPlaneRuntime {
         hydrate_account_book(&self.vm2_store, &self.account_quota_book).await;
         reseed_scheduler_quota_on_promotion(
             &self.engine,
-            self.dataplane,
             &self.account_quota_book,
             &self.scheduler_store,
             &self.vm_store.vms_dir(),
@@ -1534,6 +1785,8 @@ impl ControlPlaneRuntime {
     pub async fn mark_exclusive_pass(&self) -> Vec<String> {
         let done = self.role.mark_exclusive().await;
         self.cluster.run_deferred_gates().await;
+        // The old colour has exited: nothing else is using or rebuilding the exit helpers.
+        self.spawn_egress_refresh();
         done
     }
 
@@ -1571,6 +1824,24 @@ impl ControlPlaneRuntime {
         outcome.to_handover_value()
     }
 
+    /// Writes what the flushers still hold. Costs next to nothing when that is nothing.
+    async fn save_state(&self) {
+        // Only a finished handover sets this role, and a stop leaves it alone. `self.role` can say
+        // Draining although the handover timed out and no other instance took over.
+        let _ = if self.handover.role() == GatewayRole::Draining {
+            self.quota_flusher.flush_after_handover().await
+        } else {
+            self.quota_flusher.flush().await
+        };
+        let _ = crate::cp_wire::slots::flush_lifecycles(
+            &self.slots.tracker,
+            &crate::cp_wire::slots::FlusherLifecycleStore(self.lifecycle_flusher.clone()),
+        )
+        .await;
+        self.host.flush_stores().await;
+        self.gemini_plane.flush_stores().await;
+    }
+
     pub async fn shutdown(&self) {
         self.panel_state.lifecycle.begin_shutdown();
         self.role.set_shutting_down();
@@ -1582,18 +1853,20 @@ impl ControlPlaneRuntime {
         if let Some(handle) = self.event_bridge.lock().take() {
             handle.abort();
         }
-        let _ = self.jobs.shutdown(Duration::from_secs(3)).await;
-        match self.handover.role() {
-            GatewayRole::Standby => self.codex_supervisor.mark_shutting_down(),
-            GatewayRole::Draining if self.handover.bluegreen_enabled() => {
-                self.codex_supervisor.shutdown_after_handover().await;
+        // The caller may end this at any time. Jobs and kernels can take all of it, so the state
+        // is saved meanwhile, and a blocked write does not hold them up either.
+        tokio::join!(self.save_state(), async {
+            let _ = self.jobs.shutdown(Duration::from_secs(3)).await;
+            match self.handover.role() {
+                GatewayRole::Standby => self.codex_supervisor.mark_shutting_down(),
+                GatewayRole::Draining if self.handover.bluegreen_enabled() => {
+                    self.codex_supervisor.shutdown_after_handover().await;
+                }
+                _ => self.codex_supervisor.stop_all_codex_kernels().await,
             }
-            _ => self.codex_supervisor.stop_all_codex_kernels().await,
-        }
-        let _ = self.quota_flusher.flush().await;
-        let _ = self.lifecycle_flusher.flush().await;
-        self.host.flush_stores().await;
-        self.gemini_plane.flush_stores().await;
+        });
+        // The last jobs, and requests which outlived the drain, can still have changed it.
+        self.save_state().await;
         self.cluster.set_leader(false);
         self.cluster.stop(false).await;
     }
@@ -1800,6 +2073,243 @@ mod tests {
             before + 1,
             "no echo back into gateway"
         );
+    }
+
+    /// A leader with real tables whose jobs do not run. `sql` is outside of `schema`.
+    async fn with_leader(
+        bluegreen: bool,
+        test: impl AsyncFnOnce(&Arc<ControlPlaneRuntime>, &deadpool_postgres::Object, &str),
+    ) {
+        let Some(base) = gateway_store::test_pg_url() else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        let _spawn_guard = crate::codex_supervisor::TEST_FORK_LISTENER_GATE
+            .read()
+            .await;
+        let schema = format!("t_cp_stop_{}", uuid::Uuid::new_v4().simple());
+        let admin = build_pg_pool(&base, 2).unwrap();
+        let sql = admin.get().await.unwrap();
+        sql.batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+            .await
+            .unwrap();
+        let sep = if base.contains('?') { '&' } else { '?' };
+        let tmp = std::env::temp_dir().join(&schema);
+        std::fs::create_dir_all(tmp.join("data")).unwrap();
+        std::fs::write(tmp.join("routing.json"), "{}").unwrap();
+        let cfg = GatewayConfig {
+            project_root: tmp.clone(),
+            data_dir: tmp.join("data"),
+            routing_file: tmp.join("routing.json"),
+            database_url: Some(format!("{base}{sep}options=-csearch_path%3D{schema}")),
+            pg_pool_max: 4,
+            ..GatewayConfig::default()
+        };
+        vm2_store::migrations::apply_migrations(
+            &cfg.to_store_config(),
+            &vm2_store::migrations::MigrateOptions::default(),
+        )
+        .await
+        .unwrap();
+        let engine = Arc::new(SchedulerEngine::new(cfg.engine_options()));
+        // Started as a standby: no leader job writes the rows before the stop does.
+        let handover = Arc::new(HandoverCoordinator::with_options(
+            GatewayRole::Standby,
+            None,
+            cfg.data_dir.clone(),
+            bluegreen,
+            30_000,
+        ));
+        let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
+            .await
+            .unwrap();
+        let cp = ControlPlaneRuntime::start(
+            &cfg,
+            engine,
+            &wired,
+            Arc::clone(&handover),
+            Arc::new(RouteOwnership::embedded_default()),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+        handover.set_role(GatewayRole::Leader);
+        test(&cp, &sql, schema.as_str()).await;
+
+        wired
+            .stop_background_jobs_graceful(Duration::from_secs(2))
+            .await;
+        sql.batch_execute(&format!("DROP SCHEMA \"{schema}\" CASCADE"))
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_limit_save_keeps_the_flushed_claude_probe() {
+        use crate::cp_wire::p6r::{Accounts, acct};
+
+        with_leader(false, async |cp, _, _| {
+            let accounts = Accounts {
+                quota: cp.account_quota_book.clone(),
+                flusher: cp.quota_flusher.clone(),
+                store: cp.vm2_store.clone(),
+                routing: cp.host.routing.clone(),
+                slots: cp.vm_store.clone(),
+            };
+            let old = "2026-01-01T00:00:00.000Z";
+            let at = "2026-01-01T00:42:00.000Z";
+            let mut row = acct::new_row("acct", Some("vm-a"), None, 2.0, 0.0);
+            row.insert("updated_at".into(), json!(old));
+            row["unified"]["last_probe"] = json!({"at": old, "ok": false});
+            let repo = accounts.store.accounts();
+            let _ = repo.insert(&row).await.unwrap();
+            hydrate_account_book(&accounts.store, &accounts.quota).await;
+            // A limits edit takes its copy before /probe completes and saves it after the flush.
+            let mut edit = accounts.get("acct").unwrap();
+            accounts
+                .quota
+                .ingest_oauth_usage(
+                    "acct",
+                    &json!({"ok": true, "usage_status": 200, "probed_at": at}),
+                    &Default::default(),
+                    now_ms() as f64,
+                )
+                .unwrap();
+            accounts.flusher.flush().await.unwrap();
+            let before = repo.get("acct").await.unwrap().unwrap();
+            assert_eq!(before.unified["last_probe"]["at"], at);
+            assert!(before.updated_at.as_deref().unwrap() > old);
+
+            acct::set_max_rpm(&mut edit, 27.0, true);
+            accounts.save(edit);
+            accounts.flusher.flush().await.unwrap();
+            let after = repo.get("acct").await.unwrap().unwrap();
+            assert_eq!(after.max_rpm, 27);
+            assert_eq!(after.unified["last_probe"], before.unified["last_probe"]);
+            assert_eq!(
+                accounts.get("acct").unwrap()["last_probe"],
+                before.unified["last_probe"]
+            );
+            assert!(after.updated_at >= before.updated_at);
+            cp.shutdown().await;
+        })
+        .await;
+    }
+
+    /// A Codex kernel that is slow to stop must not use up the time to save the state.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_saves_state_while_a_kernel_is_still_stopping() {
+        with_leader(false, async |cp, sql, schema| {
+            cp.codex_supervisor.own_stubborn_per_slot_kernel("vm-slow");
+            let queue = |id: &str| {
+                let row = json!({ "account_id": id });
+                cp.quota_flusher.account(row.as_object().unwrap().clone());
+            };
+            let saved = async || -> Vec<String> {
+                let rows = sql
+                    .query(
+                        &format!("SELECT id FROM \"{schema}\".accounts ORDER BY id"),
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                rows.iter().map(|r| r.get(0)).collect()
+            };
+
+            queue("a-before");
+            let mut stop = std::pin::pin!(cp.shutdown());
+            let stopped = tokio::time::timeout(Duration::from_secs(2), &mut stop).await;
+            assert!(stopped.is_err(), "the kernel takes 4s to stop");
+            let during = saved().await;
+            queue("b-meanwhile");
+            stop.await;
+            assert_eq!(
+                (during, saved().await),
+                (
+                    vec!["a-before".to_owned()],
+                    vec!["a-before".to_owned(), "b-meanwhile".to_owned()]
+                ),
+                "saved during and after the kernel stop"
+            );
+        })
+        .await;
+    }
+
+    /// What is stored for account `a` after a stop: the quota status, the window status and the
+    /// number of allocation samples. A newer writer stored `new` before the last request ended.
+    async fn stored_after_stop(handed_over: bool) -> Option<(String, String, i64)> {
+        let mut stored = None;
+        with_leader(true, async |cp, sql, schema| {
+            let queue = |status: &str| {
+                let row = json!({ "account_id": "a", "unified": { "5h": { "status": status } } });
+                let row = row.as_object().unwrap().clone();
+                cp.quota_flusher.account(row);
+                cp.quota_flusher
+                    .window(vm2_store::repos::accounts::WindowUpdate {
+                        account_id: "a".into(),
+                        session_window_status: Some(status.into()),
+                        ..Default::default()
+                    });
+                cp.quota_flusher.allocation("a", Default::default());
+            };
+            let read = async || -> (String, String, i64) {
+                let sql_text = format!(
+                    "SELECT extra::jsonb #>> '{{unified,5h,status}}', session_window_status,
+                            (SELECT count(*) FROM \"{schema}\".account_allocations)
+                     FROM \"{schema}\".accounts WHERE id='a'"
+                );
+                let row = sql.query_one(&sql_text, &[]).await.unwrap();
+                (row.get(0), row.get(1), row.get(2))
+            };
+            queue("old");
+            if handed_over {
+                cp.stop_leader_jobs_for_handover();
+                let released = cp
+                    .handover
+                    .handle_sigusr1_bluegreen(
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        async { (true, Vec::new()) },
+                        cp.finish_handover_demote(),
+                    )
+                    .await;
+                assert!(released);
+            } else {
+                cp.quota_flusher.flush().await.unwrap();
+            }
+            assert_eq!(read().await, ("old".into(), "old".into(), 1));
+            sql.batch_execute(&format!(
+                "UPDATE \"{schema}\".accounts SET session_window_status='new',
+                        extra='{{\"unified\":{{\"5h\":{{\"status\":\"new\"}}}}}}' WHERE id='a'"
+            ))
+            .await
+            .unwrap();
+            // The answer to a request which this instance still had to finish.
+            queue("late");
+            cp.handover.set_shutting_down(true);
+            cp.shutdown().await;
+            cp.handover.stop_load_writer(true);
+            stored = Some(read().await);
+        })
+        .await;
+        stored
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_after_a_handover_keeps_the_newer_quota_and_adds_the_samples() {
+        if let Some(stored) = stored_after_stop(true).await {
+            assert_eq!(stored, ("new".into(), "new".into(), 2));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_without_a_handover_writes_the_quota() {
+        if let Some(stored) = stored_after_stop(false).await {
+            assert_eq!(stored, ("late".into(), "late".into(), 2));
+        }
     }
 
     /// End to end on PG18 (+ Redis 8 when `TEST_REDIS_URL` is set): an active key served from

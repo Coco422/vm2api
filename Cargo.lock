@@ -1180,14 +1180,15 @@ dependencies = [
  "redis",
  "regex",
  "reqwest",
+ "ring",
  "rustls",
  "rustls-pki-types",
  "scheduler-core",
- "scheduler-daemon",
  "scheduler-proto",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "subtle",
  "tokio",
  "tokio-rustls",
  "tower",
@@ -1226,13 +1227,11 @@ name = "gateway-ir"
 version = "0.1.0"
 dependencies = [
  "aho-corasick",
- "bytes",
  "compact_str",
  "parking_lot",
  "regex",
  "serde",
  "serde_json",
- "smallvec",
  "thiserror",
 ]
 
@@ -1240,14 +1239,12 @@ dependencies = [
 name = "gateway-platform"
 version = "0.1.0"
 dependencies = [
- "aho-corasick",
  "bytes",
  "compact_str",
  "dashmap",
  "gateway-ir",
  "gateway-proto",
  "http",
- "parking_lot",
  "regex",
  "serde",
  "serde_json",
@@ -1294,10 +1291,10 @@ dependencies = [
  "dashmap",
  "ed25519-dalek 2.2.0",
  "gateway-ir",
+ "gateway-proto",
  "gateway-store",
  "hex",
  "hkdf 0.12.4",
- "hmac 0.12.1",
  "http",
  "parking_lot",
  "rayon",
@@ -1331,17 +1328,14 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
- "tracing",
 ]
 
 [[package]]
 name = "gateway-store"
 version = "0.1.0"
 dependencies = [
- "aes-gcm 0.10.3",
  "arc-swap",
  "async-trait",
- "base64 0.22.1",
  "chrono",
  "compact_str",
  "dashmap",
@@ -1353,7 +1347,6 @@ dependencies = [
  "parking_lot",
  "redis",
  "rustls",
- "rustls-pki-types",
  "scheduler-proto",
  "serde",
  "serde_json",
@@ -1365,6 +1358,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "vm2-core",
  "vm2-schedcfg",
  "webpki-roots 1.0.12",
 ]
@@ -1399,6 +1393,7 @@ dependencies = [
  "chrono",
  "compact_str",
  "dashmap",
+ "flate2",
  "futures-util",
  "gateway-ir",
  "gateway-platform",
@@ -1429,6 +1424,9 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "vm2-catalog",
+ "vm2-jscompat",
+ "vm2-risk",
  "vm2-sched-helpers",
  "zeroize",
 ]
@@ -2641,16 +2639,26 @@ name = "proxy-daemon"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "bytes",
+ "chrono",
  "futures-util",
+ "gateway-upstream",
  "http",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "libc",
  "proxy-core",
+ "ring",
+ "rustls",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "socket2 0.6.5",
+ "subtle",
  "tokio",
+ "tokio-rustls",
  "tower",
  "tracing",
  "tracing-subscriber",
@@ -3206,29 +3214,6 @@ dependencies = [
  "smallvec",
  "tokio",
  "tracing",
-]
-
-[[package]]
-name = "scheduler-daemon"
-version = "0.1.0"
-dependencies = [
- "axum",
- "bytes",
- "compact_str",
- "futures-util",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "scheduler-core",
- "scheduler-proto",
- "serde",
- "serde_json",
- "subtle",
- "tokio",
- "tower",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -4204,6 +4189,7 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "flate2",
  "futures-util",
+ "gateway-store",
  "getrandom 0.2.17",
  "hex",
  "hkdf 0.12.4",
@@ -4236,7 +4222,6 @@ dependencies = [
  "hex",
  "parking_lot",
  "serde_json",
- "sha2 0.10.9",
  "tokio",
  "vm2-jscompat",
  "vm2-review",
@@ -4260,7 +4245,6 @@ dependencies = [
  "libc",
  "parking_lot",
  "regex",
- "reqwest",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
@@ -4304,7 +4288,6 @@ dependencies = [
 name = "vm2-jobports"
 version = "0.1.0"
 dependencies = [
- "parking_lot",
  "reqwest",
  "serde_json",
  "tokio",
@@ -4322,7 +4305,6 @@ version = "0.1.0"
 dependencies = [
  "parking_lot",
  "serde",
- "serde_json",
  "tokio",
  "tracing",
  "vm2-core",
@@ -4352,12 +4334,10 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "libc",
  "parking_lot",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
- "tracing",
  "url",
  "vm2-cluster",
  "vm2-crag",
@@ -4398,7 +4378,6 @@ dependencies = [
  "regex",
  "serde_json",
  "tokio",
- "tracing",
  "vm2-core",
  "vm2-monitors",
  "vm2-panel",
@@ -4411,20 +4390,30 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
+ "brotli",
  "chrono",
+ "flate2",
  "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "libc",
  "parking_lot",
  "percent-encoding",
+ "proxy-core",
  "regex",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "thiserror",
  "tokio",
+ "tokio-rustls",
+ "tracing",
  "url",
  "uuid",
  "vm2-sched-helpers",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -4441,6 +4430,8 @@ dependencies = [
  "flate2",
  "futures-util",
  "gateway-ir",
+ "gateway-platform",
+ "gateway-proto",
  "gateway-sanitize",
  "gateway-store",
  "getrandom 0.2.17",
@@ -4465,6 +4456,7 @@ dependencies = [
  "tower",
  "tracing",
  "url",
+ "vm2-admission",
  "vm2-cluster",
  "vm2-core",
  "vm2-crag",
@@ -4474,6 +4466,7 @@ dependencies = [
  "vm2-review",
  "vm2-risk",
  "vm2-sched-helpers",
+ "vm2-schedcfg",
  "vm2-slot",
  "vm2-store",
 ]
@@ -4493,9 +4486,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-rustls",
- "tracing",
  "url",
- "vm2-cluster",
  "vm2-core",
  "vm2-panel",
  "vm2-slot",
@@ -4515,7 +4506,6 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
- "tokio-postgres",
  "tracing",
  "url",
  "uuid",
@@ -4598,11 +4588,11 @@ dependencies = [
 name = "vm2-slotjobs"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "parking_lot",
  "serde_json",
  "tokio",
  "tracing",
- "vm2-core",
  "vm2-jobs",
  "vm2-oauth",
  "vm2-slot",
@@ -4618,7 +4608,6 @@ dependencies = [
  "gateway-store",
  "hex",
  "parking_lot",
- "percent-encoding",
  "regex",
  "serde",
  "serde_json",
@@ -4627,7 +4616,6 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tracing",
- "url",
  "vm2-core",
 ]
 

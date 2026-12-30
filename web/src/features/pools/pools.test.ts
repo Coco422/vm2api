@@ -15,7 +15,6 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import * as apiModule from '@/lib/api'
 import { keyScopePreviewQueryOptions } from '@/features/keys/queries'
-import { StickyPane } from '@/features/settings/sticky-pane'
 import * as poolsApiModule from './api'
 import { PoolKeysTab } from './keys-tab'
 import {
@@ -36,7 +35,6 @@ import {
   POOL_LOCKED_DEFAULTS,
   POOL_MODEL_TOKEN_ANTHROPIC_LEGACY,
   POOL_MODEL_TOKEN_ANTHROPIC_NEW,
-  poolAllowsModel,
   poolModelsSummaryLabel,
   poolToDraft,
   resolveGlobalStickyPoolDefaults,
@@ -152,8 +150,6 @@ vi.mock('@/components/ui/alert-dialog', () => ({
     open
       ? createElement('div', { 'data-slot': 'alert-dialog' }, children)
       : null,
-  AlertDialogTrigger: ({ children }: { children?: ReactNode }) =>
-    createElement('span', null, children),
   AlertDialogContent: ({ children }: { children?: ReactNode }) =>
     createElement('div', { 'data-slot': 'alert-dialog-content' }, children),
   AlertDialogHeader: ({ children }: { children?: ReactNode }) =>
@@ -784,27 +780,6 @@ describe('related page regressions (/system, /keys, /settings)', () => {
     expect(source).toContain("to='/pools'")
   })
 
-  it('/settings StickyPane splits device TTL (7d) and session TTL (24h) without D3/D4 violations', () => {
-    const source = readFileSync(
-      new URL('../settings/sticky-pane.tsx', import.meta.url),
-      'utf8'
-    )
-    expect(source).not.toContain('KIN_SCHEDULER_MODE')
-    expect(source).not.toContain('fallback_node')
-    expect(source).not.toContain('X-VM2API-Session-Id')
-
-    const html = renderToStaticMarkup(
-      createElement(StickyPane, {
-        value: { enabled: true },
-        onChange: () => {},
-      })
-    )
-    expect(html).toContain('默认设备粘性 TTL')
-    expect(html).toContain('7 天')
-    expect(html).toContain('默认会话粘性 TTL')
-    expect(html).toContain('24 小时')
-  })
-
   it('matches shared golden model allowlist fixture and presets', () => {
     const golden = JSON.parse(
       readFileSync(
@@ -820,13 +795,6 @@ describe('related page regressions (/system, /keys, /settings)', () => {
       tier: 'new' | 'legacy' | null
     }>) {
       expect(classifyAnthropicModelTier(tc.model)).toBe(tc.tier)
-    }
-    for (const mc of golden.match_cases as Array<{
-      allowlist: string[]
-      model: string
-      allowed: boolean
-    }>) {
-      expect(poolAllowsModel(mc.allowlist, mc.model)).toBe(mc.allowed)
     }
 
     expect(detectPoolModelPreset([])).toBe('all')
@@ -954,6 +922,99 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
     expect(html).toContain(
       '回包提示词遮蔽与注入 Token 扣除（prompt_mask_mode）'
     )
+    expect(html).not.toContain(
+      '0 注入思考签名替换（thinking_signature_replace_mode）'
+    )
+
+    const zeroHtml = renderToStaticMarkup(
+      React.createElement(
+        QueryClientProvider,
+        { client: qc },
+        React.createElement(PoolPromptTab, {
+          pool: makePool({
+            id: 'pool_zero_sig',
+            slug: 'zero-sig',
+            name: '零注入实验池',
+            provider_scope: 'anthropic',
+            system_prompt_mode: 'zero_inject',
+            thinking_signature_replace_mode: 'on',
+          }),
+        })
+      )
+    )
+    expect(zeroHtml).toContain(
+      '0 注入思考签名替换（thinking_signature_replace_mode）'
+    )
+  })
+
+  it('normalizes thinking_signature_replace_mode and scopes it strictly to zero_inject pools', async () => {
+    const {
+      THINKING_SIGNATURE_REPLACE_MODE_LABELS,
+      normalizeThinkingSignatureReplaceMode,
+      createDefaultPoolDraft,
+      poolToDraft,
+      buildPoolPayload,
+    } = await import('./pool-rules')
+
+    expect(Object.keys(THINKING_SIGNATURE_REPLACE_MODE_LABELS)).toEqual([
+      'inherit',
+      'on',
+      'off',
+    ])
+    expect(normalizeThinkingSignatureReplaceMode('on')).toBe('on')
+    expect(normalizeThinkingSignatureReplaceMode('OFF')).toBe('off')
+    expect(normalizeThinkingSignatureReplaceMode('invalid')).toBe('inherit')
+
+    const zeroDraft = createDefaultPoolDraft({
+      provider_scope: 'anthropic',
+      system_prompt_mode: 'zero_inject',
+      thinking_signature_replace_mode: 'on',
+    })
+    expect(zeroDraft.thinking_signature_replace_mode).toBe('on')
+    expect(
+      buildPoolPayload({ ...zeroDraft, name: 'zero-on' })
+        .thinking_signature_replace_mode
+    ).toBe('on')
+
+    const zeroOffDraft = createDefaultPoolDraft({
+      provider_scope: 'anthropic',
+      system_prompt_mode: 'zero_inject',
+      thinking_signature_replace_mode: 'off',
+    })
+    expect(
+      buildPoolPayload({ ...zeroOffDraft, name: 'zero-off' })
+        .thinking_signature_replace_mode
+    ).toBe('off')
+
+    // Non-zero_inject pools and prompt-locked providers always normalize back to inherit.
+    const officialDraft = createDefaultPoolDraft({
+      provider_scope: 'anthropic',
+      system_prompt_mode: 'official',
+      thinking_signature_replace_mode: 'on',
+    })
+    expect(officialDraft.thinking_signature_replace_mode).toBe('inherit')
+    expect(
+      buildPoolPayload({
+        ...zeroDraft,
+        name: 'switched-official',
+        system_prompt_mode: 'official',
+      }).thinking_signature_replace_mode
+    ).toBe('inherit')
+
+    const openaiFromPool = poolToDraft(
+      makePool({
+        id: 'p-oa-sig',
+        slug: 'p-oa-sig',
+        name: 'OpenAI',
+        provider_scope: 'openai',
+        system_prompt_mode: 'passthrough',
+        thinking_signature_replace_mode: 'on',
+      })
+    )
+    expect(openaiFromPool.thinking_signature_replace_mode).toBe('inherit')
+    expect(
+      buildPoolPayload(openaiFromPool).thinking_signature_replace_mode
+    ).toBe('inherit')
   })
 
   it('lists the affected key and its change before unbinding, and spells out an empty scope', async () => {
@@ -1234,7 +1295,7 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
     )
     expect(inheritHtml).toContain('id="pool-intra-strategy"')
     expect(inheritHtml).toContain('id="pool-idle-first-window"')
-    expect(inheritHtml).toContain('所有策略')
+    expect(inheritHtml).toContain('空闲会话不占执行位')
 
     const cacheFirstHtml = renderToStaticMarkup(
       createElement(

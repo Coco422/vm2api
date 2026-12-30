@@ -19,7 +19,6 @@ import {
   isRestrictedSchedule,
   localProxyOptsFromProxy,
   localProxyText,
-  overloadCooldown,
   mainPoolCounts,
   poolStatus,
   proxyHostLabel,
@@ -875,7 +874,9 @@ describe('GPT plan label follows OpenAI plan_type', () => {
     expect(openaiPlanLabel('prolite')).toBe('Pro 100')
     expect(openaiPlanLabel(' Pro ')).toBe('Pro 200')
     expect(openaiPlanLabel('promax')).toBe('Pro 500')
-    expect(openaiPlanLabel('self_serve_business_prolite')).toBe('Business')
+    expect(openaiPlanLabel('self_serve_business_prolite')).toBe(
+      'Business Premium'
+    )
     expect(openaiPlanLabel(null)).toBe('GPT')
     expect(openaiPlanLabel('future_plan')).toBe('future_plan')
   })
@@ -1130,29 +1131,6 @@ describe('vmFailedAt', () => {
       refreshed_at: '2026-11-21T14:52:07.253Z',
     } as Partial<Vm>)
     expect(vmFailedAt(vm)).toBe(Date.parse('2026-11-22T05:10:00.000Z'))
-  })
-})
-
-describe('overload cooldown', () => {
-  it('shows the active deadline and keeps an expired snapshot restricted until refreshed', () => {
-    const until = Date.UTC(2026, 10, 23, 9, 57)
-    const vm = liveVm({
-      schedule_state: 'restricted',
-      restriction_reason: 'overloaded',
-      availability: { key: 'cool', usable: true, reason: 'overloaded', until },
-    })
-
-    expect(overloadCooldown(vm, until - 1000)).toMatchObject({
-      until,
-      timing: expect.stringMatching(/^预计 .+ 恢复$/),
-    })
-    expect(overloadCooldown(vm, until)?.timing).toBe(
-      '已到预计恢复时间，请刷新状态'
-    )
-    expect(overloadCooldown({ ...vm, schedule_state: 'off' }, until)).toBeNull()
-    expect(
-      overloadCooldown({ ...vm, restriction_reason: 'quota_5h_header' }, until)
-    ).toBeNull()
   })
 })
 
@@ -1652,5 +1630,27 @@ describe('vmSessionOccupancy & seatTitle for OpenAI / Claude / Gemini', () => {
     expect(vmRequestingCount(uncappedCodex)).toBe(3)
     expect(seatTitle(uncappedCodex)).toContain('会话占用 2/不限')
     expect(seatTitle(uncappedCodex)).toContain('请求中 3/4')
+  })
+  it('calls a session that only has queued requests 排队中', () => {
+    const waiting = {
+      index: 1,
+      session_id: 'root',
+      state: 'occupied',
+      inflight: 0,
+      subagents_queued: 2,
+    }
+    const claude: Vm = {
+      id: 'c',
+      seats_used: 0,
+      seats_max: 2,
+      seat_sessions: [waiting],
+    }
+    const codex: Vm = {
+      id: 'x',
+      platform: 'openai',
+      sessions: { active: 0, max: 2, items: [waiting] },
+    }
+    expect(seatTitle(claude)).toContain('#1 root 排队中')
+    expect(seatTitle(codex)).toContain('#1 root 排队中')
   })
 })

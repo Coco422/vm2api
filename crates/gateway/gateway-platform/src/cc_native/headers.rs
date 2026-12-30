@@ -899,39 +899,6 @@ pub(super) fn build_cc_2_1_337_wire_headers_full(
     headers
 }
 
-/// Builds the exact CC `2.1.337` ordered application wire headers.
-pub fn build_cc_2_1_337_wire_headers(
-    active_betas: &[String],
-    session_id: &str,
-    prompt_id: &str,
-    client_request_id: &str,
-    attempt: u32,
-    prev_tool_executions: &[(String, u32)],
-    bearer_token: Option<&str>,
-) -> Vec<(String, String)> {
-    let default_tel = CcSubagentTelemetry {
-        first_party_request_class: DEFAULT_CC_REQUEST_CLASS,
-        code_request_class: DEFAULT_CC_REQUEST_CLASS,
-        ..CcSubagentTelemetry::default()
-    };
-    let plover: Vec<String> = prev_tool_executions
-        .iter()
-        .map(|(n, _)| n.clone())
-        .collect();
-    build_cc_2_1_337_wire_headers_full(
-        active_betas,
-        session_id,
-        prompt_id,
-        client_request_id,
-        attempt,
-        prev_tool_executions,
-        &plover,
-        bearer_token,
-        "cli",
-        &default_tel,
-    )
-}
-
 pub(super) fn wire_headers_to_headermap(
     ordered: &[(String, String)],
 ) -> Result<HeaderMap, BuildError> {
@@ -951,7 +918,7 @@ pub(super) fn wire_headers_to_headermap(
 pub(super) fn collect_cc_tool_telemetry(
     draft: &AttemptDraft,
     session_id: &str,
-    is_crag_native_channel: bool,
+    _is_crag_native_channel: bool,
     spec: &ClaudeCodeSpec,
 ) -> CcToolTelemetryState {
     let items = draft.items();
@@ -1011,32 +978,24 @@ pub(super) fn collect_cc_tool_telemetry(
     }
 
     let prev_tool_durations = if is_tool_continuation {
-        let parsed: Vec<(String, u32)> = if is_crag_native_channel {
-            Vec::new()
-        } else {
-            let extra = &draft.passthrough().extra_fields;
-            let explicit = extra
-                .get("inbound_cc_prev_tool_durations")
-                .or_else(|| extra.get("prev_tool_durations"))
-                .and_then(Value::as_str);
-            explicit
-                .map(|raw| {
-                    raw.split([';', ','])
-                        .filter_map(|part| {
-                            let (n, d) = part.trim().split_once('=')?;
-                            let ms = d.trim().parse::<u32>().ok()?;
-                            let canonical = resolve_header_duration_tool_name(
-                                draft,
-                                n,
-                                &declared_wire_names,
-                                spec,
-                            );
-                            (!canonical.is_empty()).then_some((canonical, ms))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
+        let extra = &draft.passthrough().extra_fields;
+        let explicit = extra
+            .get("inbound_cc_prev_tool_durations")
+            .or_else(|| extra.get("prev_tool_durations"))
+            .and_then(Value::as_str);
+        let parsed: Vec<(String, u32)> = explicit
+            .map(|raw| {
+                raw.split([';', ','])
+                    .filter_map(|part| {
+                        let (n, d) = part.trim().split_once('=')?;
+                        let ms = d.trim().parse::<u32>().ok()?;
+                        let canonical =
+                            resolve_header_duration_tool_name(draft, n, &declared_wire_names, spec);
+                        (!canonical.is_empty()).then_some((canonical, ms))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         if !parsed.is_empty() {
             parsed
         } else {

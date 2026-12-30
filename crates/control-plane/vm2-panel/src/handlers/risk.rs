@@ -277,10 +277,40 @@ pub async fn refusal_guard_snapshot(d: &P5Deps) -> vm2_store::Result<Value> {
     if let Some(Value::Object(ra)) = out.get_mut("risk_audit") {
         ra.entry("auto_backfill_enabled")
             .or_insert_with(|| json!(true));
+        ra.entry("upstream_400_similarity_enabled")
+            .or_insert_with(|| json!(false));
+        ra.entry("upstream_400_similarity_threshold")
+            .or_insert_with(|| json!(95));
     }
     let dynamic_rules = load_dynamic_rules_json(d).await?;
     out.insert("dynamic_rules_count".into(), json!(dynamic_rules.len()));
     out.insert("dynamic_rules".into(), Value::Array(dynamic_rules));
+    let mut config_warnings: Vec<Value> = Vec::new();
+    let sim_enabled = out.get("similarity_enabled").and_then(Value::as_bool) != Some(false);
+    if !sim_enabled {
+        config_warnings.push(json!({
+            "code": "refusal_similarity_disabled",
+            "severity": "critical",
+            "message": "高危：refusal_similarity_enabled 已关闭，相似违规拒答将无法被本地拦截，账号可能反复命中上游风控。"
+        }));
+    }
+    let hard_rules_on = out
+        .get("risk_audit")
+        .and_then(|v| v.get("hard_rules_enabled"))
+        .and_then(Value::as_bool)
+        != Some(false);
+    if !hard_rules_on {
+        config_warnings.push(json!({
+            "code": "hard_rules_disabled",
+            "severity": "critical",
+            "message": "高危：risk_audit_policy.hard_rules_enabled 已关闭，蒸馏/违规硬规则拦截未生效。"
+        }));
+    }
+    out.insert(
+        "risk_guard_degraded".into(),
+        json!(!config_warnings.is_empty()),
+    );
+    out.insert("config_warnings".into(), Value::Array(config_warnings));
     Ok(Value::Object(out))
 }
 
@@ -344,7 +374,7 @@ async fn guards_put(State(state): State<PanelState>, body: Body) -> Response {
     let Some(d) = deps(&state) else {
         return unavailable();
     };
-    let body = read_json_body_or_empty(body, 8 * 1024).await;
+    let body = read_json_body_or_empty(body, 32 * 1024).await;
     let body = if crate::jscompat_local::truthy(Some(&body)) {
         body
     } else {
@@ -906,15 +936,20 @@ async fn session_blocks_post(State(state): State<PanelState>, body: Body) -> Res
                     last_seen_at = EXCLUDED.last_seen_at,
                     source_request_id = COALESCE(EXCLUDED.source_request_id, refusal_session_blocks.source_request_id),
                     reason = EXCLUDED.reason",
-                &[&sess, &now_iso, &request_id, &reason],
+                &[&subject_key, &now_iso, &request_id, &reason],
             )
             .await
         {
             return store_failed(&e);
         }
     } else if expires_at.is_some() && !sess.starts_with("risk:") {
-        if let Err(e) = d.risk.session_remove(&sess).await {
+        if let Err(e) = d.risk.session_remove(&subject_key).await {
             return store_failed(&e);
+        }
+        if subject_key != sess {
+            if let Err(e) = d.risk.session_remove(&sess).await {
+                return store_failed(&e);
+            }
         }
     }
 
@@ -2413,7 +2448,7 @@ fn configured_jev_endpoints(
             key_fingerprint: fp,
             retired,
             paused_reason,
-            seconds_left: None,
+            seconds_left: snap.and_then(|s| s.seconds_left),
         });
     }
     groups
@@ -3549,8 +3584,10 @@ fn fold_intercept_rows(rows: &[Value]) -> Map<String, Value> {
     let pass_label = |by: &str| -> String {
         match by {
             "jev" => "Jev 模型放行".into(),
+            "jev-only-key" => "单 Key 仅豁免 JEV".into(),
             "regex" => "正则未命中".into(),
             "fail-open" => "模型故障放行".into(),
+            "user-empty" => "无用户输入豁免".into(),
             "classifier" => "内置分类器豁免".into(),
             "unchecked" => "未检查".into(),
             "platform" => "OpenAI 平台未接入".into(),
@@ -3788,7 +3825,7 @@ async fn protocol_entry_events(
 mod jev_usage_key_tests {
     use super::*;
     use vm2_review::jev::builtins::JevBuiltins;
-    use vm2_review::jev::health::WindowStats;
+    use vm2_review::jev::health::JudgeHealth;
     use vm2_store::repos::jev_usage::{JevKeyLatest, JevKeyTotals, JevKeyUsageStats};
 
     #[test]
@@ -3815,19 +3852,11 @@ mod jev_usage_key_tests {
             url: "https://judge-2.example/v1/systemone".into(),
             api_key: "demo-key-beta-2222".into(),
         };
-        let health = vec![TargetSnapshot {
-            label: t_beta.label(),
-            fingerprint: t_beta.fingerprint(),
-            state: TargetState::Retired,
-            retired_reason: Some(529),
-            retired_at_ms: Some(1_700_000_000_000),
-            last_success_at_ms: None,
-            last_error_at_ms: Some(1_700_000_000_000),
-            last_error_class: Some("http_529".into()),
-            window_15m: WindowStats::default(),
-            window_60m: WindowStats::default(),
-            inflight: 0,
-        }];
+        let live = JudgeHealth::new();
+        live.configure(std::slice::from_ref(&t_beta), true);
+        let start = 1_700_000_000_000;
+        live.mark_retired(&t_beta, 529, start);
+        let health = live.snapshot_at(start + 1_001);
         let keys = configured_jev_keys(&cfg, &health);
         // Primary endpoint keys come first (numbers 1 and 3), then judge-2 (number 2); keyless URL omitted.
         assert_eq!(keys.len(), 3);
@@ -3851,6 +3880,7 @@ mod jev_usage_key_tests {
         assert_eq!(endpoints[1]["base_url"], "https://judge-2.example");
         assert_eq!(endpoints[1]["keys"][0]["paused_reason"], "overloaded");
         assert_eq!(endpoints[1]["keys"][0]["status"], "cooling");
+        assert_eq!(endpoints[1]["keys"][0]["seconds_left"], 29);
         assert_eq!(endpoints[2]["base_url"], "https://keyless.example");
         assert_eq!(endpoints[2]["keys"], json!([]));
 
@@ -3878,6 +3908,18 @@ mod jev_usage_key_tests {
         assert_eq!(merged[0]["last_http_status"], 402);
         assert_eq!(merged[1]["status"], "unrequested");
         assert_eq!(merged[2]["status"], "cooling");
+        assert_eq!(merged[2]["seconds_left"], 29);
+        assert!(merged[0]["seconds_left"].is_null());
+
+        let at = |ms| configured_jev_keys(&cfg, &live.snapshot_at(start + ms)).remove(2);
+        assert_eq!(at(29_999).seconds_left, Some(1));
+        assert_eq!(at(30_000).seconds_left, None);
+        assert!(!at(30_000).retired);
+        live.mark_retired(&t_beta, 429, start + 30_000);
+        assert_eq!(at(30_000).seconds_left, Some(60));
+        live.mark_retired(&t_beta, 401, start + 30_001);
+        assert_eq!(at(30_001).paused_reason, Some("auth"));
+        assert_eq!(at(30_001).seconds_left, None);
     }
 }
 
@@ -4062,12 +4104,7 @@ mod phase3_risk_panel_tests {
 
     #[tokio::test]
     async fn pg_dynamic_rules_and_usage_logs_row_deserialization() {
-        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        }) else {
+        let Some(base_url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };
@@ -4211,12 +4248,7 @@ mod phase3_risk_panel_tests {
         use std::time::Duration;
         use tower::ServiceExt as _;
 
-        let Some(base_url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
-            std::env::var(k)
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        }) else {
+        let Some(base_url) = gateway_store::test_pg_url() else {
             eprintln!("skip: VM2API_TEST_PG_URL not set");
             return;
         };

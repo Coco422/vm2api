@@ -20,6 +20,7 @@ import {
   supportsOfficialCc,
 } from '@/lib/cred-type'
 import { concInfo, rpmInfo, vmCost, weeklySplitInfo } from '@/lib/fable-status'
+import { untilNextPoll } from '@/lib/query-poll'
 import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { isCodexVm, slotCodeOf, slotDisplayTitle } from '@/lib/vm-kind'
 import {
@@ -28,7 +29,6 @@ import {
   poolStatus,
   restrictionCopy,
   vmRunning,
-  overloadCooldown,
 } from '@/lib/vm-status'
 import { cacheHitPct } from '@/lib/vm-usage'
 import { useNow } from '@/hooks/use-now'
@@ -108,7 +108,6 @@ import {
   vmDetailTabs,
 } from '@/features/vm/vm-perms'
 import { readListPlatform } from '@/features/vm/vm-platform'
-import { VmRecoveryDialog } from '@/features/vm/vm-recovery-dialog'
 import { VmWriteGuard } from '@/features/vm/vm-write-guard'
 import { resetNotice } from './reset-start-copy'
 
@@ -160,7 +159,6 @@ export function VmDetailBody({
   // 第一次进入账号页签后保持挂载，切换到桌面登录时保留授权链接和输入。
   const [accountOpened, setAccountOpened] = useState(wantedTab === 'account')
   const [seedDebug, setSeedDebug] = useState(false)
-  const [recoveryOpen, setRecoveryOpen] = useState(false)
   const qc = useQueryClient()
   const perms = useVmPerms()
   const slots = useQuery({
@@ -175,7 +173,10 @@ export function VmDetailBody({
   })
   const detail = useQuery({
     ...vmQueryOptions(id),
-    refetchInterval: wantedTab === 'seed' ? SEED_TAB_POLL_MS : false,
+    refetchInterval:
+      wantedTab === 'seed'
+        ? ({ state }) => untilNextPoll(state, SEED_TAB_POLL_MS)
+        : false,
   })
   const seed = useQuery({
     ...vmSeedQueryOptions(id),
@@ -424,7 +425,6 @@ export function VmDetailBody({
   const bindTarget = pickBindTarget(bindId, free)
   const tierKey = claudeTier(vm).key
   const now = useNow()
-  const overload = overloadCooldown(vm, now)
   const cost = vmCost(vm)
   const split = weeklySplitInfo(
     (acc.weekly_split ? acc : vm) as Record<string, unknown>
@@ -471,7 +471,9 @@ export function VmDetailBody({
       <VmWriteGuard />
       <QueryGate
         loading={detail.isLoading && !listVm}
-        error={detail.error}
+        error={detail.data ? null : detail.error}
+        staleError={detail.data ? detail.error : null}
+        onRetry={() => void detail.refetch()}
         skeleton={<VmDetailSkeleton />}
       >
         <div className='mb-4 flex min-w-0 flex-wrap items-center gap-2'>
@@ -512,7 +514,7 @@ export function VmDetailBody({
           <RuntimeChip vm={vm} className='text-[11px]' />
           <NodeChip nodeId={vm.node_id} className='text-[11px]' />
           <NodePoolBadges pools={vm.pools} maxVisible={4} />
-          {!overload && <StatusMark tone={accountStatus(vm)} variant='pill' />}
+          <StatusMark tone={accountStatus(vm)} variant='pill' />
           {isCodexVm(vm) ? <OpenAiDegradationBadge vm={vm} /> : null}
           {claudeTier(vm).key !== 'none' ? (
             <StatusMark tone={claudeTier(vm)} variant='pill' />
@@ -532,15 +534,6 @@ export function VmDetailBody({
             调度
             <SchedulableSwitch {...vmSchedulableProps(vm)} />
           </div>
-          {perms.recovery ? (
-            <Button
-              size='sm'
-              variant='outline'
-              onClick={() => setRecoveryOpen(true)}
-            >
-              诊断与恢复
-            </Button>
-          ) : null}
           {perms.power ? (
             <div className='flex flex-wrap gap-2 sm:ms-auto'>
               <Tooltip>
@@ -601,13 +594,6 @@ export function VmDetailBody({
           saving={saveName.isPending}
           onSave={(name) => saveName.mutate(name)}
         />
-        {recoveryOpen ? (
-          <VmRecoveryDialog
-            vm={vm}
-            open={recoveryOpen}
-            onOpenChange={setRecoveryOpen}
-          />
-        ) : null}
         <Tabs
           value={tab}
           onValueChange={(next) => {
@@ -618,12 +604,8 @@ export function VmDetailBody({
         >
           <TabsList className='w-full justify-start sm:w-fit'>
             <TabsTrigger value='overview'>概览</TabsTrigger>
-            {tabs.includes('account') ? (
-              <TabsTrigger value='account'>账号</TabsTrigger>
-            ) : null}
-            {tabs.includes('proxy') ? (
-              <TabsTrigger value='proxy'>代理</TabsTrigger>
-            ) : null}
+            <TabsTrigger value='account'>账号</TabsTrigger>
+            <TabsTrigger value='proxy'>代理</TabsTrigger>
             {tabs.includes('test') ? (
               <TabsTrigger value='test'>测试</TabsTrigger>
             ) : null}
@@ -651,7 +633,6 @@ export function VmDetailBody({
             today={today}
             costByModel={data.billing?.by_model}
             billing={data.billing}
-            deliveryLifecycle={data.delivery_lifecycle}
           />
           {accountOpened && (
             <Suspense
@@ -892,7 +873,7 @@ export function VmDetailBody({
                 {vm.name && vm.name !== id ? `${vm.name} · ` : ''}
                 {id}
               </p>
-              <p className='mt-2'>换用当前 kernel、cli-node 与 Go 遥测容器。</p>
+              <p className='mt-2'>换用当前 kernel 与 cli-node 重建容器。</p>
             </>
           }
           confirmText={resetMode === 'keep' ? '保留原数据重建' : '重建新特征'}

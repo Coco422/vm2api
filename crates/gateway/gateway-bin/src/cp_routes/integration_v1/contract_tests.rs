@@ -322,7 +322,7 @@ async fn vm_create_zone_vm_patch_user_id_gemini_supplier_and_unknown_field_contr
         (
             "POST",
             "vms",
-            json!({"computer_os":"linux","computer_source":"user_db","computer_db_id":"c","computer_spec_id":"s","node_id":"n","machine_profile_mode":"auto","enable_3os":true,"machine_profile_opt_in":true,"proxy_cli_enabled":true,"desktop":true,"activate":false,"geo":{},"zone":"eu"}),
+            json!({"computer_os":"linux","computer_source":"user_db","computer_db_id":"c","computer_spec_id":"s","node_id":"n","machine_profile_opt_in":true,"proxy_cli_enabled":true,"desktop":true,"activate":false,"geo":{},"zone":"eu"}),
         ),
         ("POST", "vms", json!({"zone":"eu","region":"us"})),
         (
@@ -592,6 +592,302 @@ async fn endpoint_rename_preserves_omitted_email_and_masks_errors() {
 }
 
 #[tokio::test]
+async fn inventory_lists_serve_panel_swr_during_integration_rebuild() {
+    use std::sync::atomic::{AtomicBool, AtomicI64};
+    use vm2_gemini_admin::gemini_host::maintenance::MaintenanceClient;
+    use vm2_gemini_admin::{GeminiPanel, GeminiPanelDeps, HostApi, PanelError};
+    use vm2_panel::handlers::slots::{ListInputs, SlotDataSource, SlotsService};
+
+    struct Inventory(AtomicBool);
+    #[async_trait::async_trait]
+    impl HostApi for Inventory {
+        async fn call(&self, op: &str, _: Value) -> Result<Value, PanelError> {
+            assert_eq!(op, "list");
+            if self.0.load(Ordering::Relaxed) {
+                return Err(PanelError::host("gemini_host_timeout", 504));
+            }
+            Ok(json!({"environments":[{"id":"g","proxy_id":"px","auth_state":"authorized"}]}))
+        }
+    }
+    #[async_trait::async_trait]
+    impl SlotDataSource for Inventory {
+        async fn records(&self) -> Vec<Value> {
+            vec![json!({"id":"a"})]
+        }
+        async fn inputs(&self, _: &[Value], _: bool) -> ListInputs {
+            ListInputs {
+                runtime_unavailable: self.0.load(Ordering::Relaxed),
+                ..Default::default()
+            }
+        }
+    }
+
+    let Some(url) = test_pg_url() else { return };
+    let (store, _pool, cleanup) = dispatch_store(&url, "inventory_swr").await;
+    let now = Arc::new(AtomicI64::new(now_ms()));
+    let clock = now.clone();
+    let source = Arc::new(Inventory(AtomicBool::new(false)));
+    let mut deps = GeminiPanelDeps::new(source.clone(), Arc::new(MaintenanceClient::new("")));
+    deps.clock = Arc::new(move || clock.load(Ordering::Relaxed));
+    let slots = SlotsService::new(source.clone(), deps.clock.clone());
+    let gemini = Arc::new(GeminiPanel::new(deps));
+    let state = PanelStateBuilder::new(
+        vm2_panel::config::PanelConfig::from_env(PanelEnv::from_process()),
+        Arc::new(MemorySettings::new()),
+        Arc::new(MemoryUsers::new()),
+        Arc::new(MemorySessions::new()),
+    )
+    .slots(Arc::new(slots))
+    .build();
+    let panel =
+        vm2_panel::app::panel_app_with(state, vm2_gemini_admin::axum_routes::handlers(), |r| {
+            r.layer(axum::Extension(gemini))
+        });
+    let rt = runtime(store, panel.clone());
+    for path in ["gemini/environments", "vms"] {
+        let (status, body) = send(&rt, "GET", path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+    }
+    // A cold integration reader shares the panel's still-usable 6-second-old snapshots.
+    rt.invalidate_read_cache();
+    now.fetch_add(6_000, Ordering::Relaxed);
+    let (gemini_status, envs) = send(&rt, "GET", "gemini/environments", Value::Null).await;
+    let (vm_status, vms) = send(&rt, "GET", "vms", Value::Null).await;
+    assert_eq!(
+        (gemini_status, vm_status),
+        (StatusCode::OK, StatusCode::OK),
+        "{envs} {vms}"
+    );
+    assert_eq!(envs["data"]["environments"][0]["id"], "g");
+    assert_eq!(vms["data"]["items"][0]["id"], "a");
+    assert!(rt.read_cache.lock().entries.is_empty());
+
+    // Detached panel builds retain their permits until completion. Fail the next refresh
+    // and check both the still-in-window read and the hard-expired read.
+    let permits = rt.read_cache.lock().permits.clone();
+    let drain = || async {
+        let pending: Vec<_> = rt
+            .read_cache
+            .lock()
+            .inflight
+            .values()
+            .map(|b| b.fut.clone())
+            .collect();
+        for build in pending {
+            build.await;
+        }
+        drop(
+            permits
+                .acquire_many(READ_CACHE_MAX_INFLIGHT as u32)
+                .await
+                .unwrap(),
+        );
+    };
+    drain().await;
+    // Rebuild over existing integration entries this time. The next reader must see
+    // the outcome of the panel refresh even though the original copies are retained.
+    for path in ["gemini/environments", "vms"] {
+        assert_eq!(send(&rt, "GET", path, Value::Null).await.0, StatusCode::OK);
+    }
+    for entry in rt.read_cache.lock().entries.values_mut() {
+        entry.at_ms -= READ_CACHE_FRESH_MS;
+    }
+    source.0.store(true, Ordering::Relaxed);
+    now.fetch_add(6_000, Ordering::Relaxed);
+    for path in ["gemini/environments", "vms"] {
+        assert_eq!(send(&rt, "GET", path, Value::Null).await.0, StatusCode::OK);
+    }
+    drain().await;
+    assert_eq!(rt.read_cache.lock().entries.len(), 2);
+    for advance in [0, 16_000] {
+        now.fetch_add(advance, Ordering::Relaxed);
+        for path in ["gemini/environments", "vms"] {
+            let (status, body) = send(&rt, "GET", path, Value::Null).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {body}");
+            assert_eq!(body["error"]["code"], "snapshot_unavailable");
+        }
+        drain().await;
+    }
+    // At hard expiry both panels return HTTP 200 with explicit degradation metadata.
+    for key in ["/api/panel/gemini", "/api/panel/vms"] {
+        let request = Request::builder()
+            .uri(key)
+            .extension(IntegrationDelegated)
+            .body(Body::empty())
+            .unwrap();
+        let response = panel.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["data"]["stale"], true);
+        if key == "/api/panel/gemini" {
+            assert_eq!(body["data"]["host_error"], "gemini_host_timeout");
+        }
+    }
+    cleanup.await;
+}
+
+#[tokio::test]
+async fn panel_swr_preserves_retained_lists_but_cannot_validate_writes() {
+    let Some(url) = test_pg_url() else { return };
+    let (store, _pool, cleanup) = dispatch_store(&url, "swr_replay").await;
+    let panel = Router::new().fallback(|req: Request<Body>| async move {
+        assert_eq!(
+            req.method(),
+            HttpMethod::GET,
+            "failed comparison must not write"
+        );
+        let row = json!({"id":"g","weight":2});
+        let data = match req.uri().path() {
+            "/api/panel/gemini" => json!({"environments":[row]}),
+            "/api/panel/vms" => json!({"items":[row]}),
+            _ => unreachable!(),
+        };
+        (
+            [("x-snapshot-cache", "stale")],
+            axum::Json(json!({"ok":true,"data":data})),
+        )
+    });
+    let rt = runtime(store, panel);
+    for (path, key) in [
+        ("vms", "/api/panel/vms"),
+        ("gemini/environments", "/api/panel/gemini"),
+    ] {
+        rebuild_list(&rt.read_cache, key, false, || {
+            Box::pin(async { (StatusCode::OK, json!({"ok":true,"data":{"items":[]}})) })
+        })
+        .unwrap()
+        .await;
+        let original = now_ms() - READ_CACHE_FRESH_MS;
+        rt.read_cache.lock().entries.get_mut(key).unwrap().at_ms = original;
+        assert_eq!(send(&rt, "GET", path, Value::Null).await.0, StatusCode::OK);
+        let pending = rt
+            .read_cache
+            .lock()
+            .inflight
+            .get(key)
+            .map(|b| b.fut.clone());
+        if let Some(build) = pending {
+            assert_eq!(build.await.0, StatusCode::OK);
+        }
+        assert_eq!(rt.read_cache.lock().entries[key].at_ms, original);
+        assert_eq!(
+            send(&rt, "GET", &format!("{path}?owner_user_id=o"), Value::Null)
+                .await
+                .0,
+            StatusCode::OK
+        );
+        for (method, target) in [
+            ("GET", path.to_owned()),
+            ("GET", format!("{path}?refresh=1")),
+            ("PATCH", format!("{path}/g")),
+        ] {
+            let version = (target == path).then_some("\"v1\"");
+            let (status, body) =
+                send_with_version(&rt, method, &target, json!({"id":"g","weight":2}), version)
+                    .await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{target}: {body}");
+            assert_eq!(body["error"]["code"], "snapshot_unavailable");
+        }
+    }
+    cleanup.await;
+}
+
+#[tokio::test]
+async fn inventory_http_errors_keep_the_last_copy_only_for_list_reads() {
+    let Some(url) = test_pg_url() else { return };
+    let (store, _pool, cleanup) = dispatch_store(&url, "inventory_http").await;
+    let reply = Arc::new(Mutex::new((StatusCode::OK, "miss", Value::Null)));
+    let response = reply.clone();
+    let panel = Router::new().fallback(move |req: Request<Body>| {
+        let (status, cache, body) = response.lock().clone();
+        async move {
+            assert_eq!(
+                req.method(),
+                HttpMethod::GET,
+                "failed comparison must not write"
+            );
+            (status, [("x-snapshot-cache", cache)], axum::Json(body))
+        }
+    });
+    let rt = runtime(store, panel);
+    for (path, key, rows) in [
+        ("vms", "/api/panel/vms", "items"),
+        ("gemini/environments", "/api/panel/gemini", "environments"),
+    ] {
+        let healthy = json!({"ok":true,"data":{rows:[{"id":"g","weight":2}]}});
+        *reply.lock() = (StatusCode::OK, "miss", healthy.clone());
+        let (status, original) = send(&rt, "GET", path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        let at = now_ms() - 60_000;
+        rt.read_cache.lock().entries.get_mut(key).unwrap().at_ms = at;
+        for query in ["?refresh=1", ""] {
+            if query.is_empty() {
+                *reply.lock() = (StatusCode::OK, "stale", healthy.clone());
+                assert_eq!(send(&rt, "GET", path, Value::Null).await.0, StatusCode::OK);
+                let pending = rt
+                    .read_cache
+                    .lock()
+                    .inflight
+                    .get(key)
+                    .map(|b| b.fut.clone());
+                if let Some(build) = pending {
+                    build.await;
+                }
+                assert!(rt.read_cache.lock().entries[key].revalidate);
+            }
+            *reply.lock() = (
+                StatusCode::BAD_GATEWAY,
+                "miss",
+                json!({"ok":false,"error":{"code":"host_unavailable"}}),
+            );
+            let request = Request::builder()
+                .uri(format!("{INTEGRATION_PREFIX}/{path}{query}"))
+                .header("x-integration-token", DISPATCH_TOKEN)
+                .body(Body::empty())
+                .unwrap();
+            let response = rt.dispatch(request).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["x-integration-cache"], "stale-error");
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), original);
+            assert_eq!(rt.read_cache.lock().entries[key].at_ms, at);
+        }
+        for (method, target) in [("GET", path.to_owned()), ("PATCH", format!("{path}/g"))] {
+            let (status, body) = send_with_version(
+                &rt,
+                method,
+                &target,
+                json!({"id":"g","weight":2}),
+                Some("\"v1\""),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY);
+            assert_eq!(body["error"]["code"], "host_unavailable");
+        }
+        rt.read_cache.lock().entries.get_mut(key).unwrap().at_ms = now_ms() - READ_CACHE_STALE_MS;
+        let (status, body) = send(&rt, "GET", path, Value::Null).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(body["error"]["code"], "host_unavailable");
+        assert!(!rt.read_cache.lock().entries.contains_key(key));
+        for (label, flags) in [
+            ("stale-error", json!({})),
+            ("stale", json!({"stale":true})),
+            ("stale", json!({"available":false})),
+            ("stale", json!({"host_error":"timeout"})),
+        ] {
+            let mut data = flags;
+            data[rows] = json!([]);
+            *reply.lock() = (StatusCode::OK, label, json!({"ok":true,"data":data}));
+            let (status, body) = send(&rt, "GET", path, Value::Null).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(body["error"]["code"], "snapshot_unavailable");
+        }
+    }
+    cleanup.await;
+}
+
+#[tokio::test]
 async fn incomplete_vm_file_scan_is_never_cached_or_replayed() {
     use crate::cp_wire::panel::FileSlotData;
     use vm2_panel::handlers::slots::SlotsService;
@@ -705,6 +1001,139 @@ async fn incomplete_vm_file_scan_is_never_cached_or_replayed() {
         .unwrap();
     assert_eq!(send(&rt, "GET", "vms", Value::Null).await.0, StatusCode::OK);
     drop(conn);
+    std::fs::remove_dir_all(root).unwrap();
+    cleanup.await;
+}
+
+/// The slot list and drawer over a live database: a tenant's figures start at the change of tenant.
+#[tokio::test]
+async fn tenant_is_shown_only_their_own_usage_of_a_reassigned_slot() {
+    use crate::cp_wire::panel::FileSlotData;
+    use axum::{Extension, extract::State};
+    use vm2_panel::auth::{AuthContext, AuthKind};
+    use vm2_panel::handlers::{RequestMeta, slots};
+    let Some(url) = test_pg_url() else { return };
+    let (store, pool, cleanup) = dispatch_store(&url, "slot_tenant").await;
+    let root =
+        std::env::temp_dir().join(format!("slot-tenant-{}-{}", std::process::id(), now_ms()));
+    let dir = root.join("vms");
+    std::fs::create_dir_all(&dir).unwrap();
+    for id in ["kept", "sold", "taken"] {
+        let vm = json!({"id": id, "owner_user_id": "b",
+            "claude": {"has_access": true, "account_uuid": format!("acct-{id}")}});
+        std::fs::write(dir.join(format!("{id}.json")), vm.to_string()).unwrap();
+    }
+    let at = |hours: i64| vm2_oauth::js::iso_from_ms(now_ms() - hours * 3_600_000);
+    // "sold" changed hands three hours ago; "taken" did too, but that is not recorded yet.
+    pool.get()
+        .await
+        .unwrap()
+        .batch_execute(&format!(
+            "INSERT INTO usage_logs (id, request_id, created_at, duration_ms, status, vm_id, via, account_id,
+                 final_account_id, model, pricing_model, input_tokens, total_cost, actual_cost)
+             SELECT vm||id, vm||id, at, ms, 200, vm, 'claude', 'acct-'||vm, 'acct-'||vm, 'claude-sonnet-5-5',
+                 'claude-sonnet-5-5', 1, cost, cost
+             FROM (VALUES ('kept'), ('sold'), ('taken')) v(vm),
+                 (VALUES ('1', '{}', 1000, 1), ('2', '{}', 7200000, 2), ('3', '{}', 1000, 4)) l(id, at, ms, cost);
+             INSERT INTO credential_lifecycle_events (event_id, provider, slot_id, event_type, created_at)
+             VALUES ('e', 'anthropic', 'sold', 'owner_changed', '{}');
+             INSERT INTO credential_lifecycles (lifecycle_id, credential_key, provider, slot_id, owner_user_id,
+                 loaded_at, created_at, updated_at)
+             VALUES ('l', 'acct-taken', 'anthropic', 'taken', 'a', '{day}', '{day}', '{day}');",
+            at(4),
+            at(2),
+            at(1),
+            at(3),
+            day = at(24),
+        ))
+        .await
+        .unwrap();
+    let usage = Arc::new(vm2_panel::usage::UsageDeps::new(store.clone()));
+    let data = FileSlotData {
+        vm_store: Arc::new(vm2_slot::vm_file::VmStore::new(
+            root.to_string_lossy().to_string(),
+            Arc::new(vm2_slot::util::SystemClock),
+        )),
+        project_root: root.clone(),
+        routing: Arc::new(|| json!({})),
+        store: Some(store),
+        live: None,
+        billing: Some(vm2_panel::billing_stats::BillingStats::new(usage)),
+        tags: None,
+        detail: None,
+    };
+    let state = PanelStateBuilder::new(
+        vm2_panel::config::PanelConfig::from_env(PanelEnv::from_process()),
+        Arc::new(MemorySettings::new()),
+        Arc::new(MemoryUsers::new()),
+        Arc::new(MemorySessions::new()),
+    )
+    .slots(Arc::new(slots::SlotsService::new(
+        Arc::new(data),
+        Arc::new(now_ms),
+    )))
+    .build();
+    let get = |role: &str, id: Option<&str>| {
+        let path = format!(
+            "/api/panel/vms{}",
+            id.map_or(String::new(), |id| format!("/{id}"))
+        );
+        let meta = Extension(RequestMeta {
+            method: "GET".into(),
+            raw_url: path.clone(),
+            path,
+            search: "?refresh=1".into(),
+            headers: Default::default(),
+            remote_addr: None,
+            encrypted: true,
+        });
+        let auth = Extension(AuthContext {
+            kind: AuthKind::Session,
+            role: Some(role.into()),
+            user_id: Some("b".into()),
+            ..AuthContext::master()
+        });
+        let (state, one) = (State(state.clone()), id.is_some());
+        async move {
+            let response = if one {
+                slots::list::get_vm(state, meta, auth).await
+            } else {
+                slots::list::list_vms(state, meta, auth).await
+            };
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<Value>(&body).unwrap()["data"].take()
+        }
+    };
+    for (role, costs) in [
+        ("admin", [7.0, 7.0, 7.0]),
+        ("super", [7.0, 7.0, 7.0]),
+        // Of the three requests, "sold" ran the second for the previous tenant.
+        ("user", [7.0, 4.0, 0.0]),
+    ] {
+        let list = get(role, None).await;
+        for (id, cost) in ["kept", "sold", "taken"].into_iter().zip(costs) {
+            let items = list["items"].as_array().unwrap();
+            let item = items.iter().find(|v| v["id"] == id).unwrap();
+            let detail = get(role, Some(id)).await;
+            let sum = |rows: &Value| -> f64 {
+                rows.as_array().map_or(0.0, |rows| {
+                    rows.iter().map(|r| r["total_cost"].as_f64().unwrap()).sum()
+                })
+            };
+            let billing = &detail["billing"];
+            for (what, shown) in [
+                ("list", item["total_cost"].as_f64().unwrap()),
+                ("drawer", detail["vm"]["total_cost"].as_f64().unwrap()),
+                ("7d", item["window_7d_cost"].as_f64().unwrap()),
+                ("billing", billing["total_cost"].as_f64().unwrap_or(0.0)),
+                ("models", sum(&billing["by_model"])),
+                ("history", sum(&billing["usage_stats"]["history"])),
+            ] {
+                assert_eq!(shown, cost, "{role} {id} {what}: {billing}");
+            }
+        }
+    }
     std::fs::remove_dir_all(root).unwrap();
     cleanup.await;
 }
@@ -1032,12 +1461,14 @@ async fn settlement_between_snapshot_and_edit_preserves_usage_without_conflict()
     pool.get().await.unwrap().batch_execute("INSERT INTO api_keys(id,name,key,key_hash,status,updated_at) VALUES ('k','before','hmac:fixture','fixture','active','2020-01-01T00:00:00.000Z')").await.unwrap();
     let original = store.api_keys().get_by_id("k").await.unwrap().unwrap();
     let edit = store.with_key_edit_snapshot(original.clone(), vec![]);
-    let settled = store
-        .api_keys()
-        .record_usage("k", &Default::default())
+    // A settlement between the snapshot and the edit: usage counters and `updated_at` move.
+    pool.get()
         .await
         .unwrap()
+        .batch_execute("UPDATE api_keys SET requests = COALESCE(requests, 0) + 1, quota_requests_used = COALESCE(quota_requests_used, 0) + 1, updated_at = '2020-01-02T00:00:00.000Z' WHERE id = 'k'")
+        .await
         .unwrap();
+    let settled = store.api_keys().get_by_id("k").await.unwrap().unwrap();
     assert_ne!(settled.updated_at, original.updated_at);
     let mut renamed = original.clone();
     renamed.name = Some("after".into());
@@ -1270,5 +1701,86 @@ async fn api_key_extension_fields_and_routes_only_when_installed() {
         send(&rt, "GET", "sample", Value::Null).await.1["data"],
         "/api/panel/sample"
     );
+    cleanup.await;
+}
+
+#[test]
+fn pool_mortality_route_matches_any_readonly_scope_and_rejects_post() {
+    let matched = match_integration_route(
+        &HttpMethod::GET,
+        &format!("{INTEGRATION_PREFIX}/analytics/pool-mortality"),
+    )
+    .expect("GET analytics/pool-mortality must match");
+    match matched {
+        MatchedRoute::DelegateAnyScope {
+            any_of_scopes,
+            panel_path,
+        } => {
+            assert_eq!(any_of_scopes, &["overview:read", "analytics:read"]);
+            assert_eq!(panel_path, "/api/panel/analytics/pool-mortality");
+        }
+        _ => panic!("expected DelegateAnyScope"),
+    }
+    assert!(
+        match_integration_route(
+            &HttpMethod::POST,
+            &format!("{INTEGRATION_PREFIX}/analytics/pool-mortality"),
+        )
+        .is_none()
+    );
+}
+
+#[tokio::test]
+async fn pool_mortality_accepts_overview_or_analytics_read_and_denies_other_scopes() {
+    let Some(url) = test_pg_url() else { return };
+    let (store, _pool, cleanup) = dispatch_store(&url, "pmscope").await;
+    let panel = Router::new().fallback(|req: Request<Body>| async move {
+        let uri = req.uri().to_string();
+        axum::Json(json!({
+            "ok": true,
+            "data": { "forwarded": uri }
+        }))
+    });
+    let rt = runtime(store.clone(), panel);
+
+    set_scopes(&store, &["vms:read"]).await;
+    let (status, out) = send(
+        &rt,
+        "GET",
+        "analytics/pool-mortality?window=24h",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(out["error"]["code"], "scope_denied");
+
+    set_scopes(&store, &["overview:read"]).await;
+    let (status, out) = send(
+        &rt,
+        "GET",
+        "analytics/pool-mortality?window=6h",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        out["data"]["forwarded"],
+        "/api/panel/analytics/pool-mortality?window=6h"
+    );
+
+    set_scopes(&store, &["analytics:read"]).await;
+    let (status, out) = send(
+        &rt,
+        "GET",
+        "analytics/pool-mortality?window=7d&pool_ids=p1",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        out["data"]["forwarded"],
+        "/api/panel/analytics/pool-mortality?window=7d&pool_ids=p1"
+    );
+
     cleanup.await;
 }

@@ -10,7 +10,7 @@
 
 use crate::acl::{PanelIdentity, PanelRole, normalize_panel_role};
 use crate::config::PanelAdmin;
-use crate::jscompat_local::{iso_from_ms, js_string, random_uuid, truthy};
+use crate::jscompat_local::{iso_from_ms, random_uuid};
 use crate::password::{hash_password, verify_password};
 use crate::security::{extract_api_key, extract_panel_token, timing_safe_equal_str};
 use crate::services::ManagedKeyOutcome;
@@ -154,20 +154,6 @@ pub struct Subject {
     pub user_id: Option<String>,
     pub vm_create_quota: f64,
     pub is_env_admin: bool,
-}
-
-/// `session.user_id ?? session.buyer?.id`, kept only when `String(boundId) !== ''`.
-pub fn bound_id_of(user_id: Option<&Value>, buyer: Option<&Value>) -> Option<String> {
-    let bound = match user_id {
-        Some(v) if !v.is_null() => Some(v),
-        _ => match buyer {
-            Some(Value::Object(b)) => b.get("id"),
-            _ => None,
-        },
-    };
-    let bound = bound.filter(|v| !v.is_null())?;
-    let s = js_string(Some(bound));
-    (!s.is_empty()).then_some(s)
 }
 
 /// `resolveActivePanelSessionSubject(session, rec, configuredAdmin)`.
@@ -740,11 +726,6 @@ pub fn reject(res: Response) -> Response {
     res.into_response()
 }
 
-/// JS truthiness helper re-exported for handlers reading claims.
-pub fn claim_truthy(v: Option<&Value>) -> bool {
-    truthy(v)
-}
-
 #[cfg(test)]
 mod p0_auth_tests {
     use super::*;
@@ -760,13 +741,7 @@ mod p0_auth_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
-    fn test_pg_url() -> Option<String> {
-        ["VM2API_TEST_PG_URL", "TEST_PG_URL"]
-            .iter()
-            .find_map(|k| std::env::var(k).ok())
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty())
-    }
+    use gateway_store::test_pg_url;
 
     fn url_with_search_path(base_url: &str, schema: &str) -> String {
         let sep = if base_url.contains('?') { '&' } else { '?' };

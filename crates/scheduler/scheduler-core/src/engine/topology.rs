@@ -12,8 +12,8 @@ use compact_str::CompactString;
 use scheduler_proto::{
     BackendNodeConfig, BootstrapRequest, BootstrapResponse, ConfigSnapshot, ConfigSyncRequest,
     ConfigSyncResponse, CredentialHealthMode, LeaseId, MemberRole, NodeKey, NodePenaltyDto,
-    NodeType, PoolConfig, PoolId, PoolMemberConfig, Provider, ReleaseOutcome, ScheduleError,
-    SchedulerEventKind, ScopedMachineKey, ScopedSessionKey, StickyBindingDto,
+    NodeTelemetryUpdate, NodeType, PoolConfig, PoolId, PoolMemberConfig, Provider, ReleaseOutcome,
+    ScheduleError, SchedulerEventKind, ScopedMachineKey, ScopedSessionKey, StickyBindingDto,
     StickyResetWatermarkDto, StickyScopeKind, TelemetryBatchRequest, TelemetryBatchResponse,
     TelemetrySource,
 };
@@ -322,6 +322,21 @@ impl SchedulerEngine {
             && st.effective_crag_license_ok()
     }
 
+    /// The health verdict has let this Google account in: its credential works, even while a
+    /// quota or a cooldown holds it back right now. Unlike [`Self::is_node_effectively_schedulable`]
+    /// it does not flip with short limits. Accounts without a verdict count as working.
+    pub fn is_gemini_account_verified(&self, node_key: &str) -> bool {
+        let Some(rt) = self.nodes.get(node_key) else {
+            return true;
+        };
+        let st = rt.inner.lock();
+        !st.permanent_unschedulable
+            && st
+                .gemini_health
+                .as_ref()
+                .is_none_or(|h| matches!(h.status, "available" | "restricted"))
+    }
+
     fn sync_overlay_runtime_flags(
         &self,
         bypass_crag_license_nodes: &HashSet<NodeKey>,
@@ -413,6 +428,7 @@ impl SchedulerEngine {
                                     == b.capacity.max_primary_sessions
                                 && a.capacity.max_subagents_per_session
                                     == b.capacity.max_subagents_per_session
+                                && a.capacity.sticky_overflow == b.capacity.sticky_overflow
                         })
                 }
             };
@@ -562,6 +578,14 @@ impl SchedulerEngine {
                 self.daily_ledger
                     .sync_telemetry(&acc_key, used, &daily_tz, now);
             }
+            if let Some(used) = upd.daily_images_used {
+                let acc_key = snap_ref
+                    .get_node(&upd.node_key)
+                    .map(DailySessionLedger::account_key)
+                    .unwrap_or_else(|| upd.node_key.clone());
+                self.daily_image_ledger
+                    .sync_telemetry(&acc_key, used, &daily_tz, now);
+            }
             telemetry_loaded += 1;
         }
 
@@ -619,6 +643,7 @@ impl SchedulerEngine {
             self.unbind_sticks_matching_with_watermark(None, nk, *scope, false, now);
         }
 
+        let canary_armed = self.arm_cold_node_canaries(now, 0, 0);
         self.bootstrapped.store(true, Ordering::Release);
         self.config_notify.notify_waiters();
         self.try_handoff_all_waiting_pools();
@@ -629,7 +654,7 @@ impl SchedulerEngine {
             None,
             None,
             Some(format!(
-                "config_version={config_version},orphans_reaped={orphans_reaped}"
+                "config_version={config_version},orphans_reaped={orphans_reaped},canary_armed={canary_armed}"
             )),
         );
 
@@ -661,6 +686,7 @@ impl SchedulerEngine {
 
     // 008 rows have no caller or lease identity. A replay must never publish
     // parents, seat indexes, recent activity, or overwrite live bindings.
+    // `restore_session_sticks` hands each row to its session when it returns.
     fn load_route_hints(&self, bindings: &[StickyBindingDto], now: u64) -> usize {
         let mut loaded = 0;
         for row in bindings.iter().filter(|row| row.expires_at_ms > now) {
@@ -693,17 +719,23 @@ impl SchedulerEngine {
     ) -> (usize, SmallVec<[NodeKey; 8]>) {
         // Bind under each node lock before publishing. Old snapshots must pass both
         // the node and snapshot checks during this interval.
+        let mut reimports = Vec::new();
+        let current = self.config.load();
         for node in &indexed.raw.nodes {
             if node.node_type == NodeType::GeminiEnv {
                 let _guard = self.health_tracker.lock_codex(&node.node_key);
                 let rt = self.get_or_ensure_node_state(&node.node_key);
                 let binding = indexed.raw.gemini_turn_bindings.get(&node.node_key);
-                let verdict = self
-                    .health_tracker
-                    .bind_gemini(&node.node_key, binding, now);
+                let (verdict, generation_changed) =
+                    self.health_tracker
+                        .bind_gemini(&node.node_key, binding, now);
                 let mut st = rt.inner.lock();
-                if st.gemini_health.is_some() != verdict.is_some() {
+                if generation_changed || st.gemini_health.is_some() != verdict.is_some() {
                     st.gemini_recheck = None;
+                    st.permanent_unschedulable = false;
+                    st.permanent_reason = None;
+                    st.c_class_backoff_step = 0;
+                    st.first_byte_timeout_streak = 0;
                     if st.dataplane_locked_unschedulable {
                         st.dataplane_locked_unschedulable = false;
                         st.unschedulable_reason = None;
@@ -721,12 +753,28 @@ impl SchedulerEngine {
                     .resolve(&node.node_key, &grant)
                     .unwrap_or(grant);
                 self.health_tracker.bind_codex(&node.node_key, &grant);
-                self.get_or_ensure_node_state(&node.node_key)
-                    .bind_codex_grant(grant);
+                let member_changed = current
+                    .raw
+                    .codex_member_hashes
+                    .get(&node.node_key)
+                    .zip(indexed.raw.codex_member_hashes.get(&node.node_key))
+                    .is_some_and(|(old, new)| old != new);
+                if self
+                    .get_or_ensure_node_state(&node.node_key)
+                    .bind_codex_grant(&grant, now, member_changed)
+                {
+                    reimports.push((node.node_id.clone(), grant));
+                }
             }
         }
-        indexed.inherit_node_generations(&self.config.load());
+        indexed.inherit_node_generations(&current);
         let previous = self.config.swap(Arc::new(indexed));
+        // A probe must see the published grant or its answer will be rejected as stale.
+        if let Some(refresh) = self.codex_reimport_refresh.get() {
+            for (id, grant) in reimports {
+                refresh(id, grant);
+            }
+        }
         self.reconcile_session_seats(&previous, bindings, record_watermark, now)
     }
 
@@ -908,7 +956,7 @@ impl SchedulerEngine {
                         seat: &mut crate::node_state::HeldSeatEntry,
                         sticky: bool| {
                 let Some(deadline) = bounded_idle_deadline(
-                    config.get_pool(&key.pool_id),
+                    config.get_vendor_pool(&key.pool_id, key.model_family),
                     sticky,
                     seat.last_seen_ms,
                     seat.held_until_ms,
@@ -938,12 +986,8 @@ impl SchedulerEngine {
         };
         let mut st = rt.inner.lock();
         let mut evicted = false;
-        while (cap.max_sessions > 0 && st.occupied_seat_count_at(now) > cap.max_sessions)
-            || cap
-                .max_primary_sessions
-                .is_some_and(|max| st.occupied_primary_seat_count_at(now) > max)
-        {
-            if st.evict_oldest_idle_held_seat(now, true).is_none() {
+        while cap.max_sessions > 0 && st.occupied_seat_count_at(now) > cap.max_sessions {
+            if st.evict_oldest_idle_held_seat(now).is_none() {
                 break;
             }
             evicted = true;
@@ -960,7 +1004,13 @@ impl SchedulerEngine {
             let _ = self.get_or_ensure_node_state(&node.node_key);
         }
 
-        let (merged_nodes, evict_nodes, bypass_crag_license_nodes, cred_health_policy) = {
+        let (
+            merged_nodes,
+            evict_nodes,
+            bypass_crag_license_nodes,
+            cred_health_policy,
+            hot_added_claude_nodes,
+        ) = {
             let mut topo = self.topology_overlay.lock();
             let cur = self.config.load();
             let cur_ver = cur.config_version();
@@ -975,6 +1025,22 @@ impl SchedulerEngine {
             req.config_snapshot.config_version = req.config_version;
             topo.base_snapshot = req.config_snapshot;
             let merged = topo.build_merged();
+            let had_existing_nodes = !cur.raw.nodes.is_empty();
+            let hot_added_claude_nodes: Vec<NodeKey> = if had_existing_nodes {
+                merged
+                    .snapshot
+                    .nodes
+                    .iter()
+                    .filter(|n| {
+                        n.node_type == NodeType::ClaudeVm
+                            && n.enabled
+                            && cur.get_node(&n.node_key).is_none()
+                    })
+                    .map(|n| n.node_key.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let node_meta: Vec<(NodeKey, NodeType, u32, Provider)> = merged
                 .snapshot
                 .nodes
@@ -1001,7 +1067,13 @@ impl SchedulerEngine {
             self.bootstrapped.store(true, Ordering::Release);
             self.control_plane_bootstrapped
                 .store(true, Ordering::Release);
-            (node_meta, evict_nodes, bypass_set, cred_health_policy)
+            (
+                node_meta,
+                evict_nodes,
+                bypass_set,
+                cred_health_policy,
+                hot_added_claude_nodes,
+            )
         };
 
         let mut health_locked_evict_nodes: SmallVec<[NodeKey; 4]> = SmallVec::new();
@@ -1021,6 +1093,7 @@ impl SchedulerEngine {
                 .entry(provider)
                 .or_insert_with(|| AtomicU64::new(now));
         }
+        let _ = self.arm_new_claude_node_canaries(&hot_added_claude_nodes, now, 0);
         let bypass_evict_nodes = self.sync_overlay_runtime_flags(&bypass_crag_license_nodes);
         for nk in &bypass_evict_nodes {
             if !evict_nodes.contains(nk) {
@@ -1082,7 +1155,7 @@ impl SchedulerEngine {
         }
         self.health_tracker.bind_codex(key, owner);
         self.get_or_ensure_node_state(key)
-            .bind_codex_grant(owner.clone());
+            .bind_codex_grant(owner, self.now_ms(), false);
     }
 
     #[inline]
@@ -1114,6 +1187,37 @@ impl SchedulerEngine {
         grant: &scheduler_proto::CodexGrant,
     ) -> TelemetryBatchResponse {
         self.apply_telemetry_batch(source, req, now, TelemetryIngress::Codex(grant))
+    }
+
+    /// Whether `upd` is a data-plane `auth_dead` lock for a Claude slot whose attempt began
+    /// before the slot's latest OAuth rotation. Such a 401 reports the access token that
+    /// rotation replaced, not the credential now in use (#4740), so it must not install the
+    /// hard lock. The exemption only withholds a new lock; it never lifts one. Each 401 is
+    /// judged by its own attempt's start time, so an attempt on the current credential still
+    /// locks the node even while a stale attempt is in flight. A rotation time in the future
+    /// is not trusted.
+    fn is_stale_auth_dead_observation(
+        &self,
+        upd: &NodeTelemetryUpdate,
+        source: TelemetrySource,
+        now: u64,
+    ) -> bool {
+        if source != TelemetrySource::DataPlane
+            || upd.schedulable != Some(false)
+            || upd.unschedulable_reason.as_ref().and_then(|r| r.as_deref()) != Some("auth_dead")
+            || !upd.node_key.starts_with("claude_vm:")
+        {
+            return false;
+        }
+        let Some(started_at_ms) = upd.attempt_started_at_ms else {
+            return false;
+        };
+        // Never hold the `nodes` shard lock while taking `NodeMutable`.
+        let Some(rt) = self.nodes.get(&upd.node_key).map(|rt| Arc::clone(&rt)) else {
+            return false;
+        };
+        let rotated_at_ms = rt.inner.lock().credential_rotated_at_ms;
+        rotated_at_ms.is_some_and(|rotated| started_at_ms < rotated && rotated <= now)
     }
 
     fn apply_telemetry_batch(
@@ -1177,6 +1281,18 @@ impl SchedulerEngine {
                 upd
             };
 
+            let stale_auth_dead;
+            let effective_upd = if self.is_stale_auth_dead_observation(upd, source, now) {
+                // Drop only the lock fields: quota readings in the same update still apply.
+                let mut clone = upd.clone();
+                clone.schedulable = None;
+                clone.unschedulable_reason = None;
+                stale_auth_dead = clone;
+                &stale_auth_dead
+            } else {
+                effective_upd
+            };
+
             let rt = self.get_or_ensure_node_state(&upd.node_key);
             let was_hard_unavail = {
                 let st = rt.inner.lock();
@@ -1222,7 +1338,10 @@ impl SchedulerEngine {
                 }
             }
             let now_hard_unavail = {
-                let st = rt.inner.lock();
+                let mut st = rt.inner.lock();
+                if let Some(node) = node_cfg {
+                    st.log_overflow_limit(node);
+                }
                 admission::is_node_state_hard_unavailable(&st, node_cfg, now)
             };
             if now_hard_unavail
@@ -1242,6 +1361,13 @@ impl SchedulerEngine {
                     self.daily_ledger
                         .sync_telemetry(&acc_key, used, daily_tz, now);
                 }
+            }
+            if let Some(used) = effective_upd.daily_images_used {
+                let acc_key = node_cfg
+                    .map(DailySessionLedger::account_key)
+                    .unwrap_or_else(|| upd.node_key.clone());
+                self.daily_image_ledger
+                    .sync_telemetry(&acc_key, used, daily_tz, now);
             }
             if became_freer {
                 freer_nodes.push(upd.node_key.clone());

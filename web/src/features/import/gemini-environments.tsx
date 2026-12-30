@@ -16,6 +16,7 @@ import type {
   CredentialLifecycleSummary,
   HealthVerdict,
   LiveModelCooldown,
+  Vm,
   VmCircuit,
   VmProxySnap,
 } from '@/types/panel-vm'
@@ -295,7 +296,7 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
   slot_seq?: number | null
   email?: string | null
   name: string
-  proxy_id: string
+  proxy_id: string | null
   telemetry_enabled?: boolean | null
   effective_telemetry_enabled?: boolean
   computer_profile?: GeminiComputerProfile | null
@@ -348,6 +349,9 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
   max_sessions?: number
   max_sessions_override?: boolean
   effective_max_concurrency?: number
+  sticky_overflow?: number
+  sticky_overflow_usable?: number
+  sticky_overflow_limit?: Vm['sticky_overflow_limit']
   active_slots?: number
   active_sessions?: number
   inflight?: number
@@ -456,7 +460,7 @@ const OAUTH_ISSUES = {
   gemini_egress_unavailable: '宿主缺少可用的 kin-egress。',
   gemini_ipv4_forwarding_unavailable: '宿主 IPv4 转发未就绪。',
   gemini_sandbox_apparmor_restricted:
-    '宿主机 AppArmor 限制了非特权 user namespace，导致 Gemini 沙箱无法启动，请前往「设置 → Gemini 维护」修复或在宿主机运行 prepare-gemini。',
+    '宿主机 AppArmor 限制了非特权 user namespace，导致 Gemini 沙箱无法启动，请前往「设置 › Google › 宿主」修复或在宿主机运行 prepare-gemini。',
   gemini_sandbox_unavailable:
     '宿主机非特权沙箱（bwrap）不可用，无法启动 Gemini 隔离进程。',
 }
@@ -513,8 +517,7 @@ export function GeminiStartupStatus({
         ) : (
           <p role='status'>
             CRAGGemini 宿主订阅未激活：OAuth
-            环境需先兑换订阅码并绑定授权名额后方可调度与测试（纯 API Key
-            模式无需授权名额）。
+            环境需先兑换订阅码并绑定授权名额后方可调度与测试。
           </p>
         )
       ) : null}
@@ -1008,7 +1011,7 @@ export function GeminiBasicPrefs({
           </div>
           <Link
             to='/pools'
-            className='text-primary underline underline-offset-4'
+            className='m-tap text-primary underline underline-offset-4'
           >
             管理分组池 →
           </Link>
@@ -1052,8 +1055,12 @@ function EnvironmentData({
       <div>
         <dt className='text-muted-foreground'>绑定代理</dt>
         <dd>
-          {proxy ? geminiProxyOptionLabel(proxy) : environment.proxy_id}
-          {environment.proxy_ready === false ? ' · 不可用' : null}
+          {proxy
+            ? geminiProxyOptionLabel(proxy)
+            : (environment.proxy_id ?? '未绑定')}
+          {environment.proxy_id && environment.proxy_ready === false
+            ? ' · 不可用'
+            : null}
         </dd>
       </div>
       <div>
@@ -1535,7 +1542,9 @@ function GeminiDetails({
       <TabsList aria-label='Gemini 环境详情'>
         <TabsTrigger value='account'>账号</TabsTrigger>
         <TabsTrigger value='proxy'>代理</TabsTrigger>
-        <TabsTrigger value='test'>测试</TabsTrigger>
+        {environment.auth_method !== 'api_key' ? (
+          <TabsTrigger value='test'>测试</TabsTrigger>
+        ) : null}
       </TabsList>
       {/* Keep the terminal and the active test attached when inspecting another tab. */}
       <TabsContent
@@ -1596,6 +1605,7 @@ export function GeminiLogin({
   const [connected, setConnected] = useState(false)
   const [submitted, setSubmitted] = useState(false)
   const [loggedIn, setLoggedIn] = useState(false)
+  const [credentialStepStarted, setCredentialStepStarted] = useState(false)
   // After the login frame the panel shows the onboarding progress instead of the terminal.
   const [onboarding, setOnboarding] = useState<{
     initial: GeminiOnboarding | null
@@ -1608,6 +1618,7 @@ export function GeminiLogin({
     if (!authUrl) return
     if (await copyText(authUrl)) {
       setCopyState('copied')
+      setCredentialStepStarted(true)
       toast.success('已复制授权链接')
     } else {
       setCopyState('failed')
@@ -1618,7 +1629,9 @@ export function GeminiLogin({
   const handleSubmitCode = () => {
     const parsed = loginAuthCode(codeInput, 'gemini')
     if (!parsed) {
-      setCodeError('请输入有效的 Google 授权码或完整回调链接')
+      setCodeError(
+        '授权码格式不正确，请粘贴 Google 回调链接中的 code，或粘贴完整回调链接'
+      )
       return
     }
     if (!terminalRef.current?.paste(parsed)) {
@@ -1627,6 +1640,7 @@ export function GeminiLogin({
     }
     setCodeError(null)
     setCodeInput('')
+    setCredentialStepStarted(true)
     setSubmitted(true)
     toast.success('授权码已回填到 agy CLI 终端，等待登录完成')
   }
@@ -1638,7 +1652,22 @@ export function GeminiLogin({
     setCopyState(null)
     setSubmitted(false)
     setLoggedIn(false)
+    setCredentialStepStarted(false)
   }
+
+  const loginStep = loggedIn
+    ? 4
+    : credentialStepStarted || submitted || codeInput.trim()
+      ? 3
+      : authUrl
+        ? 2
+        : 1
+  const loginStepLabels = [
+    '准备中',
+    '打开链接登录',
+    '粘贴回调链接或授权码',
+    '完成',
+  ]
 
   if (onboarding) {
     return (
@@ -1663,9 +1692,29 @@ export function GeminiLogin({
     <div data-gemini-cli-login='' className='space-y-3'>
       <p className='text-xs text-muted-foreground'>
         在隔离沙箱中运行 <span className='font-mono'>agy</span> CLI 终端完成
-        Google OAuth
-        授权：终端输出授权链接后在浏览器打开登录，再把回调链接或授权码回填回终端。
+        Google OAuth 授权。系统会自动选择 Google
+        登录并生成链接，遇到无法识别的页面会停下等待你的操作。
       </p>
+      <ol
+        aria-label='Google 授权进度'
+        data-gemini-login-step={loginStep}
+        className='grid grid-cols-2 gap-2 text-xs sm:grid-cols-4'
+      >
+        {loginStepLabels.map((label, index) => {
+          const step = index + 1
+          const active = step === loginStep
+          const complete = step < loginStep
+          return (
+            <li
+              key={label}
+              className={`rounded-md border px-2 py-1.5 ${active ? 'border-primary bg-primary/10 text-foreground' : complete ? 'border-border/80 text-muted-foreground' : 'border-border/50 text-muted-foreground/70'}`}
+              aria-current={active ? 'step' : undefined}
+            >
+              {step}. {label}
+            </li>
+          )
+        })}
+      </ol>
       {oauthBlockedReason ? (
         <p role='alert' className='text-xs text-destructive'>
           {oauthBlockedReason}
@@ -1678,7 +1727,7 @@ export function GeminiLogin({
       ) : null}
 
       {authUrl ? (
-        <div className='space-y-2 rounded-md border border-border/80 bg-background/80 p-3'>
+        <div className='space-y-2 rounded-md border border-primary/50 bg-primary/5 p-3'>
           <Label htmlFor={`gemini-auth-url-${environmentId}`}>
             Google 授权链接
           </Label>
@@ -1704,7 +1753,12 @@ export function GeminiLogin({
               {copyState === 'copied' ? '已复制链接' : '复制链接'}
             </Button>
             <Button asChild size='sm' variant='outline'>
-              <a href={authUrl} target='_blank' rel='noreferrer'>
+              <a
+                href={authUrl}
+                target='_blank'
+                rel='noreferrer'
+                onClick={() => setCredentialStepStarted(true)}
+              >
                 <ExternalLink className='size-4' aria-hidden='true' />
                 打开 Google 授权页
               </a>
@@ -1718,7 +1772,11 @@ export function GeminiLogin({
             <p role='alert' className='text-xs text-destructive'>
               复制失败，请选中上方输入框中的链接手动复制。
             </p>
-          ) : null}
+          ) : (
+            <p role='status' className='text-xs text-muted-foreground'>
+              请在使用此环境绑定代理的浏览器中打开链接。登录完成后回到此页面，粘贴回调链接或授权码。
+            </p>
+          )}
         </div>
       ) : canStart ? (
         <p role='status' className='text-xs text-muted-foreground'>
@@ -1751,6 +1809,7 @@ export function GeminiLogin({
             className='min-w-0 flex-1 font-mono text-xs'
             onChange={(event) => {
               setCodeInput(event.target.value)
+              if (event.target.value.trim()) setCredentialStepStarted(true)
               setCodeError(null)
             }}
           />
@@ -1805,12 +1864,25 @@ export function GeminiLogin({
             onAuthUrl={(url) => {
               if (url) {
                 setAuthUrl(url)
+                setCredentialStepStarted(false)
                 setSubmitted(false)
               }
             }}
+            onAuthError={(message) => {
+              setSubmitted(false)
+              setCodeError(message)
+            }}
             onConnectionChange={(next) => {
               setConnected(next)
-              if (!next) setSubmitted(false)
+              if (!next) {
+                if (connected && !loggedIn)
+                  setCodeError(
+                    (previous) =>
+                      previous ||
+                      '授权终端已断开，当前链接可能已过期。请点击“重启终端”生成新链接后再试'
+                  )
+                setSubmitted(false)
+              }
             }}
             onLogin={(result) => {
               setSubmitted(false)
@@ -2117,29 +2189,6 @@ export function GeminiReauthPanel({
   )
 }
 
-type OAuthImportAccount = Extract<
-  ParsedGeminiImportResult['accounts'][number],
-  { kind: 'oauth' }
->
-
-type OAuthImportResult = Omit<ParsedGeminiImportResult, 'accounts'> & {
-  accounts: OAuthImportAccount[]
-}
-
-function extractOAuthImportResult(
-  result: ParsedGeminiImportResult
-): OAuthImportResult {
-  const accounts = result.accounts.filter(
-    (item): item is OAuthImportAccount => item.kind === 'oauth'
-  )
-  if (!accounts.length) {
-    throw new Error(
-      '未解析到有效的 OAuth 账号 JSON 或 Refresh Token（1//...）。'
-    )
-  }
-  return { ...result, accounts }
-}
-
 export function GeminiEnvironments({
   environmentId,
   initialTab,
@@ -2168,15 +2217,15 @@ export function GeminiEnvironments({
     () => proxyPool.filter((proxy) => isGeminiProxy(proxy)),
     [proxyPool]
   )
-  // Gemini seats per row (`bind_limit_gemini`), counted from this inventory.
+  // Gemini seats per row (`bind_limit`), counted from this inventory.
   // A new environment is only offered rows with a free seat.
   const seats = useMemo(
     () =>
       geminiSeats(
-        proxies.data?.config?.bind_limit_gemini,
+        proxies.data?.config?.bind_limit,
         inventory.data?.environments
       ),
-    [proxies.data?.config?.bind_limit_gemini, inventory.data?.environments]
+    [proxies.data?.config?.bind_limit, inventory.data?.environments]
   )
   const busy = useGeminiBusy()
   const now = useNow(60_000, !isImport)
@@ -2185,9 +2234,8 @@ export function GeminiEnvironments({
   const [authMethod, setAuthMethod] = useState<'oauth' | 'oauth_file'>('oauth')
   const [accountFile, setAccountFile] = useState<File | null>(null)
   const [accountText, setAccountText] = useState('')
-  const [accountImport, setAccountImport] = useState<OAuthImportResult | null>(
-    null
-  )
+  const [accountImport, setAccountImport] =
+    useState<ParsedGeminiImportResult | null>(null)
   const [accountImportIndex, setAccountImportIndex] = useState(0)
   const [batchImport, setBatchImport] = useState(false)
   const [batchImportSummary, setBatchImportSummary] = useState<string | null>(
@@ -2248,7 +2296,8 @@ export function GeminiEnvironments({
           proxyId,
           openExits,
           accountImport.accounts.length,
-          seats
+          seats,
+          proxies.data?.config?.degraded_pool_ids
         ).filter((id) => !id).length
       : 0
 
@@ -2304,7 +2353,7 @@ export function GeminiEnvironments({
     void readGeminiAccountImportFile(file)
       .then((parsed) => {
         if (accountParseSeq.current !== seq) return
-        setAccountImport(extractOAuthImportResult(parsed))
+        setAccountImport(parsed)
         setAccountImportIndex(0)
         setAccountImportParsedAt(Date.now())
       })
@@ -2328,9 +2377,7 @@ export function GeminiEnvironments({
     setAccountImportParsedAt(0)
     if (!rawText.trim()) return
     try {
-      const parsed = extractOAuthImportResult(
-        parseGeminiAccountImportText(rawText)
-      )
+      const parsed = parseGeminiAccountImportText(rawText)
       setAccountImport(parsed)
       setAccountImportIndex(0)
       setAccountImportParsedAt(Date.now())
@@ -2399,7 +2446,7 @@ export function GeminiEnvironments({
             : accountText.trim()
               ? parseGeminiAccountImportText(accountText)
               : null
-          parsedResult = rawParsed ? extractOAuthImportResult(rawParsed) : null
+          parsedResult = rawParsed
         }
         if (batchImport && parsedResult && parsedResult.accounts.length > 1) {
           const created: GeminiEnvironment[] = []
@@ -2409,7 +2456,8 @@ export function GeminiEnvironments({
             chosenProxy.id,
             openExits,
             parsedResult.accounts.length,
-            seats
+            seats,
+            proxies.data?.config?.degraded_pool_ids
           )
           for (let idx = 0; idx < parsedResult.accounts.length; idx += 1) {
             const item = parsedResult.accounts[idx]
@@ -2572,12 +2620,11 @@ export function GeminiEnvironments({
             无需 CRAGGemini 宿主也可直接使用官方 Google AI Plan
             独立接入点与独立账号，请前往{' '}
             <Link
-              to='/settings'
-              search={{ tab: 'gemini-config' }}
-              hash='gemini-google-ai-plan'
+              to='/settings/$tab'
+              params={{ tab: 'google-forward' }}
               className='text-primary underline'
             >
-              设置 → Gemini → 官方转发链路
+              设置 › Google › 官方转发
             </Link>
             。
           </p>
@@ -2750,8 +2797,9 @@ export function GeminiEnvironments({
               探测额度 (agy /usage)
             </Button>
           ) : null}
-          {environment.auth_state === 'authorized' ||
-          environment.auth_state === 'reauth_required' ? (
+          {environment.auth_method !== 'api_key' &&
+          (environment.auth_state === 'authorized' ||
+            environment.auth_state === 'reauth_required') ? (
             <Button
               type='button'
               size='sm'
@@ -2834,7 +2882,8 @@ export function GeminiEnvironments({
               </Button>
             </>
           ) : null}
-          {environment.auth_state === 'disabled' ? (
+          {environment.auth_method !== 'api_key' &&
+          environment.auth_state === 'disabled' ? (
             <Button
               type='button'
               size='sm'
@@ -3040,7 +3089,7 @@ export function GeminiEnvironments({
                   <dd>
                     {boundProxy
                       ? geminiProxyOptionLabel(boundProxy)
-                      : environment.proxy_id}
+                      : (environment.proxy_id ?? '未绑定')}
                   </dd>
                 </div>
               </dl>
@@ -3117,7 +3166,7 @@ export function GeminiEnvironments({
             >
               <div className='flex flex-wrap items-center justify-between gap-2'>
                 <div className='flex items-center gap-2'>
-                  <span className='inline-flex size-5 items-center justify-center rounded-full bg-primary/12 text-xs font-semibold text-primary tabular-nums'>
+                  <span className='inline-flex size-5 items-center justify-center rounded-full bg-primary/12 text-xs font-semibold text-primary tabular-nums max-md:text-foreground'>
                     2
                   </span>
                   <h3 className='text-sm font-semibold'>授权与导入账号</h3>
@@ -3369,6 +3418,9 @@ export function GeminiEnvironments({
                             : ''}
                           {accountImport.skippedNonGemini > 0
                             ? `（已忽略 ${accountImport.skippedNonGemini} 个非 Gemini/Antigravity 账号）`
+                            : ''}
+                          {accountImport.skippedApiKey > 0
+                            ? `（已跳过 ${accountImport.skippedApiKey} 个 API Key 账号，请改用 API 渠道）`
                             : ''}
                         </p>
                         {!selectedImportAccount.hasRefreshToken &&

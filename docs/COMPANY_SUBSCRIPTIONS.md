@@ -1,34 +1,14 @@
 # 公司订阅管理扩展
 
-## GPT 混合网关（本地候选）
+## v2.0.287 原生 Rust 候选
 
-现有公司 Node 入口增加可选开关 `VM2API_HYBRID_CODEX=1`。默认关闭。保留公司原有 `KIN_LEGACY_NODE=1` 和 `KIN_GATEWAY_ENABLED=0`，开关开启时由 Node 启动同一版本的 `kin-gateway`。只支持单主控或 `VM2API_ROLLING_CHILD=container`，不与上游 standby 或远程调度器混用。
+GPT、Claude、调度、面板 API 和静态页面均由同一版本的 `kin-gateway` 提供。外层私有交接入口只负责主控接续。旧版 Node 业务代码及下文历次定制记录仅作历史参考，不能用来判断新版已启用的能力。生产版本见[部署记录](PRODUCTION_STATUS.md)。
 
-- Rust 监听原来的 HOST 和 PORT，处理 Codex 及 Responses HTTP / WebSocket。Claude Messages、面板、管理员接口和用户用量查询转给回环地址上的 Node（`KIN_NODE_INTERNAL_PORT` 默认 8788）。面板登录令牌不能用作 GPT 推理 Key。
-- Node 持有数据目录锁，管理租户授权、VM、调度配置和主控交接。两条路径共用 Rust 网关内的一个调度器。PostgreSQL 启动快照的配置版本为 0，Node 必须先下发正式配置并确认版本大于 0，才能开放入口。
-- Codex 父子线程共享根会话时，Rust 根据线程标识和父子关系分队。HTTP 使用 `thread-id` 和 `x-codex-parent-thread-id` 等请求头，WebSocket 可从 `client_metadata` 获取。缺少可识别子线程信息的同会话请求仍可能排队。默认 Codex 池上限 120 秒，实际等待还受请求剩余预算和客户端取消影响。
-- 交接期间等 Node 与 Rust 请求结束、账单和日志写完才回报排空。取消交接可恢复原主控。Rust 异常退出时不自动改走 Node 推理。回退需保留原公司入口配置，去掉混合开关，按既有流程排空并交接。
-
-本地使用 Node 22、支持文件描述符锁的 `flock` 和独立的回环 PostgreSQL 18（设置 `VM2API_TEST_PG_URL`）。在仓库根目录执行以下命令，测试只使用合成账户、模拟内核与临时 schema。
-
-```sh
-export CARGO_TARGET_DIR="$PWD/.local/company-tests/artifacts/quota-scheduler-target"
-node scripts/company-local.mjs record hybrid-build '构建混合入口与独立调度器'
-cargo build --locked -p gateway-bin --bin kin-gateway
-cargo build --locked -p scheduler-daemon
-node scripts/company-local.mjs test company-hybrid company-hybrid-native company-session-queue-native
-node scripts/company-local.mjs console-e2e
-```
-
-本地用例覆盖面板登录、Claude、越权拦截、GPT 父子并行、同线程超过 60 秒接续、消费归属与单主控排空。发布前仍需隔离验证 Linux 镜像、Redis 跨进程失效、真实 VM 与出口、双主控交接及回滚。
-
-## Codex 同会话排队（本地候选）
-
-默认 Codex 虚拟池的同会话等待上限从 60 秒调至 120 秒。队列长度仍为 16，VM 并发、显式池、资源等待时间和 Claude 的配置保持原值。客户端提前取消仍会结束等待。是否上线以[生产记录](PRODUCTION_STATUS.md)为准。
-
-同一 Key 下，进入同一 Codex 池且调度会话相同的请求按到达顺序串行。Node 入口优先取 `session-id`，再取 `thread-id`。子代理共用前者时，仅改变后者不会分队。独立调度会话可在授权容量内并行。延长等待只减少排队超时。
-
-独立调度器回归用例为 `company-session-queue-native`。Codex 和 Claude 各等待约 61 秒，合计约两分钟。Codex 用例覆盖独立会话并行和同会话超过 60 秒后接续。
+- 租户功能按本次确认采用新版原生权限，包括本人槽位的启停、测试与恢复。继续核对跨租户隔离、请求时归属及资源范围。侧栏品牌仅向管理员展示。
+- Codex 使用上游原生父子线程识别。默认虚拟池在未覆盖重试时限时等待 120 秒，显式配置由上游处理。Claude 默认虚拟池保留本实例 120 秒等待。按上游继承逻辑，API 和混合虚拟池也使用该等待值，Gemini 仍为 60 秒。独立会话仍受可用槽、并发及额度限制。
+- PG 写账保留同步提交，过期清理只移除无归属、无用量且无金额的普通访问记录。清理条件和跨槽回归见 `crates/gateway/gateway-bin/src/cp_wire/retention.rs`。
+- 旧主控上的 `KIN_LEGACY_NODE=1`、`KIN_GATEWAY_ENABLED=0` 不可继承到新容器。保留旧容器定义供回退。新主控以 `VM2API_ROLLING_CHILD=container` 接入原有交接入口，等待在途请求、计费队列及日志刷盘完成。
+- 原生面板对旧版定制功能的实际支持范围以当前版本行为和验证结果为准。不得按下方旧版操作步骤直接调用已移除的 Node 模块。
 
 ## v2.0.253 整版发布（2026-12-23）
 
