@@ -1761,7 +1761,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pg_retention_seals_claude_and_codex_window_summaries_before_pruning_usage_logs() {
+    async fn pg_retention_seals_claude_and_codex_window_summaries_and_keeps_billed_usage() {
         let Some(fx) = EvidenceFixture::new("seal_before_prune").await else {
             return;
         };
@@ -1773,7 +1773,7 @@ mod tests {
 
         // Place closed 5H and 7D cycles strictly older than the 7-day retention cutoff, with
         // mid-hour boundaries (and ZERO hourly rollup rows) so accurate sealing MUST happen
-        // automatically from raw `usage_logs` before pruning deletes them.
+        // automatically from raw `usage_logs` during cleanup.
         let db_created_iso = iso(now_ms - 30 * day);
         let w5_start = now_ms - 10 * day + 23 * min;
         let w5_end = w5_start + 5 * hour;
@@ -1929,26 +1929,33 @@ mod tests {
         let out = ret.cleanup().await.expect("retention cleanup ran");
         assert_eq!(
             out["usage_logs"],
-            json!(4),
-            "all 4 old usage_logs pruned: {out}"
+            json!(0),
+            "cleanup must keep all four billed requests: {out}"
         );
         assert!(
             out["window_summaries_sealed"].as_u64().unwrap_or(0) >= 4,
             "expected >=4 summaries sealed before prune: {out}"
         );
 
-        // Verify raw usage_logs are genuinely GONE.
+        // Window summaries must coexist with the original VM ledger.
         let remaining_logs: i64 = fx
             .store
             .db()
             .heavy()
             .await
             .unwrap()
-            .query_one("SELECT COUNT(*)::bigint FROM usage_logs", &[])
+            .query_one(
+                "SELECT COUNT(*)::bigint FROM usage_logs
+                 WHERE (id, vm_id, actual_cost) IN (
+                   ('cc-5h-1', 'vm-claude-seal', 16), ('cc-7d-1', 'vm-claude-seal', 100),
+                   ('cx-5h-1', 'vm-codex-seal', 12), ('cx-7d-1', 'vm-codex-seal', 80)
+                 )",
+                &[],
+            )
             .await
             .unwrap()
             .get(0);
-        assert_eq!(remaining_logs, 0);
+        assert_eq!(remaining_logs, 4);
 
         // Verify Claude closed 5H & 7D statistical summaries survived in credential_window_summaries!
         let claude_rows = fx
