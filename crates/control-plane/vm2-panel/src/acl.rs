@@ -195,7 +195,15 @@ const USER_EXACT_GET: &[&str] = &[
 
 const USER_EXACT_POST: &[&str] = &["/api/panel/vms/create", "/api/panel/test-schedule/sync"];
 
+fn is_siwc_terms_route(method: &str, path: &str) -> bool {
+    matches!(
+        (method, path),
+        ("GET", "/api/panel/siwc/terms") | ("POST", "/api/panel/siwc/terms/accept")
+    )
+}
+
 const USER_VM_DENIED: &[&str] = &[
+    "account-import",
     "fleet-status",
     "fleet-update",
     "create-options",
@@ -281,7 +289,10 @@ fn is_request_log_path(path: &str) -> bool {
 }
 
 fn is_super_vm_read(path: &str) -> bool {
-    if path == "/api/panel/vms/fleet-status" || path == "/api/panel/vms/create-options" {
+    if path == "/api/panel/vms/fleet-status"
+        || path == "/api/panel/vms/create-options"
+        || path == "/api/panel/vms/account-import"
+    {
         return false;
     }
     RE_VM_ONE.is_match(path)
@@ -323,6 +334,7 @@ fn user_vm_path_allowed(method: &str, path: &str) -> bool {
                     | "probe"
                     | "count-tokens"
                     | "test-chat"
+                    | "health"
                     | "diagnose"
                     | "official-cc-bootstrap"
             )
@@ -482,6 +494,9 @@ pub fn authorize_panel_route(method: &str, path: &str, role: Option<&str>) -> Ac
     if r == PanelRole::User && is_user_allowed(m, p) {
         return AclDecision::allow(r);
     }
+    if is_siwc_terms_route(m, p) {
+        return AclDecision::allow(r);
+    }
     if p == "/api/panel/onboarding" && (m == "GET" || m == "PUT") {
         return AclDecision::allow(r);
     }
@@ -637,6 +652,18 @@ mod tests {
     }
 
     #[test]
+    fn siwc_terms_are_available_to_signed_in_panel_roles() {
+        for role in ["admin", "user", "super"] {
+            assert!(allowed("GET", "/api/panel/siwc/terms", role), "{role}");
+            assert!(
+                allowed("POST", "/api/panel/siwc/terms/accept", role),
+                "{role}"
+            );
+        }
+        assert!(!allowed("DELETE", "/api/panel/siwc/terms", "user"));
+    }
+
+    #[test]
     fn machines_are_admin_only() {
         for r in crate::routes::machines::ROUTES {
             let (m, p) = (r.method.as_str(), r.path.replace(':', "x"));
@@ -647,6 +674,30 @@ mod tests {
         assert!(can_view_page(PanelRole::Admin, "machines"));
         assert!(!can_view_page(PanelRole::User, "machines"));
         assert!(!can_view_page(PanelRole::Super, "machines"));
+    }
+
+    #[test]
+    fn tenant_health_is_read_only() {
+        let path = "/api/panel/vms/slot-a/health";
+        assert!(allowed("GET", path, "user"));
+        for verb in ["POST", "PUT", "PATCH", "DELETE"] {
+            assert!(!allowed(verb, path, "user"));
+        }
+        assert!(!allowed("GET", "/api/panel/health-probe", "user"));
+    }
+
+    #[test]
+    fn account_import_routes_are_admin_only() {
+        for (m, p) in [
+            ("GET", "/api/panel/vms/account-import"),
+            ("POST", "/api/panel/vms/account-import/auth-url"),
+            ("POST", "/api/panel/vms/account-import/exchange"),
+            ("POST", "/api/panel/vms/account-import/commit"),
+        ] {
+            assert!(allowed(m, p, "admin"), "admin {m} {p}");
+            assert!(!allowed(m, p, "user"), "user {m} {p}");
+            assert!(!allowed(m, p, "super"), "super {m} {p}");
+        }
     }
 
     #[test]

@@ -1,11 +1,11 @@
 # Sealed build context only. Verify the amd64 base manifest before staging.
-ARG RUNTIME_IMAGE=ghcr.io/dofastted/vm2api@sha256:c8a0c793404551722c94f25a60da440b1bef7a44d4ea9e596e584e8778ea9ddb
+ARG RUNTIME_IMAGE=ghcr.io/dofastted/vm2api@sha256:bb2f6517d68f973e258b9bb01668dc9087c15e698d6220c7735177070e5c393b
 FROM ${RUNTIME_IMAGE}
 ARG REVISION
 ARG SOURCE_SNAPSHOT_SHA256
 ARG GATEWAY_SHA256
 WORKDIR /opt/vm2api
-RUN test "$(cat VERSION)" = "2.0.287" && test -f image-bin/node-free \
+RUN test "$(cat VERSION)" = "2.0.289" && test -f image-bin/node-free \
     && test "${#REVISION}" = 40 && test "${#SOURCE_SNAPSHOT_SHA256}" = 64 \
     && rm -rf /opt/vm2api/web/dist
 COPY kin-gateway image-bin/kin-gateway
@@ -17,8 +17,8 @@ COPY kin-kvm/ docker/kin-kvm/
 RUN echo "${GATEWAY_SHA256}  image-bin/kin-gateway" | sha256sum -c - \
     && echo "3715aea1a8fca7ae2b2a14a7e0300054228c7b073cf70538f3efe3dc97b4ab3c  image-wrap-cli/cli-node" | sha256sum -c - \
     && test -s web/dist/index.html && image-bin/kin-gateway node-preflight --startup
-LABEL org.opencontainers.image.version="2.0.287" \
+LABEL org.opencontainers.image.version="2.0.289" \
       org.opencontainers.image.revision="${REVISION}" \
       vm2api.source.snapshot.sha256="${SOURCE_SNAPSHOT_SHA256}" \
-      vm2api.upstream.commit="fdc30d178e92b44ff9abdac0757c0d8a5352928a" \
-      vm2api.runtime.sha256="c8a0c793404551722c94f25a60da440b1bef7a44d4ea9e596e584e8778ea9ddb"
+      vm2api.upstream.commit="d65d84619c05b3e205e8cab18a716df179fda391" \
+      vm2api.runtime.sha256="bb2f6517d68f973e258b9bb01668dc9087c15e698d6220c7735177070e5c393b"

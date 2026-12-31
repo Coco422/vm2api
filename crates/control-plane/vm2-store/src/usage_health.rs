@@ -86,14 +86,29 @@ pub fn vm_id_match_cond(vm_id: &str, first: usize) -> (String, Vec<String>) {
 
 /// The `_healthBucketsGroupedQuery` text for PostgreSQL (`vm_id` filter or none).
 pub fn health_buckets_sql(vm_id: Option<&str>) -> (String, Vec<String>) {
+    scoped_health_buckets_sql(vm_id, None)
+}
+
+// Use the request-time VM owner, never today's key owner or VM assignment.
+fn owner_clause(owner: Option<&str>, first: usize, params: &mut Vec<String>) -> String {
+    let Some(uid) = owner else {
+        return String::new();
+    };
+    let index = first + params.len();
+    params.push(uid.to_owned());
+    format!(" AND COALESCE(NULLIF(vm_owner_user_id, ''), NULLIF(user_id, '')) = ${index}")
+}
+
+fn scoped_health_buckets_sql(vm_id: Option<&str>, owner: Option<&str>) -> (String, Vec<String>) {
     let slot_expr = "LEAST(CAST($1 AS INTEGER) - 1, GREATEST(0, FLOOR(((EXTRACT(EPOCH FROM created_at::timestamptz) * 1000.0) - CAST($2 AS DOUBLE PRECISION)) / CAST($3 AS DOUBLE PRECISION))::int))";
-    let (cond, params) = match vm_id.filter(|v| !v.is_empty()) {
+    let (mut cond, mut params) = match vm_id.filter(|v| !v.is_empty()) {
         Some(v) => {
             let (c, p) = vm_id_match_cond(v, 6);
             (format!(" AND {c}"), p)
         }
         None => (String::new(), Vec::new()),
     };
+    cond.push_str(&owner_clause(owner, 6, &mut params));
     let ok = sla_success_pred();
     let err = sla_error_pred();
     let sql = format!(
@@ -221,11 +236,17 @@ pub fn buckets_json(b: &[[f64; 2]]) -> Value {
 #[derive(Clone)]
 pub struct UsageHealth {
     store: Store,
+    owner: Option<String>,
 }
 
 impl UsageHealth {
     pub fn new(store: Store) -> Self {
-        Self { store }
+        Self { store, owner: None }
+    }
+
+    pub fn for_owner(mut self, owner: &str) -> Self {
+        self.owner = Some(owner.to_owned());
+        self
     }
 
     /// `healthBuckets({ now, vmId, slots, slotMin })`.
@@ -240,7 +261,7 @@ impl UsageHealth {
         let start = now_ms - i64::from(slots) * slot_ms;
         let since = iso_from_ms(start);
         let until = iso_from_ms(now_ms);
-        let (sql, extra) = health_buckets_sql(vm_id);
+        let (sql, extra) = scoped_health_buckets_sql(vm_id, self.owner.as_deref());
         // node-postgres sends JS numbers as untyped text; PG infers the parameter types from the
         // casts (`CAST($1 AS INTEGER)`, `CAST($2 AS DOUBLE PRECISION)`) and the TEXT column.
         let slots_i = slots as i32;
@@ -268,7 +289,8 @@ impl UsageHealth {
 
     /// `topErrors({ vmId, since, limit })`.
     pub async fn top_errors(&self, vm_id: &str, since: &str, limit: f64) -> Result<Value> {
-        let (cond, mut params) = vm_id_match_cond(vm_id, 1);
+        let (mut cond, mut params) = vm_id_match_cond(vm_id, 1);
+        cond.push_str(&owner_clause(self.owner.as_deref(), 1, &mut params));
         let n = params.len();
         let sql = format!(
             "

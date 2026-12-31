@@ -1313,16 +1313,30 @@ async fn record_or(state: &PanelState, id: &str) -> Result<Option<Value>, Respon
 pub async fn health(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
 ) -> Response {
     let id = seg4(&meta.path);
-    let Some(_) = (match record_or(&state, &id).await {
+    let Some(vm) = (match record_or(&state, &id).await {
         Ok(v) => v,
         Err(r) => return r,
     }) else {
         return msg(404, "vm not found");
     };
-    let Ok(rt) = runtime(&state) else {
-        return msg(503, "request log unavailable");
+    let owner = if auth.identity().role == PanelRole::User {
+        let Some(uid) = auth
+            .user_id
+            .as_deref()
+            .map(trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return msg(404, "vm not found");
+        };
+        if normalize_owner(vm.get("owner_user_id")).as_deref() != Some(uid) {
+            return msg(404, "vm not found");
+        }
+        Some(uid)
+    } else {
+        None
     };
     let range = if query_param(&meta.search, "range").as_deref() == Some("7d") {
         "7d"
@@ -1336,7 +1350,26 @@ pub async fn health(
     };
     let now = now_ms(&state);
     let start = iso(now - i64::from(slots) * i64::from(slot_min) * 60_000);
-    let Some((buckets, top)) = rt.health(&id, now, slots, slot_min, &start) else {
+    let result = if let Some(uid) = owner {
+        let Some(usage) = state.usage.as_ref() else {
+            return msg(503, "request log unavailable");
+        };
+        let reader = vm2_store::usage_health::UsageHealth::new(usage.store.clone()).for_owner(uid);
+        match reader.health_buckets(now, Some(&id), slots, slot_min).await {
+            Ok(rows) => reader.top_errors(&id, &start, 5.0).await.ok().map(|top| {
+                let buckets = rows.first().map_or(Value::Null, |(_, b)| {
+                    vm2_store::usage_health::buckets_json(b)
+                });
+                (buckets, top)
+            }),
+            Err(_) => None,
+        }
+    } else {
+        runtime(&state)
+            .ok()
+            .and_then(|rt| rt.health(&id, now, slots, slot_min, &start))
+    };
+    let Some((buckets, top)) = result else {
         return msg(503, "request log unavailable");
     };
     json(
@@ -2258,6 +2291,67 @@ pub async fn desktop_post(
 mod tests {
     use super::is_count_tokens_enabled;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn tenant_health_scopes_buckets_and_errors_to_request_time_owner() {
+        let Some(url) = gateway_store::test_pg_url() else {
+            return;
+        };
+        let pool = gateway_store::build_pg_pool(&url, 1).unwrap();
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            std::sync::Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig::from_env(),
+            vm2_store::secure::SecretBox::new(None),
+        );
+        pool.get().await.unwrap().batch_execute("
+            CREATE TEMP TABLE usage_logs(vm_id text, via text, user_id text, vm_owner_user_id text,
+                account_id text, final_account_id text, created_at text, status int, error_code text);
+            INSERT INTO usage_logs(vm_id,user_id,vm_owner_user_id,created_at,status,error_code) VALUES
+                ('slot','a','a','2026-12-30T10:00:00.000Z',200,null),
+                ('slot','a','b','2026-12-30T11:00:00.000Z',500,'previous_owner'),
+                ('slot','a',null,'2026-12-30T12:00:00.000Z',500,'own_error'),
+                ('slot',null,null,'2026-12-30T13:00:00.000Z',500,'unknown_owner'),
+                ('slot','a','a','2026-12-27T13:00:00.000Z',500,'weekly'),
+                ('other','a','a','2026-12-30T14:00:00.000Z',500,'other_vm');
+        ").await.unwrap();
+        let all = vm2_store::usage_health::UsageHealth::new(store);
+        let mine = all.clone().for_owner("a");
+        let now = 1798675200000; // 2026-12-31 00:00 UTC
+        for (slots, minutes, since, errors) in [
+            (48, 30, "2026-12-30T00:00:00.000Z", 1),
+            (84, 120, "2026-12-24T00:00:00.000Z", 2),
+        ] {
+            let rows = mine
+                .health_buckets(now, Some("slot"), slots, minutes)
+                .await
+                .unwrap();
+            assert_eq!(rows[0].1.len(), slots as usize);
+            assert_eq!(rows[0].1.iter().map(|b| b[0]).sum::<f64>(), 1.);
+            assert_eq!(rows[0].1.iter().map(|b| b[1]).sum::<f64>(), errors as f64);
+            let top = mine.top_errors("slot", since, 5.).await.unwrap();
+            assert_eq!(top.as_array().unwrap().len(), errors);
+            assert_eq!(top[0]["code"], "own_error");
+            if errors == 2 {
+                assert_eq!(top[1]["code"], "weekly");
+            }
+            assert_eq!(
+                all.top_errors("slot", since, 5.)
+                    .await
+                    .unwrap()
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                errors + 2
+            );
+        }
+        assert!(
+            mine.health_buckets(now, Some("empty"), 48, 30)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
 
     #[test]
     fn batch_priority_preserves_codex_history_and_other_policy_fields() {

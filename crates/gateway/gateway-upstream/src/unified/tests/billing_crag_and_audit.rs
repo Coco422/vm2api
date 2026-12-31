@@ -433,6 +433,7 @@ pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemin
         },
         error_class: ErrorClass::Overloaded529,
         retry_after_sec: Some(5),
+        client_retry_after_sec: None,
         quota_headers: None,
         cooldown_scope: None,
         retry_same_account: false,
@@ -1175,11 +1176,12 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
         fleet.clone(),
         Arc::new(QaStubLicense),
     ));
+    let log_sink = Arc::new(CaptureLogSink::new());
     let runner = FailoverRunner::new(
         Arc::clone(&engine),
         Arc::new(QaTestAuthStore),
         fleet.clone(),
-        Arc::new(QaTestLogSink),
+        log_sink.clone(),
         Arc::new(QaAllowAllGate),
         Arc::clone(&crag_client),
         Arc::new(crate::api_direct::ApiDirectClient::new(
@@ -1328,6 +1330,13 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
     //    with ZERO CRAG UDS calls and 0 DOM re-parses!
     fleet.vms.lock().unwrap()[0].persona_preset = Some("official_full".to_owned());
     let uds_count_before_ct = captured_uds.lock().unwrap().len();
+    let marks = || {
+        log_sink
+            .routing_marks
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let before_count = marks();
+    assert!(before_count > 0, "normal requests publish routing");
     let out_ct = runner
         .execute_unified(UnifiedRequestContext {
             request_id: CompactString::const_new("req-ct-slim"),
@@ -1352,6 +1361,11 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
         panic!("expected immediate local count_tokens response");
     };
     assert_eq!(ct_resp.status, StatusCode::OK);
+    assert_eq!(
+        marks(),
+        before_count,
+        "local counts never enter the live routing feed"
+    );
     let ct_json: Value = serde_json::from_slice(&ct_resp.body).unwrap();
     assert!(ct_json["input_tokens"].as_u64().unwrap() > 0);
     assert_eq!(crag_client.dom_reparse_count(), 0);
